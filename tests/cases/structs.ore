@@ -1,0 +1,32 @@
+struct Point { x: int, y: int }
+struct Rect { top_left: Point, bottom_right: Point }
+
+fn area(r: Rect) -> int {
+    var w = r.bottom_right.x - r.top_left.x;
+    var h = r.bottom_right.y - r.top_left.y;
+    return w * h;
+}
+
+fn make_rect(x1: int, y1: int, x2: int, y2: int) -> Rect {
+    return Rect(Point(x1, y1), Point(x2, y2));
+}
+
+fn dist(p: Point, q: Point) -> int {
+    var dx = q.x - p.x;
+    var dy = q.y - p.y;
+    return dx * dx + dy * dy;
+}
+
+fn main() -> int {
+    var r = make_rect(0, 0, 10, 5);
+    print(area(r));
+    print(dist(Point(0, 0), Point(3, 4)));
+    print(r.top_left.x);
+    r.top_left.y = 7;
+    print(r.top_left.y);
+    var p = Point(1, 2);
+    p.x = p.x + 1;
+    print(p.x);
+    print(p.y);
+    return 0;
+}

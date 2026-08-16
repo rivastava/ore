@@ -1,0 +1,4 @@
+fn main() -> int {
+    print(nosuchvar);
+    return 0;
+}

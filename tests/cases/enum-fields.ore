@@ -1,0 +1,40 @@
+enum E3 {
+    Triple(a: int, b: int, c: int),
+    Quad(w: int, x: int, y: int, z: int),
+    Empty,
+}
+
+enum Shape {
+    Circle(r: int),
+    Rect(w: int, h: int),
+}
+
+fn main() -> int {
+    match (Triple(1, 2, 3)) {
+        Triple(a, b, c) => { print(a); print(b); print(c); }
+        Quad(w, x, y, z) => { print(w); print(x); print(y); print(z); }
+        Empty => { print(-1); }
+    }
+    match (Quad(10, 20, 30, 40)) {
+        Triple(a, b, c) => { print(a); print(b); print(c); }
+        Quad(w, x, y, z) => { print(w); print(x); print(y); print(z); }
+        Empty => { print(-1); }
+    }
+    match (Empty) {
+        Triple(a, b, c) => { print(a); print(b); print(c); }
+        Quad(w, x, y, z) => { print(w); print(x); print(y); print(z); }
+        Empty => { print(-1); }
+    }
+    var t = Triple(5, 6, 7);
+    match (t) {
+        Triple(a, b, c) => { print(a * 100 + b * 10 + c); }
+        _ => { print(0); }
+    }
+    // mixed enums coexist (24-byte Shape vs 40-byte E3)
+    var s = Circle(4);
+    match (s) {
+        Circle(r) => { print(r); }
+        Rect(w, h) => { print(w * h); }
+    }
+    return 0;
+}

@@ -1,0 +1,27 @@
+enum Expr {
+    EInt(v: int),
+    EVar(n: str),
+    EBin(op: int, a: Expr, b: Expr),
+}
+
+fn eval(e: Expr) -> int {
+    match (e) {
+        EInt(v) => { return v; }
+        EVar(n) => { return -1; }
+        EBin(op, a, b) => {
+            var av = eval(a);
+            var bv = eval(b);
+            if (op == 0) { return av + bv; }
+            if (op == 1) { return av * bv; }
+            return av - bv;
+        }
+    }
+    return 0;
+}
+
+fn main() -> int {
+    // 2 * (3 + 4) - 5
+    var e = EBin(2, EBin(1, EInt(2), EBin(0, EInt(3), EInt(4))), EInt(5));
+    print(eval(e));
+    return 0;
+}

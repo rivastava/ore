@@ -1,0 +1,7 @@
+struct Measure { val: int }
+fn main() -> int {
+    var m = Measure(25);
+    var n = m.val / 10;
+    print(n);
+    return 0;
+}

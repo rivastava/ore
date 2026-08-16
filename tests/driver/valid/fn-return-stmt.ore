@@ -1,0 +1,5 @@
+fn f(x: int) -> int {
+    var y = x * 2;
+    return y;
+}
+fn main() -> int { return f(21); }

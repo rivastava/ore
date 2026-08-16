@@ -1,0 +1,2 @@
+fn sum4(a: int, b: int, c: int, d: int) -> int { return a + b + c + d; }
+fn main() -> int { return sum4(1, 2, 3, 4); }

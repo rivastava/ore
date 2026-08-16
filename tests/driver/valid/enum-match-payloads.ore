@@ -1,0 +1,18 @@
+enum Shape { Circle(r: int), Square(s: int), Point }
+
+fn area(s: Shape) -> int {
+    var a = 0;
+    match (s) {
+        Circle(r) => { a = r * r; }
+        Square(s) => { a = s * s; }
+        Point => { a = 0; }
+    }
+    return a;
+}
+
+fn main() -> int {
+    var c = Circle(3);
+    var q = Square(4);
+    var p = Point;
+    return area(c) + area(q) + area(p);
+}

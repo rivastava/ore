@@ -1,0 +1,4 @@
+fn main() -> int {
+    var f = fn() -> int { return undefined_var; };
+    return 0;
+}

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// obec — ORE backend driver: parse a .ore file, emit AArch64 assembly.
+#include "backend.ore"
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+extern fn ore_read_file(path: str) -> str;
+
+// directory prefix (up to and including the last '/') of a path, or "" if none
+fn dir_prefix(path: str) -> str {
+    var n = len(path);
+    var i = n - 1;
+    var d = "";
+    var found = 0;
+    while (i >= 0 && found == 0) {
+        if (code(path, i) == 47) {
+            d = slice(path, 0, i + 1);
+            found = 1;
+        }
+        i = i - 1;
+    }
+    return d;
+}
+
+// Expand #include "path" lines by splicing the included file's text.
+// Recurses. Each included file is resolved relative to the including file's
+// directory (base), and its own includes resolve relative to ITS directory
+// (computed from the resolved full path). Mirrors the Rust driver.
+fn expand_includes(src: str, base: str, depth: int) -> str {
+    var out = "";
+    var i = 0;
+    var n = len(src);
+    var line_start = 0;
+    while (line_start < n) {
+        var line_end = line_start;
+        while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
+        // check for "#include \"" at line_start
+        var is_inc = 0;
+        if (line_start + 9 <= line_end) {
+            var s1 = slice(src, line_start, line_start + 9);
+            if (strcmp(s1, "#include ") == 0) {
+                var ci = line_start + 9;
+                if (ci < line_end && code(src, ci) == 34) {
+                    var ce = ci + 1;
+                    while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+                    var path = slice(src, ci + 1, ce);
+                    var full = cat(base, path);
+                    var inc = ore_read_file(full);
+                    if (depth < 8 && len(inc) > 0) {
+                        var exp = expand_includes(inc, dir_prefix(full), depth + 1);
+                        if (len(out) > 0) { out = cat(out, "\n"); }
+                        out = cat(out, exp);
+                        is_inc = 1;
+                    }
+                }
+            }
+        }
+        if (is_inc == 0) {
+            var ln = slice(src, line_start, line_end);
+            if (len(out) > 0) { out = cat(out, "\n"); }
+            out = cat(out, ln);
+        }
+        line_start = line_end + 1;
+    }
+    return out;
+}
+
+fn main() -> int {
+    var argc = ore_argc();
+    if (argc < 2) {
+        print("usage: obec <file.ore>\n");
+        return 1;
+    }
+    var path = ore_arg(1);
+    var src = ore_read_file(path);
+    var expanded = expand_includes(src, dir_prefix(path), 0);
+    var n = 65536;
+    var kinds = new Arr(n);
+    var starts = new Arr(n);
+    var ends = new Arr(n);
+    var ntoks = lex_all(expanded, kinds, starts, ends, n);
+    if (ntoks < 0) {
+        diag("LEX FAILED\n");
+        return 1;
+    }
+    var p = Parser(expanded, kinds, starts, ends, ntoks, 0, 0);
+    var prog = parse_program(p);
+    // FZ-FRONT-016: parse errors must fail the build (diagnostics already
+    // went to stderr); never emit asm from a program that did not parse.
+    if (p.nerr > 0) {
+        diag("PARSE FAILED\n");
+        return 1;
+    }
+    var asm = emit_program(prog.fns, prog.structs, prog.enums);
+    print(asm);
+    return 0;
+}

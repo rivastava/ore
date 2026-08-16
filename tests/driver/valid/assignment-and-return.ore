@@ -1,0 +1,10 @@
+fn main() -> int {
+    var total = 0;
+    total = total + 1;
+    total = total + 2;
+    total = total + 3;
+    if (total == 6) {
+        total = total * 10;
+    }
+    return total;
+}

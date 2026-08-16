@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""ore failure-class predicate for tools/reduce.
+
+Checks a candidate program and exits 0 only if it fails with the requested
+class, so the reducer preserves the original failure class. Uses the fast
+in-compiler --check-class mode (one native build instead of four).
+
+Classes:
+  optimizer-semantic  interp(O0) != interp(O2)
+  backend             interp != native
+  verify-fail         VERIFY-FAIL
+  crash               compiler panic
+  frontend            compile error (no interp/native involved)
+  any                 any failure at all
+
+Usage:
+  tools/check-class --class <class> <program.ore>
+"""
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ORE = os.path.join(ROOT, "target", "release", "ore")
+
+
+def main():
+    args = sys.argv[1:]
+    fclass = "any"
+    if "--class" in args:
+        i = args.index("--class")
+        fclass = args[i + 1]
+        args = args[:i] + args[i + 2:]
+    if not args:
+        print("usage: tools/check-class --class <class> <program.ore>", file=sys.stderr)
+        sys.exit(2)
+    prog = args[-1]
+    try:
+        r = subprocess.run([ORE, prog, "--check-class", "optimizer-semantic"],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        sys.exit(1)
+    if fclass == "optimizer-semantic":
+        sys.exit(r.returncode)
+    # backend check (also covers "any")
+    try:
+        rb = subprocess.run([ORE, prog, "--check-class", "backend"],
+                            capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        sys.exit(1)
+    if fclass == "backend":
+        sys.exit(rb.returncode)
+    if fclass == "any":
+        sys.exit(0 if (r.returncode == 0 or rb.returncode == 0) else 1)
+    if fclass in ("verify-fail", "crash", "frontend"):
+        try:
+            rc = subprocess.run([ORE, prog, "-o", os.path.join(os.path.dirname(prog), "_.s")],
+                                capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            sys.exit(1)
+        err = rc.stderr
+        if fclass == "verify-fail":
+            sys.exit(0 if "VERIFY-FAIL" in err else 1)
+        if fclass == "crash":
+            sys.exit(0 if ("panic" in err.lower() or "thread '" in err) else 1)
+        if fclass == "frontend":
+            sys.exit(0 if ("error:" in err and "VERIFY" not in err) else 1)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

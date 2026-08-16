@@ -1,0 +1,42 @@
+// spill pressure inside a loop: 13 values (i, a..p) live across the mix()
+// calls, exhausting callee-saved registers. The spilled values must be
+// reloaded every iteration to compute the printed checksum, and print
+// itself reloads its argument after the call clobbers caller-saved regs.
+
+fn mix(a: int, b: int) -> int {
+    return a * 3 + b;
+}
+
+fn main() -> int {
+    var i = 0;
+    var a = 1;
+    var b = 2;
+    var c = 3;
+    var d = 4;
+    var e = 5;
+    var f = 6;
+    var g = 7;
+    var h = 8;
+    var m = 9;
+    var n = 10;
+    var o = 11;
+    var p = 12;
+    while (i < 10) {
+        a = a + i;
+        b = b + mix(a, i);
+        c = c + mix(b, a);
+        d = d + mix(c, b);
+        e = e + mix(d, c);
+        f = f + mix(e, d);
+        g = g + mix(f, e);
+        h = h + mix(g, f);
+        m = m + mix(h, g);
+        n = n + mix(m, h);
+        o = o + mix(n, m);
+        p = p + mix(o, n);
+        print(a + b + c + d + e + f + g + h + m + n + o + p);
+        i = i + 1;
+    }
+    print(p);
+    return 0;
+}

@@ -1,0 +1,21 @@
+enum List { Nil, Cons(h: int, t: List) }
+
+fn listlen(l: List) -> int {
+    var n = 0;
+    var cur = l;
+    var done = 0;
+    while (done == 0) {
+        match (cur) {
+            Cons(h, t) => { n = n + 1; cur = t; }
+            Nil => { done = 1; }
+        }
+    }
+    return n;
+}
+
+fn main() -> int {
+    var c = Cons(3, Nil);
+    var b = Cons(2, c);
+    var a = Cons(1, b);
+    return listlen(a);
+}

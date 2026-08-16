@@ -1,0 +1,868 @@
+// backend_reg.ore — register-based AArch64 codegen from the typed IR,
+// consuming regalloc.ore's ra_allocate (f.locs / f.nspills). Include AFTER
+// backend.ore (reuses its emit_runtime text via a throwaway Ctx), ir.ore
+// and regalloc.ore.
+//
+// Conventions (mirror src/codegen.rs, the reference emitter):
+//  - Operands are read IN PLACE from their allocated location: a pooled
+//    register's value is used directly (never copied into x9/x10 first, so
+//    no other live vreg can be clobbered); a spilled value is loaded into
+//    a scratch register (x16, x17, x0, x1 — never allocated by ra_allocate,
+//    never live across instructions or calls). Results are written directly
+//    into the destination's own register (or x16 + str for a spilled dst).
+//    This is safe because ra_allocate never hands the dst a register that
+//    still holds a live operand at the def point.
+//  - Crossing vregs (live across ICall/IPrint/IAlloc) are guaranteed by
+//    ra_verify to sit in callee-saved x19..x28 or spill slots, so loading
+//    call args into x0..x7 never clobbers a source.
+//  - Frame (all sp-relative, no x29 offsets):
+//      [sp, #0..16)                        variadic print arg area (printf
+//                                          reads [sp] as the first stack arg)
+//      [sp, #16+8*k)                       saved callee reg k (encoding order)
+//      [sp, #16+8*ncallee+8*s)             spill slot s
+//      [sp, #16+8*ncallee+8*nspills+8*s)   IR frame slot s (mutable vars)
+//    frame = align16(16 + 8*(ncallee + nspills + nslots)).
+//  - Labels: blocks "Rf<fi>_<bi>", epilogue "Lr<fi>" (one backend per
+//    process, so Lr<fi> never collides with the stack backend's labels).
+
+struct Kctx {
+    out: str,
+    lhead: ptr<LineNode>, // emitted pieces (linked list, O(1) append)
+    ltail: ptr<LineNode>,
+    label: int,
+    strcount: int,
+    strdata: str,
+    fail: int,     // ra_allocate failed on some function
+    ncallee: int,  // count of distinct callee-saved regs (encodings 7..16)
+    nspills: int,  // f.nspills of the function being emitted
+    nslots: int,   // f.nslots of the function being emitted
+}
+
+fn reg_new_ctx() -> Kctx {
+    return Kctx("", null, null, 0, 0, "", 0, 0, 0, 0);
+}
+
+// append a piece to the emit list (O(1); joined once at the end)
+fn reg_emit(c: Kctx, s: str) -> Kctx {
+    var n = LineNode(s, null);
+    var t = c.ltail;
+    if (t != null) { t.next = n; }
+    if (t == null) { c.lhead = n; }
+    c.ltail = n;
+    return c;
+}
+
+fn reg_emit_i(c: Kctx, v: int) -> Kctx {
+    return reg_emit(c, itoa(v));
+}
+
+// physical register name for a pool encoding: 0..6 -> x9..x15, 7..16 ->
+// x19..x28
+fn kreg_name(enc: int) -> str {
+    if (enc <= 6) { return cat("x", itoa(9 + enc)); }
+    return cat("x", itoa(19 + enc - 7));
+}
+
+// scratch register for spilled operands: x16, x17, x0, x1
+fn reg_scr_name(i: int) -> str {
+    if (i == 0) { return "x16"; }
+    if (i == 1) { return "x17"; }
+    if (i == 2) { return "x0"; }
+    return "x1";
+}
+
+// frame offsets (c.ncallee / c.nspills are set per function before blocks)
+fn reg_spill_off(c: Kctx, s: int) -> int { return 16 + 8 * c.ncallee + 8 * s; }
+fn reg_irslot_off(c: Kctx, s: int) -> int { return 16 + 8 * c.ncallee + 8 * c.nspills + 8 * s; }
+
+// emit a non-negative 64-bit immediate into reg via movz/movk chains
+// (same chunk logic as backend.ore's emit_mov_imm).
+fn reg_mov_imm(c: Kctx, reg: str, v: int) -> Kctx {
+    var c2 = c;
+    var q = v / 65536;
+    var c0 = v - q * 65536;
+    var q2 = q / 65536;
+    var c1 = q - q2 * 65536;
+    var q3 = q2 / 65536;
+    var c2v = q2 - q3 * 65536;
+    var c3 = q3;
+    c2 = reg_emit(c2, "    movz ");
+    c2 = reg_emit(c2, reg);
+    c2 = reg_emit(c2, ", #");
+    c2 = reg_emit_i(c2, c0);
+    c2 = reg_emit(c2, "\n");
+    if (c1 != 0) {
+        c2 = reg_emit(c2, "    movk ");
+        c2 = reg_emit(c2, reg);
+        c2 = reg_emit(c2, ", #");
+        c2 = reg_emit_i(c2, c1);
+        c2 = reg_emit(c2, ", lsl #16\n");
+    }
+    if (c2v != 0) {
+        c2 = reg_emit(c2, "    movk ");
+        c2 = reg_emit(c2, reg);
+        c2 = reg_emit(c2, ", #");
+        c2 = reg_emit_i(c2, c2v);
+        c2 = reg_emit(c2, ", lsl #32\n");
+    }
+    if (c3 != 0) {
+        c2 = reg_emit(c2, "    movk ");
+        c2 = reg_emit(c2, reg);
+        c2 = reg_emit(c2, ", #");
+        c2 = reg_emit_i(c2, c3);
+        c2 = reg_emit(c2, ", lsl #48\n");
+    }
+    return c2;
+}
+
+// the register an op result should be written into: the vreg's own pooled
+// register, or x16 when it is spilled/dead (caller then spills it out).
+fn reg_dst_reg(c: Kctx, f: ptr<IFn>, d: int) -> str {
+    var lv = f.locs[d];
+    if (lv >= 0) { return "x16"; }
+    if (lv == -100) { return "x16"; }
+    return kreg_name(0 - lv - 1);
+}
+
+// store an op result held in r into vreg d's location: spilled -> str,
+// pooled -> mov (skipped when r is already d's register), dead -> nothing.
+fn reg_store_dst(c: Kctx, f: ptr<IFn>, d: int, r: str) -> Kctx {
+    var c2 = c;
+    var lv = f.locs[d];
+    if (lv >= 0) {
+        c2 = reg_emit(c2, "    str ");
+        c2 = reg_emit(c2, r);
+        c2 = reg_emit(c2, ", [sp, #");
+        c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+        c2 = reg_emit(c2, "]\n");
+        return c2;
+    }
+    if (lv == -100) { return c2; }
+    var n = kreg_name(0 - lv - 1);
+    if (strcmp(n, r) != 0) {
+        c2 = reg_emit(c2, "    mov ");
+        c2 = reg_emit(c2, n);
+        c2 = reg_emit(c2, ", ");
+        c2 = reg_emit(c2, r);
+        c2 = reg_emit(c2, "\n");
+    }
+    return c2;
+}
+
+struct KOp {
+    c: Kctx,
+    reg: str,
+    scr: int,
+}
+
+// read operand v: pooled -> its register name (nothing emitted); spill ->
+// ldr into the next scratch register; dead sentinel -> mov scratch, xzr.
+fn reg_operand(c: Kctx, f: ptr<IFn>, v: int, scr: int) -> KOp {
+    var c2 = c;
+    var lv = f.locs[v];
+    if (lv >= 0) {
+        var r = reg_scr_name(scr);
+        c2 = reg_emit(c2, "    ldr ");
+        c2 = reg_emit(c2, r);
+        c2 = reg_emit(c2, ", [sp, #");
+        c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+        c2 = reg_emit(c2, "]\n");
+        return KOp(c2, r, scr + 1);
+    }
+    if (lv == -100) {
+        var r2 = reg_scr_name(scr);
+        c2 = reg_emit(c2, "    mov ");
+        c2 = reg_emit(c2, r2);
+        c2 = reg_emit(c2, ", xzr\n");
+        return KOp(c2, r2, scr + 1);
+    }
+    return KOp(c2, kreg_name(0 - lv - 1), scr);
+}
+
+struct KConst {
+    found: int,
+    val: int,
+}
+
+// whole-function scan: is v defined exactly once, and is that def an
+// IConst? (vregs are single-def by construction, so this just checks that
+// the one def is a constant.)
+fn reg_const_at(f: ptr<IFn>, v: int) -> KConst {
+    var ndef = 0;
+    var nconst = 0;
+    var val = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var d = inst_def(n.i);
+            if (d == v) {
+                ndef = ndef + 1;
+                var tag = -1;
+                match (n.i) { IConst(_, _, _) => { tag = 0; } _ => {} }
+                if (tag == 0) {
+                    var vv = 0;
+                    match (n.i) { IConst(_, _, x) => { vv = x; } _ => {} }
+                    nconst = nconst + 1;
+                    val = vv;
+                }
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    if (ndef == 1) {
+        if (nconst == 1) { return KConst(1, val); }
+    }
+    return KConst(0, 0);
+}
+
+// is the value of an ILoad/IStore idx foldable into a scaled #imm offset?
+fn reg_fold_off(cf: KConst) -> int {
+    if (cf.found == 0) { return 0; }
+    var off8 = 8 * cf.val;
+    if (off8 < 0) { return 0; }
+    if (off8 > 32760) { return 0; }
+    return 1;
+}
+
+// int binop/cmp emission, three-address form: result into rd (x0 is a free
+// scratch for the mod sequence; binops have at most 2 spilled operands so
+// x0/x1 are never in use here).
+fn reg_binop(c: Kctx, op: int, rd: str, ra: str, rb: str) -> Kctx {
+    var c2 = c;
+    if (op == 0) {
+        c2 = reg_emit(c2, "    add ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 1) {
+        c2 = reg_emit(c2, "    sub ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 2) {
+        c2 = reg_emit(c2, "    mul ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 3) {
+        c2 = reg_emit(c2, "    sdiv ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 6) {
+        c2 = reg_emit(c2, "    neg ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, "\n");
+    }
+    if (op == 7) {
+        c2 = reg_emit(c2, "    eor ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", #1\n");
+    }
+    if (op == 20 || op == 22) {
+        c2 = reg_emit(c2, "    and ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 21 || op == 23) {
+        c2 = reg_emit(c2, "    orr ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 24) {
+        c2 = reg_emit(c2, "    eor ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 25) {
+        c2 = reg_emit(c2, "    lsl ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 26) {
+        c2 = reg_emit(c2, "    asr ");
+        c2 = reg_emit(c2, rd); c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+    }
+    if (op == 27) {
+        c2 = reg_emit(c2, "    sdiv x0, "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+        c2 = reg_emit(c2, "    msub "); c2 = reg_emit(c2, rd);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, ", x0, ");
+        c2 = reg_emit(c2, ra); c2 = reg_emit(c2, "\n");
+    }
+    if (op >= 10 && op <= 15) {
+        var cond = "eq";
+        if (op == 13) { cond = "ne"; }
+        if (op == 10) { cond = "lt"; }
+        if (op == 11) { cond = "gt"; }
+        if (op == 14) { cond = "le"; }
+        if (op == 15) { cond = "ge"; }
+        c2 = reg_emit(c2, "    cmp "); c2 = reg_emit(c2, ra);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rb); c2 = reg_emit(c2, "\n");
+        c2 = reg_emit(c2, "    cset "); c2 = reg_emit(c2, rd);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, cond); c2 = reg_emit(c2, "\n");
+    }
+    return c2;
+}
+
+// string literal: collect .asciz, then adrp/add into the dst location
+fn reg_str(c: Kctx, f: ptr<IFn>, s: str, d: int) -> Kctx {
+    var c2 = c;
+    var l = cat("Lstr", itoa(c2.strcount));
+    c2.strcount = c2.strcount + 1;
+    var dd = cat(c2.strdata, l);
+    dd = cat(dd, ": .asciz \"");
+    dd = cat(dd, s);
+    dd = cat(dd, "\"\n");
+    c2.strdata = dd;
+    var rd = reg_dst_reg(c2, f, d);
+    c2 = reg_emit(c2, "    adrp "); c2 = reg_emit(c2, rd);
+    c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, l); c2 = reg_emit(c2, "@PAGE\n");
+    c2 = reg_emit(c2, "    add "); c2 = reg_emit(c2, rd);
+    c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rd);
+    c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, l); c2 = reg_emit(c2, "@PAGEOFF\n");
+    return reg_store_dst(c2, f, d, rd);
+}
+
+// the k-th instruction emitter; one case per Inst variant
+fn reg_inst(c: Kctx, f: ptr<IFn>, i: Inst, fi: int) -> Kctx {
+    var c2 = c;
+    var tag = -1;
+    match (i) {
+        IConst(_, _, _) => { tag = 0; }
+        IStrC(_, _) => { tag = 1; }
+        IBin(_, _, _, _) => { tag = 2; }
+        ICmp(_, _, _, _) => { tag = 3; }
+        IUn(_, _, _) => { tag = 4; }
+        IMov(_, _) => { tag = 5; }
+        ILoad(_, _, _) => { tag = 6; }
+        IStore(_, _, _) => { tag = 7; }
+        IAlloc(_, _) => { tag = 8; }
+        ICall(_, _, _) => { tag = 9; }
+        IPrint(_, _) => { tag = 10; }
+        IRet(_) => { tag = 11; }
+        IBr(_, _, _) => { tag = 12; }
+        INop => { tag = 13; }
+    }
+    if (tag == 0) {
+        var d = 0; var v = 0;
+        match (i) { IConst(dd, _, vv) => { d = dd; v = vv; } _ => {} }
+        var rd = reg_dst_reg(c2, f, d);
+        if (v < 0) {
+            if (v == 0 - 9223372036854775807 - 1) {
+                // INT64_MIN: 2^62 then shift (reg_mov_imm takes only
+                // non-negative values, and 0-INT64_MIN wraps to itself)
+                c2 = reg_mov_imm(c2, rd, 4611686018427387904);
+                c2 = reg_emit(c2, "    lsl "); c2 = reg_emit(c2, rd);
+                c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rd);
+                c2 = reg_emit(c2, ", #1\n");
+            } else {
+                c2 = reg_mov_imm(c2, rd, 0 - v);
+                c2 = reg_emit(c2, "    neg "); c2 = reg_emit(c2, rd);
+                c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, rd);
+                c2 = reg_emit(c2, "\n");
+            }
+            return reg_store_dst(c2, f, d, rd);
+        }
+        c2 = reg_mov_imm(c2, rd, v);
+        return reg_store_dst(c2, f, d, rd);
+    }
+    if (tag == 1) {
+        var d = 0; var s = "";
+        match (i) { IStrC(dd, ss) => { d = dd; s = ss; } _ => {} }
+        return reg_str(c2, f, s, d);
+    }
+    if (tag == 2 || tag == 3) {
+        var op = 0; var d = 0; var a = 0; var b = 0;
+        if (tag == 2) {
+            match (i) { IBin(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        } else {
+            match (i) { ICmp(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        }
+        var opa = reg_operand(c2, f, a, 0);
+        var opb = reg_operand(opa.c, f, b, opa.scr);
+        c2 = opb.c;
+        var rd = reg_dst_reg(c2, f, d);
+        c2 = reg_binop(c2, op, rd, opa.reg, opb.reg);
+        return reg_store_dst(c2, f, d, rd);
+    }
+    if (tag == 4) {
+        var op = 0; var d = 0; var s = 0;
+        match (i) { IUn(o, dd, ss) => { op = o; d = dd; s = ss; } _ => {} }
+        var ops = reg_operand(c2, f, s, 0);
+        c2 = ops.c;
+        var rd = reg_dst_reg(c2, f, d);
+        if (op == 6) {
+            c2 = reg_emit(c2, "    neg "); c2 = reg_emit(c2, rd);
+            c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ops.reg);
+            c2 = reg_emit(c2, "\n");
+        } else if (op == 28) {
+            c2 = reg_emit(c2, "    mvn "); c2 = reg_emit(c2, rd);
+            c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ops.reg);
+            c2 = reg_emit(c2, "\n");
+        } else {
+            c2 = reg_emit(c2, "    eor "); c2 = reg_emit(c2, rd);
+            c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ops.reg);
+            c2 = reg_emit(c2, ", #1\n");
+        }
+        return reg_store_dst(c2, f, d, rd);
+    }
+    if (tag == 5) {
+        var d = 0; var s = 0;
+        match (i) { IMov(dd, ss) => { d = dd; s = ss; } _ => {} }
+        var ops = reg_operand(c2, f, s, 0);
+        c2 = ops.c;
+        var lv = f.locs[d];
+        if (lv >= 0) {
+            c2 = reg_emit(c2, "    str "); c2 = reg_emit(c2, ops.reg);
+            c2 = reg_emit(c2, ", [sp, #");
+            c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+            c2 = reg_emit(c2, "]\n");
+            return c2;
+        }
+        if (lv == -100) { return c2; }
+        var dn = kreg_name(0 - lv - 1);
+        if (strcmp(dn, ops.reg) != 0) {
+            c2 = reg_emit(c2, "    mov "); c2 = reg_emit(c2, dn);
+            c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, ops.reg);
+            c2 = reg_emit(c2, "\n");
+        }
+        return c2;
+    }
+    if (tag == 6) {
+        var d = 0; var base = 0; var idx = 0;
+        match (i) { ILoad(dd, bb, ii) => { d = dd; base = bb; idx = ii; } _ => {} }
+        var rd = reg_dst_reg(c2, f, d);
+        if (base < 0) {
+            c2 = reg_emit(c2, "    ldr "); c2 = reg_emit(c2, rd);
+            c2 = reg_emit(c2, ", [sp, #");
+            c2 = reg_emit_i(c2, reg_irslot_off(c2, idx));
+            c2 = reg_emit(c2, "]\n");
+            return reg_store_dst(c2, f, d, rd);
+        }
+        var cf = reg_const_at(f, idx);
+        var fold = reg_fold_off(cf);
+        var opb = reg_operand(c2, f, base, 0);
+        c2 = opb.c;
+        if (fold == 1) {
+            c2 = reg_emit(c2, "    ldr "); c2 = reg_emit(c2, rd);
+            c2 = reg_emit(c2, ", [");
+            c2 = reg_emit(c2, opb.reg);
+            c2 = reg_emit(c2, ", #");
+            c2 = reg_emit_i(c2, 8 * cf.val);
+            c2 = reg_emit(c2, "]\n");
+        } else {
+            // load the index into its scratch register BEFORE emitting the
+            // instruction text, so a spill reload never interleaves
+            var opi = reg_operand(c2, f, idx, opb.scr);
+            c2 = opi.c;
+            c2 = reg_emit(c2, "    ldr "); c2 = reg_emit(c2, rd);
+            c2 = reg_emit(c2, ", [");
+            c2 = reg_emit(c2, opb.reg);
+            c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, opi.reg);
+            c2 = reg_emit(c2, ", lsl #3]\n");
+        }
+        return reg_store_dst(c2, f, d, rd);
+    }
+    if (tag == 7) {
+        var base = 0; var idx = 0; var v = 0;
+        match (i) { IStore(bb, ii, vv) => { base = bb; idx = ii; v = vv; } _ => {} }
+        if (base < 0) {
+            var opv = reg_operand(c2, f, v, 0);
+            c2 = opv.c;
+            c2 = reg_emit(c2, "    str "); c2 = reg_emit(c2, opv.reg);
+            c2 = reg_emit(c2, ", [sp, #");
+            c2 = reg_emit_i(c2, reg_irslot_off(c2, idx));
+            c2 = reg_emit(c2, "]\n");
+            return c2;
+        }
+        var cf = reg_const_at(f, idx);
+        var fold = reg_fold_off(cf);
+        var opb = reg_operand(c2, f, base, 0);
+        c2 = opb.c;
+        if (fold == 1) {
+            var opv2 = reg_operand(c2, f, v, opb.scr);
+            c2 = opv2.c;
+            c2 = reg_emit(c2, "    str "); c2 = reg_emit(c2, opv2.reg);
+            c2 = reg_emit(c2, ", ["); c2 = reg_emit(c2, opb.reg);
+            c2 = reg_emit(c2, ", #");
+            c2 = reg_emit_i(c2, 8 * cf.val);
+            c2 = reg_emit(c2, "]\n");
+            return c2;
+        }
+        var opi = reg_operand(c2, f, idx, opb.scr);
+        var opv3 = reg_operand(opi.c, f, v, opi.scr);
+        c2 = opv3.c;
+        c2 = reg_emit(c2, "    str "); c2 = reg_emit(c2, opv3.reg);
+        c2 = reg_emit(c2, ", ["); c2 = reg_emit(c2, opb.reg);
+        c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, opi.reg);
+        c2 = reg_emit(c2, ", lsl #3]\n");
+        return c2;
+    }
+    if (tag == 8) {
+        var d = 0; var n = 0;
+        match (i) { IAlloc(dd, nn) => { d = dd; n = nn; } _ => {} }
+        var lv = f.locs[n];
+        if (lv >= 0) {
+            c2 = reg_emit(c2, "    ldr x0, [sp, #");
+            c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+            c2 = reg_emit(c2, "]\n");
+        } else if (lv == -100) {
+            c2 = reg_emit(c2, "    mov x0, xzr\n");
+        } else {
+            var n0 = kreg_name(0 - lv - 1);
+            if (strcmp(n0, "x0") != 0) {
+                c2 = reg_emit(c2, "    mov x0, "); c2 = reg_emit(c2, n0);
+                c2 = reg_emit(c2, "\n");
+            }
+        }
+        c2 = reg_emit(c2, "    bl _malloc\n");
+        return reg_store_dst(c2, f, d, "x0");
+    }
+    if (tag == 9) {
+        match (i) {
+            ICall(d, name, args) => {
+                // move args into x0..x7; every call arg is crossing, so its
+                // location is callee-saved or a spill — never x0..x7
+                var p = args;
+                var k = 0;
+                while (p != null) {
+                    var xk = cat("x", itoa(k));
+                    var lv = f.locs[p.v];
+                    if (lv >= 0) {
+                        c2 = reg_emit(c2, "    ldr "); c2 = reg_emit(c2, xk);
+                        c2 = reg_emit(c2, ", [sp, #");
+                        c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+                        c2 = reg_emit(c2, "]\n");
+                    } else if (lv == -100) {
+                        c2 = reg_emit(c2, "    mov "); c2 = reg_emit(c2, xk);
+                        c2 = reg_emit(c2, ", xzr\n");
+                    } else {
+                        var n0 = kreg_name(0 - lv - 1);
+                        if (strcmp(n0, xk) != 0) {
+                            c2 = reg_emit(c2, "    mov "); c2 = reg_emit(c2, xk);
+                            c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, n0);
+                            c2 = reg_emit(c2, "\n");
+                        }
+                    }
+                    p = p.next;
+                    k = k + 1;
+                }
+                if (strcmp(name, "cat") == 0) {
+                    c2 = reg_emit(c2, "    bl _ore_cat\n");
+                } else if (strcmp(name, "itoa") == 0) {
+                    c2 = reg_emit(c2, "    bl _ore_itoa\n");
+                } else if (strcmp(name, "len") == 0) {
+                    c2 = reg_emit(c2, "    bl _strlen\n");
+                } else if (strcmp(name, "strcmp") == 0) {
+                    c2 = reg_emit(c2, "    bl _strcmp\n");
+                } else if (strcmp(name, "code") == 0) {
+                    c2 = reg_emit(c2, "    ldrb w0, [x0, x1]\n");
+                } else if (strcmp(name, "slice") == 0) {
+                    c2 = reg_emit(c2, "    bl _ore_slice\n");
+                } else {
+                    c2 = reg_emit(c2, "    bl _"); c2 = reg_emit(c2, name);
+                    c2 = reg_emit(c2, "\n");
+                }
+                if (d >= 0) {
+                    c2 = reg_store_dst(c2, f, d, "x0");
+                }
+            }
+            _ => {}
+        }
+        return c2;
+    }
+    if (tag == 10) {
+        var v = 0; var t = 0;
+        match (i) { IPrint(vv, tt) => { v = vv; t = tt; } _ => {} }
+        if (v < 0) {
+            // print-empty: print an empty line. FZ-ABI-009: NULL %s used to
+            // fault on the freestanding path — the empty literal makes every
+            // path print exactly the interpreter's bare newline.
+            c2 = reg_emit(c2, "    adrp x1, Lstr_empty@PAGE\n");
+            c2 = reg_emit(c2, "    add x1, x1, Lstr_empty@PAGEOFF\n");
+            c2 = reg_emit(c2, "    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+            return c2;
+        }
+        var lv = f.locs[v];
+        if (lv >= 0) {
+            c2 = reg_emit(c2, "    ldr x0, [sp, #");
+            c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+            c2 = reg_emit(c2, "]\n");
+        } else if (lv == -100) {
+            c2 = reg_emit(c2, "    mov x0, xzr\n");
+        } else {
+            var n0 = kreg_name(0 - lv - 1);
+            if (strcmp(n0, "x0") != 0) {
+                c2 = reg_emit(c2, "    mov x0, "); c2 = reg_emit(c2, n0);
+                c2 = reg_emit(c2, "\n");
+            }
+        }
+        // FZ-FRONT-010: print(bool) must emit "true"/"false".
+        if (t == 2) {
+            var ln = c2.label;
+            c2.label = ln + 1;
+            var lb = cat("Lb", itoa(ln));
+            c2 = reg_emit(c2, "    cmp x0, xzr\n");
+            c2 = reg_emit(c2, "    adrp x1, Lstr_false@PAGE\n");
+            c2 = reg_emit(c2, "    add x1, x1, Lstr_false@PAGEOFF\n");
+            c2 = reg_emit(c2, "    b.eq ");
+            c2 = reg_emit(c2, lb);
+            c2 = reg_emit(c2, "\n");
+            c2 = reg_emit(c2, "    adrp x1, Lstr_true@PAGE\n");
+            c2 = reg_emit(c2, "    add x1, x1, Lstr_true@PAGEOFF\n");
+            c2 = reg_emit(c2, lb);
+            c2 = reg_emit(c2, ":\n");
+            c2 = reg_emit(c2, "    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+            return c2;
+        }
+        c2 = reg_emit(c2, "    mov x1, x0\n    str x1, [sp]\n    adrp x0, ");
+        if (t == 3) {
+            c2 = reg_emit(c2, "Lfmt_s");
+        } else {
+            c2 = reg_emit(c2, "Lfmt_i");
+        }
+        c2 = reg_emit(c2, "@PAGE\n    add x0, x0, ");
+        if (t == 3) {
+            c2 = reg_emit(c2, "Lfmt_s");
+        } else {
+            c2 = reg_emit(c2, "Lfmt_i");
+        }
+        c2 = reg_emit(c2, "@PAGEOFF\n    bl _printf\n");
+        return c2;
+    }
+    if (tag == 11) {
+        var v = 0;
+        match (i) { IRet(vv) => { v = vv; } _ => {} }
+        if (v < 0) {
+            c2 = reg_emit(c2, "    mov x0, xzr\n");
+        } else {
+            var lv = f.locs[v];
+            if (lv >= 0) {
+                c2 = reg_emit(c2, "    ldr x0, [sp, #");
+                c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+                c2 = reg_emit(c2, "]\n");
+            } else if (lv == -100) {
+                c2 = reg_emit(c2, "    mov x0, xzr\n");
+            } else {
+                var n0 = kreg_name(0 - lv - 1);
+                if (strcmp(n0, "x0") != 0) {
+                    c2 = reg_emit(c2, "    mov x0, "); c2 = reg_emit(c2, n0);
+                    c2 = reg_emit(c2, "\n");
+                }
+            }
+        }
+        c2 = reg_emit(c2, "    b Lr"); c2 = reg_emit_i(c2, fi);
+        c2 = reg_emit(c2, "\n");
+        return c2;
+    }
+    if (tag == 12) {
+        match (i) {
+            IBr(cond, tgt, el) => {
+                if (cond < 0) {
+                    c2 = reg_emit(c2, "    b Rf"); c2 = reg_emit_i(c2, fi);
+                    c2 = reg_emit(c2, "_"); c2 = reg_emit_i(c2, tgt.id);
+                    c2 = reg_emit(c2, "\n");
+                } else {
+                    var opc = reg_operand(c2, f, cond, 0);
+                    c2 = opc.c;
+                    c2 = reg_emit(c2, "    cbnz "); c2 = reg_emit(c2, opc.reg);
+                    c2 = reg_emit(c2, ", Rf"); c2 = reg_emit_i(c2, fi);
+                    c2 = reg_emit(c2, "_"); c2 = reg_emit_i(c2, tgt.id);
+                    c2 = reg_emit(c2, "\n    b Rf"); c2 = reg_emit_i(c2, fi);
+                    c2 = reg_emit(c2, "_"); c2 = reg_emit_i(c2, el.id);
+                    c2 = reg_emit(c2, "\n");
+                }
+            }
+            _ => {}
+        }
+        return c2;
+    }
+    return c2;
+}
+
+// is pool encoding enc (7..16) used by any vreg of f?
+fn reg_enc_used(f: ptr<IFn>, enc: int) -> int {
+    var want = 0 - (enc + 1);
+    var v = 0;
+    while (v < f.nvregs) {
+        if (f.locs[v] == want) { return 1; }
+        v = v + 1;
+    }
+    return 0;
+}
+
+// count of distinct callee-saved encodings in f.locs
+fn reg_callee_count(f: ptr<IFn>) -> int {
+    var n = 0;
+    var v = 0;
+    while (v < f.nvregs) {
+        var lv = f.locs[v];
+        if (lv <= -8) {
+            if (lv >= -17) { n = n + 1; }
+        }
+        v = v + 1;
+    }
+    return n;
+}
+
+// save callee-saved registers at [sp, #16+8*k] in encoding order; returns
+// the number saved.
+fn reg_save_callee(c: Kctx, f: ptr<IFn>) -> Kctx {
+    var c2 = c;
+    var k = 0;
+    var enc = 7;
+    while (enc <= 16) {
+        if (reg_enc_used(f, enc) == 1) {
+            c2 = reg_emit(c2, "    str "); c2 = reg_emit(c2, kreg_name(enc));
+            c2 = reg_emit(c2, ", [sp, #"); c2 = reg_emit_i(c2, 16 + 8 * k);
+            c2 = reg_emit(c2, "]\n");
+            k = k + 1;
+        }
+        enc = enc + 1;
+    }
+    return c2;
+}
+
+// restore callee-saved registers (encoding order; offsets are distinct so
+// the order does not matter).
+fn reg_restore_callee(c: Kctx, f: ptr<IFn>) -> Kctx {
+    var c2 = c;
+    var k = 0;
+    var enc = 7;
+    while (enc <= 16) {
+        if (reg_enc_used(f, enc) == 1) {
+            c2 = reg_emit(c2, "    ldr "); c2 = reg_emit(c2, kreg_name(enc));
+            c2 = reg_emit(c2, ", [sp, #"); c2 = reg_emit_i(c2, 16 + 8 * k);
+            c2 = reg_emit(c2, "]\n");
+            k = k + 1;
+        }
+        enc = enc + 1;
+    }
+    return c2;
+}
+
+// one function: ra_allocate, prologue, blocks, epilogue
+fn reg_emit_fn(c: Kctx, f: ptr<IFn>, fi: int) -> Kctx {
+    var c2 = c;
+    var rc = ra_allocate(f);
+    if (rc != 0) {
+        c2.fail = 1;
+        return c2;
+    }
+    c2.ncallee = reg_callee_count(f);
+    c2.nspills = f.nspills;
+    c2.nslots = f.nslots;
+    var frame = 16 + 8 * (c2.ncallee + f.nspills + f.nslots);
+    var rem = frame - (frame / 16) * 16;
+    if (rem != 0) { frame = frame + 8; }
+    c2 = reg_emit(c2, ".p2align 2\n.globl _"); c2 = reg_emit(c2, f.name);
+    c2 = reg_emit(c2, "\n_"); c2 = reg_emit(c2, f.name);
+    c2 = reg_emit(c2, ":\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+    c2 = reg_mov_imm(c2, "x16", frame);
+    c2 = reg_emit(c2, "    sub sp, sp, x16\n");
+    c2 = reg_save_callee(c2, f);
+    // params arrive in x0..x7; move into their allocated locations
+    var i = 0;
+    while (i < f.nparams) {
+        var lv = f.locs[i];
+        var xi = cat("x", itoa(i));
+        if (lv >= 0) {
+            c2 = reg_emit(c2, "    str "); c2 = reg_emit(c2, xi);
+            c2 = reg_emit(c2, ", [sp, #");
+            c2 = reg_emit_i(c2, reg_spill_off(c2, lv));
+            c2 = reg_emit(c2, "]\n");
+        } else if (lv != -100) {
+            var n0 = kreg_name(0 - lv - 1);
+            if (strcmp(n0, xi) != 0) {
+                c2 = reg_emit(c2, "    mov "); c2 = reg_emit(c2, n0);
+                c2 = reg_emit(c2, ", "); c2 = reg_emit(c2, xi);
+                c2 = reg_emit(c2, "\n");
+            }
+        }
+        i = i + 1;
+    }
+    // blocks
+    var b = f.blocks;
+    while (b != null) {
+        c2 = reg_emit(c2, "Rf"); c2 = reg_emit_i(c2, fi);
+        c2 = reg_emit(c2, "_"); c2 = reg_emit_i(c2, b.id);
+        c2 = reg_emit(c2, ":\n");
+        var n = b.insts;
+        while (n != null) {
+            c2 = reg_inst(c2, f, n.i, fi);
+            n = n.next;
+        }
+        b = b.next;
+    }
+    // epilogue
+    c2 = reg_emit(c2, "Lr"); c2 = reg_emit_i(c2, fi);
+    c2 = reg_emit(c2, ":\n");
+    c2 = reg_restore_callee(c2, f);
+    c2 = reg_mov_imm(c2, "x16", frame);
+    c2 = reg_emit(c2, "    add sp, sp, x16\n");
+    c2 = reg_emit(c2, "    ldp x29, x30, [sp], #16\n    ret\n");
+    return c2;
+}
+
+// whole program: _start, extern decls, functions, runtime, const sections.
+// Returns "" when ra_allocate failed (caller prints RA-INTERNAL).
+fn reg_emit_prog(p: IProg, fns: ptr<FnSig>) -> str {
+    var c = reg_new_ctx();
+    c = reg_emit(c, ".section __TEXT,__text\n");
+    c = reg_emit(c, ".globl _start\n_start:\n");
+    c = reg_emit(c, "    adrp x2, _ore_argc_data@PAGE\n");
+    c = reg_emit(c, "    str x0, [x2, _ore_argc_data@PAGEOFF]\n");
+    c = reg_emit(c, "    adrp x2, _ore_argv_data@PAGE\n");
+    c = reg_emit(c, "    str x1, [x2, _ore_argv_data@PAGEOFF]\n");
+    c = reg_emit(c, "    bl _main\n");
+    c = reg_emit(c, "    bl _exit\n");
+    // extern declarations (extern fns are not in the IR fn list)
+    var s = fns;
+    while (s != null) {
+        if (s.isextern == 1) {
+            c = reg_emit(c, ".extern _"); c = reg_emit(c, s.name);
+            c = reg_emit(c, "\n");
+        }
+        s = s.next;
+    }
+    var cur = p.fns;
+    var fi = 0;
+    while (cur != null) {
+        c = reg_emit_fn(c, cur, fi);
+        fi = fi + 1;
+        cur = cur.next;
+    }
+    if (c.fail == 1) { return ""; }
+    // runtime helpers: reuse backend.ore's emit_runtime text verbatim
+    var rc2 = new_ctx();
+    rc2 = emit_runtime(rc2);
+    rc2 = c_finish(rc2);
+    c = reg_emit(c, rc2.out);
+    // join the emitted piece list into one string (balanced pair-wise,
+    // same scheme as backend.ore's c_finish)
+    var h = c.lhead;
+    var more = 0;
+    if (h != null) {
+        if (h.next != null) { more = 1; }
+    }
+    while (more == 1) {
+        h = c_join_pass(h);
+        more = 0;
+        if (h != null) {
+            if (h.next != null) { more = 1; }
+        }
+    }
+    if (h != null) { c.out = h.s; }
+    var out = c.out;
+    out = cat(out, "\n.section __TEXT,__const\nLfmt_i: .asciz \"%lld\\n\"\n");
+    out = cat(out, "Lfmt_f: .asciz \"%.10g\\n\"\nLfmt_s: .asciz \"%s\\n\"\n");
+    out = cat(out, "Lstr_empty: .asciz \"\"\nLslice_err: .asciz \"slice out of range\\n\"\nLstr_true: .asciz \"true\"\nLstr_false: .asciz \"false\"\n");
+    if (len(c.strdata) > 0) {
+        out = cat(out, c.strdata);
+    }
+    return out;
+}

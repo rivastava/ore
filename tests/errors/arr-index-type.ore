@@ -1,0 +1,5 @@
+fn main() -> int {
+    let a = [1, 2];
+    print(a[1.5]);
+    return 0;
+}

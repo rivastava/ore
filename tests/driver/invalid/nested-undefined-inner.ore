@@ -1,0 +1,7 @@
+fn outer(x: int) -> int {
+    var y = x;
+    return inner(y);
+}
+fn main() -> int {
+    return outer(1);
+}

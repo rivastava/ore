@@ -1,0 +1,365 @@
+// ore's own recursive-descent parser (Pratt expressions), written in ore.
+// Tokenizes a source string into arrays, parses top-level functions,
+// statements and expressions, and prints the parsed structure.
+
+fn is_digit(c: int) -> bool { return c >= 48 && c <= 57; }
+fn is_alpha(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+fn is_space(c: int) -> bool { return c == 32 || c == 10 || c == 9 || c == 13; }
+
+fn is_op_char(c: int) -> bool {
+    return c == 43 || c == 45 || c == 42 || c == 47 || c == 61 || c == 40 || c == 41
+        || c == 123 || c == 125 || c == 59 || c == 44 || c == 58 || c == 60 || c == 62
+        || c == 46;
+}
+
+extern fn strcmp(a: str, b: str) -> int;
+
+fn ident_kind(src: str, s: int, e: int) -> int {
+    var w = slice(src, s, e);
+    if (strcmp(w, "fn") == 0) { return 5; }
+    if (strcmp(w, "let") == 0) { return 6; }
+    if (strcmp(w, "var") == 0) { return 7; }
+    if (strcmp(w, "if") == 0) { return 8; }
+    if (strcmp(w, "else") == 0) { return 9; }
+    if (strcmp(w, "while") == 0) { return 10; }
+    if (strcmp(w, "return") == 0) { return 11; }
+    return 0;
+}
+
+// token kinds
+// 0 ident, 1 int, 2 float, 3 str, 4 op
+// 5 fn, 6 let, 7 var, 8 if, 9 else, 10 while, 11 return, 12 arrow, 13 lbrace,
+// 14 rb, 15 lparen, 16 rp, 17 semi, 18 colon, 19 comma, 20 eq, 21 eof
+
+fn lex_all(src: str, kinds: ptr, starts: ptr, ends: ptr, n: int) -> int {
+    var i = 0;
+    var ns = len(src);
+    var count = 0;
+    while (i < ns) {
+        var c = code(src, i);
+        if (is_space(c)) { i = i + 1; continue; }
+        var start = i;
+        if (is_alpha(c)) {
+            while (i < ns && is_alpha(code(src, i))) { i = i + 1; }
+            kinds[count] = ident_kind(src, start, i);
+            starts[count] = start;
+            ends[count] = i;
+            count = count + 1;
+            continue;
+        }
+        if (is_digit(c)) {
+            while (i < ns && is_digit(code(src, i))) { i = i + 1; }
+            kinds[count] = 1;
+            starts[count] = start;
+            ends[count] = i;
+            count = count + 1;
+            continue;
+        }
+        // two-char ops first
+        var k2 = -1;
+        if (i + 1 < ns) {
+            var c1 = code(src, i);
+            var c2 = code(src, i + 1);
+            if (c1 == 61 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 33 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 60 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 62 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 45 && c2 == 62) { k2 = 12; i = i + 2; }
+            if (c1 == 38 && c2 == 38) { k2 = 4; i = i + 2; }
+            if (c1 == 124 && c2 == 124) { k2 = 4; i = i + 2; }
+        }
+        if (k2 >= 0) {
+            kinds[count] = k2;
+            starts[count] = start;
+            ends[count] = i;
+            count = count + 1;
+            continue;
+        }
+        if (is_op_char(c)) {
+            var k = 4;
+            if (c == 40) { k = 15; }
+            if (c == 41) { k = 16; }
+            if (c == 123) { k = 13; }
+            if (c == 125) { k = 14; }
+            if (c == 59) { k = 17; }
+            if (c == 58) { k = 18; }
+            if (c == 44) { k = 19; }
+            if (c == 61) { k = 20; }
+            kinds[count] = k;
+            starts[count] = start;
+            ends[count] = i + 1;
+            count = count + 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    kinds[count] = 21;
+    starts[count] = ns;
+    ends[count] = ns;
+    return count + 1;
+}
+
+struct Parser {
+    src: str,
+    kinds: ptr,
+    starts: ptr,
+    ends: ptr,
+    n: int,
+    pos: int,
+    indent: int,
+}
+
+fn tok_is(p: Parser, k: int) -> bool { return p.kinds[p.pos] == k; }
+fn tok_kind(p: Parser) -> int { return p.kinds[p.pos]; }
+fn bump(p: Parser) -> Parser {
+    var q = p;
+    q.pos = p.pos + 1;
+    return q;
+}
+fn expect(p: Parser, k: int, what: str) -> Parser {
+    var p = p;
+    if (tok_is(p, k)) {
+        return bump(p);
+    }
+    print("PARSE ERROR: expected ");
+    print(what);
+    print(" at token ");
+    print(p.kinds[p.pos]);
+    return p;
+}
+
+fn indent_line(p: Parser) -> Parser {
+    var i = 0;
+    while (i < p.indent) { print("  "); i = i + 1; }
+    return p;
+}
+
+// precedence: || < && < == != < < <= > >= < + - < * / % < unary
+fn prec_of(k: int) -> int {
+    if (k == 4) {
+        // distinguish by text is complex; the ore subset uses:
+        // handled via kind+peek in the caller
+        return 0;
+    }
+    return 0;
+}
+
+fn is_binop(p: Parser) -> bool {
+    var k = tok_kind(p);
+    if (k == 4) { return true; }
+    return false;
+}
+
+// parse a primary: ident | int | ( expr ) | call name(args)
+fn parse_primary(p: Parser) -> Parser {
+    var p = p;
+    p = indent_line(p);
+    var k = tok_kind(p);
+    if (k == 0) {
+        print("IDENT\n");
+        return bump(p);
+    }
+    if (k == 1) {
+        print("INT\n");
+        return bump(p);
+    }
+    if (k == 15) {
+        print("LPAREN\n");
+        p = bump(p);
+        p = parse_expr(p);
+        if (tok_is(p, 16)) {
+            print("RPAREN\n");
+            p = bump(p);
+        }
+        return p;
+    }
+    print("PRIM?");
+    print(k);
+    print("\n");
+    return bump(p);
+}
+
+fn parse_unary(p: Parser) -> Parser {
+    var p = p;
+    if (tok_kind(p) == 4) {
+        p = indent_line(p);
+        print("UNARY\n");
+        p = bump(p);
+        return parse_unary(p);
+    }
+    return parse_primary(p);
+}
+
+fn parse_mul(p: Parser) -> Parser {
+    var p = p;
+    p = parse_unary(p);
+    while (tok_kind(p) == 4) {
+        p = indent_line(p);
+        print("BIN\n");
+        p = bump(p);
+        p = parse_unary(p);
+    }
+    return p;
+}
+
+fn parse_add(p: Parser) -> Parser {
+    var p = p;
+    p = parse_mul(p);
+    while (tok_kind(p) == 4) {
+        p = indent_line(p);
+        print("BIN\n");
+        p = bump(p);
+        p = parse_mul(p);
+    }
+    return p;
+}
+
+fn parse_cmp(p: Parser) -> Parser {
+    var p = p;
+    p = parse_add(p);
+    while (tok_kind(p) == 4) {
+        p = indent_line(p);
+        print("CMP\n");
+        p = bump(p);
+        p = parse_add(p);
+    }
+    return p;
+}
+
+fn parse_expr(p: Parser) -> Parser {
+    var p = p;
+    return parse_cmp(p);
+}
+
+fn parse_block(p: Parser) -> Parser {
+    var p = p;
+    p = expect(p, 13, "'{'");
+    while (!tok_is(p, 14)) {
+        p = parse_stmt(p);
+        if (tok_is(p, 21)) { break; }
+    }
+    p = expect(p, 14, "'}'");
+    return p;
+}
+
+fn parse_stmt(p: Parser) -> Parser {
+    var p = p;
+    p = indent_line(p);
+    var k = tok_kind(p);
+    if (k == 8) {
+        // if
+        print("IF\n");
+        p = bump(p);
+        p = expect(p, 15, "'('");
+        p = parse_expr(p);
+        p = expect(p, 16, "')'");
+        p.indent = p.indent + 1;
+        p = parse_block(p);
+        p.indent = p.indent - 1;
+        if (tok_is(p, 9)) {
+            p = indent_line(p);
+            print("ELSE\n");
+            p = bump(p);
+            p = parse_block(p);
+        }
+        return p;
+    }
+    if (k == 10) {
+        print("WHILE\n");
+        p = bump(p);
+        p = expect(p, 15, "'('");
+        p = parse_expr(p);
+        p = expect(p, 16, "')'");
+        p.indent = p.indent + 1;
+        p = parse_block(p);
+        p.indent = p.indent - 1;
+        return p;
+    }
+    if (k == 11) {
+        print("RETURN\n");
+        p = bump(p);
+        if (!tok_is(p, 17)) {
+            p = parse_expr(p);
+        }
+        p = expect(p, 17, "';'");
+        return p;
+    }
+    if (k == 6 || k == 7) {
+        if (k == 6) { print("LET\n"); } else { print("VAR\n"); }
+        p = bump(p);
+        p = parse_primary(p);
+        p = expect(p, 20, "'='");
+        p = parse_expr(p);
+        p = expect(p, 17, "';'");
+        return p;
+    }
+    // expression statement
+    // assignment: IDENT = expr
+    if (tok_is(p, 0) && p.kinds[p.pos + 1] == 20) {
+        print("ASSIGN\n");
+        p = parse_primary(p);
+        p = expect(p, 20, "'='");
+        p = parse_expr(p);
+        p = expect(p, 17, "';'");
+        return p;
+    }
+    print("EXPR\n");
+    p = parse_expr(p);
+    p = expect(p, 17, "';'");
+    return p;
+}
+
+fn parse_fn(p: Parser) -> Parser {
+    var p = p;
+    p = indent_line(p);
+    print("FN\n");
+    p = expect(p, 5, "'fn'");
+    p = parse_primary(p);
+    p = expect(p, 15, "'('");
+    while (!tok_is(p, 16)) {
+        p = parse_primary(p);
+        p = expect(p, 18, "':'");
+        p = parse_primary(p);
+        if (tok_is(p, 19)) { p = bump(p); }
+        if (tok_is(p, 21)) { break; }
+    }
+    p = expect(p, 16, "')'");
+    if (tok_is(p, 12)) {
+        p = bump(p);
+        p = parse_primary(p);
+    }
+    p.indent = p.indent + 1;
+    p = parse_block(p);
+    p.indent = p.indent - 1;
+    return p;
+}
+
+fn parse_program(p: Parser) -> Parser {
+    var p = p;
+    while (!tok_is(p, 21)) {
+        if (tok_is(p, 5)) {
+            p = parse_fn(p);
+        } else {
+            p = indent_line(p);
+            print("SKIP\n");
+            p = bump(p);
+        }
+    }
+    return p;
+}
+
+fn main() -> int {
+    var src = "fn add(a: int, b: int) -> int { var s = a + b * 2; if (s > 10 && s < 100) { return s - 1; } else { while (s > 0) { s = s - 3; } } return 0; }";
+    var n = 256;
+    var kinds = new Arr(n);
+    var starts = new Arr(n);
+    var ends = new Arr(n);
+    var ntoks = lex_all(src, kinds, starts, ends, n);
+    var p = Parser(src, kinds, starts, ends, ntoks, 0, 0);
+    p = parse_program(p);
+    print("DONE\n");
+    return 0;
+}

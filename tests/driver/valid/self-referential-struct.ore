@@ -1,0 +1,18 @@
+struct Node { v: int, next: ptr<Node> }
+
+fn sum(n: ptr<Node>) -> int {
+    var s = 0;
+    var cur = n;
+    while (cur != null) {
+        s = s + cur.v;
+        cur = cur.next;
+    }
+    return s;
+}
+
+fn main() -> int {
+    var n1 = Node(1, null);
+    var n2 = Node(2, n1);
+    var n3 = Node(3, n2);
+    return sum(n3);
+}

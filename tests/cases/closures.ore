@@ -1,0 +1,37 @@
+fn make_counter() -> fn() -> int {
+    var n = 0;
+    return fn() -> int {
+        n = n + 1;
+        return n;
+    };
+}
+
+fn apply(f: fn(int) -> int, x: int) -> int {
+    return f(x);
+}
+
+fn adder(a: int) -> fn(int) -> int {
+    return fn(x: int) -> int { return a + x; };
+}
+
+fn main() -> int {
+    var c = make_counter();
+    print(c());
+    print(c());
+    print(c());
+    var twice = fn(x: int) -> int { return x * 2; };
+    print(apply(twice, 21));
+    var add5 = adder(5);
+    var add10 = adder(10);
+    print(add5(1));
+    print(add10(1));
+    var base = 100;
+    var outer = fn(x: int) -> int {
+        var inner = fn(y: int) -> int {
+            return base + y;
+        };
+        return inner(x);
+    };
+    print(outer(5));
+    return 0;
+}

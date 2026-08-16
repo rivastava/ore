@@ -1,0 +1,13 @@
+// sum.ore — the freestanding proof: sum 1..5 = 15 through the FULL
+// ORE-owned pipeline (ORE source -> ORE compiler -> ORE assembler -> QEMU),
+// with no macOS/libc/libSystem beneath it.
+fn main() -> int {
+    var s = 0;
+    var i = 1;
+    while (i <= 5) {
+        s = s + i;
+        i = i + 1;
+    }
+    print(s);
+    return 0;
+}

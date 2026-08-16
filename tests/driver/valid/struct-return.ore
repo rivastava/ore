@@ -1,0 +1,10 @@
+struct Pair { a: int, b: int }
+fn main() -> int {
+    var r = Pair(21, 42);
+    print(r.a);
+    print(r.b);
+    var q = Pair(r.b, r.a);
+    print(q.a);
+    print(q.b);
+    return 0;
+}

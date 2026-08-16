@@ -1,0 +1,13 @@
+struct Acc { sum: int, n: int }
+fn main() -> int {
+    var a = Acc(0, 0);
+    var i = 0;
+    while (i < 5) {
+        a.sum = a.sum + i;
+        a.n = a.n + 1;
+        i = i + 1;
+    }
+    print(a.sum);
+    print(a.n);
+    return 0;
+}

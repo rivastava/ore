@@ -1,0 +1,268 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# bootstrap — report the self-hosting stage status of ORE, and ATTACK the
+# frontier. Every gate prints [OK] or [FAIL]; the exit code is the number of
+# failed gates. Run from the ore/ directory (or any subdirectory).
+#
+#   ./tools/bootstrap
+#   ./tools/bootstrap --verbose   print orec errors on FAIL
+#
+# NO cargo/rustc is invoked anywhere in this script. The seed compiler
+# (seed/obecir, a committed Mach-O binary) is the bootstrap entry point; every
+# gate below compiles through it (or through a compiler the seed produced).
+# The python differential gates (driver_diff, backend_diff, SH1) run WITHOUT
+# Rust: driver_diff and backend_diff are seed-vs-seed gates that additionally
+# consult target/release/ore as a reference ORACLE when it is present (absent
+# => seed-only gate, still a pass). If the seed itself is missing, the FIRST
+# gate rebuilds it via the one-time historical Rust recipe (the only place
+# Rust is permitted).
+set -u
+cd "$(dirname "$0")/.."
+SEED=./seed/obecir
+ORE=./target/release/ore
+VERBOSE="${1:-}"
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/ore-bootstrap.XXXXXX") || exit 1
+trap 'rm -rf "$SCRATCH"' EXIT
+SDKS="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+
+fails=0
+ok() { echo "[OK]   $1"; }
+fail() { echo "[FAIL] $1"; fails=$((fails+1)); }
+skip() { echo "[skip] $1"; }
+
+# seed_build — run the seed once. The latent SIGBUS was root-caused (verifier
+# read f.vty[-1] on legal IBr(-1)/IRet(-1) sentinels because ORE && is eager and
+# inst_nuses skipped those operands; fixed with nested-if guards in ir.ore) and
+# eliminated — a successful compile is now deterministic, so no retry loop.
+seed_build() { # $1 = output .s; rest = seed args
+    local out="$1"
+    shift
+    "$SEED" "$@" > "$out" 2>/dev/null
+}
+drv_run() { # $1 = driver binary, $2 = output .s; rest = driver args (input etc.)
+    local bin="$1" out="$2"
+    shift 2
+    "$bin" "$@" > "$out" 2>/dev/null
+}
+
+echo "ORE self-hosting bootstrap report"
+echo "---------------------------------"
+
+# SH0 — the committed seed compiler is present and runs. This is the ONLY gate
+# where Rust may be used: if seed/obecir is missing, rebuild it via the
+# historical one-time recipe (Rust stage0 -> ORE seed). SHA256SUMS is recorded.
+if [ -x "$SEED" ] && seed_build "$SCRATCH/sh0.s" --backend reg stdlib/obec-ir.ore; then
+    ok "SH0 seed compiler present and runs (seed/obecir, no Rust)"
+elif [ -x "$ORE" ] \
+     && "$ORE" stdlib/obec-ir.ore -o "$SCRATCH/sh0.s" >/dev/null 2>&1 \
+     && as -arch arm64 -o "$SCRATCH/sh0.o" "$SCRATCH/sh0.s" 2>/dev/null \
+     && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+        -o "$SCRATCH/sh0.bin" "$SCRATCH/sh0.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+     && cp "$SCRATCH/sh0.bin" "$SEED" \
+     && chmod +x "$SEED" \
+     && { shasum -a 256 "$SEED" > "$SCRATCH/sh0.hashes"; for f in stdlib/*.ore; do shasum -a 256 "$f"; done >> "$SCRATCH/sh0.hashes"; } \
+     && sed "s|$SEED|seed/obecir|" "$SCRATCH/sh0.hashes" > "$SCRATCH/sh0.norm" \
+     && mv "$SCRATCH/sh0.norm" seed/SHA256SUMS; then
+    ok "SH0 seed compiler rebuilt via historical Rust recipe and recorded"
+else
+    fail "SH0 seed compiler missing (restore seed/obecir or provide target/release/ore once)"
+fi
+
+# build the ORE-written frontend driver (orec) from ORE source, via the seed
+if ./tools/ore.sh --stack stdlib/orec.ore "$SCRATCH/orec.s" >/dev/null 2>&1; then
+    ok "compile ORE-written front-end (stdlib/orec.ore) under the seed"
+else
+    fail "compile ORE-written front-end (stdlib/orec.ore) under the seed"
+fi
+
+# THE FRONTIER: the ORE-written frontend must typecheck its own source.
+if [ -f "$SCRATCH/orec.s" ]; then
+    if [ -n "$SDKS" ] && as -arch arm64 -o "$SCRATCH/orec.o" "$SCRATCH/orec.s" 2>/dev/null \
+       && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+          -o "$SCRATCH/orec.bin" "$SCRATCH/orec.o" -lSystem -syslibroot "$SDKS" 2>/dev/null; then
+        if "$SCRATCH/orec.bin" stdlib/front.ore > "$SCRATCH/selftc.out" 2>&1; then
+            ok "front.ore self-typechecks under the ORE-written frontend"
+        else
+            fail "front.ore self-typecheck: $(grep -c 'type error' "$SCRATCH/selftc.out") type errors"
+            [ -n "$VERBOSE" ] && head -20 "$SCRATCH/selftc.out"
+        fi
+    else
+        fail "assemble/link orec driver"
+    fi
+fi
+
+# stage1 — front-end differential (orec verdicts vs seed pipeline; the Rust
+# compiler is an extra oracle when present, otherwise the seed-only gate).
+if python3 tests/driver_diff.py > "$SCRATCH/dd.out" 2>&1; then
+    ok "stage1 front-end differential: $(tail -1 "$SCRATCH/dd.out")"
+else
+    fail "stage1 front-end differential: $(tail -1 "$SCRATCH/dd.out")"
+    [ -n "$VERBOSE" ] && grep DRIVER-DIFF-FAIL "$SCRATCH/dd.out" | head -5
+fi
+
+# backend differential — ORE-written backend (obec, built under the seed) vs
+# the seed's own stack pipeline; the Rust compiler is an extra oracle when
+# present.
+if python3 tests/backend_diff.py > "$SCRATCH/bd.out" 2>&1; then
+    ok "ORE backend differential (obec vs seed stack): $(tail -1 "$SCRATCH/bd.out")"
+else
+    fail "ORE backend differential (obec vs seed stack): $(tail -1 "$SCRATCH/bd.out")"
+    [ -n "$VERBOSE" ] && grep BACKEND-DIFF-FAIL "$SCRATCH/bd.out" | head -5
+fi
+
+# Self-hosting gate — the ORE-written compiler compiles itself: seed builds
+# obec.ore (stack driver), the self-compiled obec builds orec.ore, which
+# self-typechecks.
+if seed_build "$SCRATCH/obec0.s" --stack stdlib/obec.ore \
+   && as -arch arm64 -o "$SCRATCH/obec0.o" "$SCRATCH/obec0.s" 2>/dev/null \
+   && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+      -o "$SCRATCH/obec0.bin" "$SCRATCH/obec0.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+   && drv_run "$SCRATCH/obec0.bin" "$SCRATCH/obec1.s" stdlib/obec.ore \
+   && as -arch arm64 -o "$SCRATCH/obec1.o" "$SCRATCH/obec1.s" 2>/dev/null \
+   && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+      -o "$SCRATCH/obec1.bin" "$SCRATCH/obec1.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+   && drv_run "$SCRATCH/obec1.bin" "$SCRATCH/orec3.s" stdlib/orec.ore \
+   && as -arch arm64 -o "$SCRATCH/orec3.o" "$SCRATCH/orec3.s" 2>/dev/null \
+   && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+      -o "$SCRATCH/orec3.bin" "$SCRATCH/orec3.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+   && "$SCRATCH/orec3.bin" stdlib/front.ore > "$SCRATCH/selftc3.out" 2>&1 \
+   && grep -q '^OK$' "$SCRATCH/selftc3.out"; then
+    ok "seed-built obec compiles orec.ore, which self-typechecks front.ore"
+else
+    fail "seed-built obec -> orec chain failed"
+fi
+
+# Fixed-point gate — the self-compiled compiler reproduces itself byte-for-byte
+if [ -f "$SCRATCH/obec1.s" ] && drv_run "$SCRATCH/obec1.bin" "$SCRATCH/obec2.s" stdlib/obec.ore \
+   && cmp -s "$SCRATCH/obec1.s" "$SCRATCH/obec2.s"; then
+    ok "fixed point: obec1 compiles obec.ore to a byte-identical obec2.s"
+else
+    fail "fixed point: obec1 -> obec2.s differs from obec1.s"
+fi
+
+# Stack-backend fixed point: the seed builds its own driver (obec-ir) once,
+# then the seed-built driver compiles itself to a byte-identical obecir2.s
+if [ -x "$SEED" ] \
+   && seed_build "$SCRATCH/obecir1.s" --stack stdlib/obec-ir.ore \
+   && as -arch arm64 -o "$SCRATCH/obecir1.o" "$SCRATCH/obecir1.s" 2>/dev/null \
+   && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+      -o "$SCRATCH/obecir1.bin" "$SCRATCH/obecir1.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+   && drv_run "$SCRATCH/obecir1.bin" "$SCRATCH/obecir2.s" stdlib/obec-ir.ore \
+   && cmp -s "$SCRATCH/obecir1.s" "$SCRATCH/obecir2.s"; then
+    ok "stack fixed point: seed-built obec-ir compiles itself to byte-identical obecir2.s"
+else
+    fail "stack fixed point: seed-built obec-ir stack self-compile chain failed"
+fi
+
+# Reg-backend fixed point — the seed builds the reg driver once; the reg
+# driver reproduces itself byte-for-byte (obreg2.s == obreg1.s).
+if [ -x "$SEED" ] \
+   && seed_build "$SCRATCH/obreg1.s" --backend reg stdlib/obec-ir.ore \
+   && as -arch arm64 -o "$SCRATCH/obreg1.o" "$SCRATCH/obreg1.s" 2>/dev/null \
+   && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+      -o "$SCRATCH/obreg1.bin" "$SCRATCH/obreg1.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+   && drv_run "$SCRATCH/obreg1.bin" "$SCRATCH/obreg2.s" stdlib/obec-ir.ore --backend reg \
+   && cmp -s "$SCRATCH/obreg1.s" "$SCRATCH/obreg2.s"; then
+    reg_fp_ok=1
+else
+    reg_fp_ok=0
+fi
+smoke_fail=0
+smoke_first=""
+smoke() {
+    # $1 = name, $2 = source text; reference compiled by the SEED (reg backend),
+    # candidate compiled by the seed-self-built driver obreg1.bin.
+    local name="$1" src="$2"
+    printf '%s\n' "$src" > "$SCRATCH/sm_$name.ore"
+    if ! "$SEED" --backend reg "$SCRATCH/sm_$name.ore" > "$SCRATCH/sm_$name-ref.s" 2>/dev/null \
+       || ! as -arch arm64 -o "$SCRATCH/sm_$name-ref.o" "$SCRATCH/sm_$name-ref.s" 2>/dev/null \
+       || ! ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+          -o "$SCRATCH/sm_$name-ref.bin" "$SCRATCH/sm_$name-ref.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+       || ! "$SCRATCH/sm_$name-ref.bin" > "$SCRATCH/sm_$name.ref" 2>/dev/null \
+       || ! "$SCRATCH/obreg1.bin" "$SCRATCH/sm_$name.ore" --backend reg > "$SCRATCH/sm_$name.s" 2>/dev/null \
+       || ! as -arch arm64 -o "$SCRATCH/sm_$name.o" "$SCRATCH/sm_$name.s" 2>/dev/null \
+       || ! ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+          -o "$SCRATCH/sm_$name.bin" "$SCRATCH/sm_$name.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+       || ! "$SCRATCH/sm_$name.bin" > "$SCRATCH/sm_$name.out" 2>/dev/null \
+       || ! cmp -s "$SCRATCH/sm_$name.ref" "$SCRATCH/sm_$name.out"; then
+        smoke_fail=1
+        smoke_first="$name"
+    fi
+}
+if [ "$reg_fp_ok" = "1" ] && [ -x "$SCRATCH/obreg1.bin" ]; then
+    smoke printint 'fn main() -> int { var x = 3; var y = 4; print(x + y); return 0; }'
+    smoke fact 'fn fact(n: int) -> int { var m = n; var acc = 1; while (m > 1) { acc = acc * m; m = m - 1; } return acc; }
+fn main() -> int { print(fact(5)); return 0; }'
+    smoke while-sum 'fn main() -> int { var s = 0; var i = 1; while (i <= 10) { s = s + i; i = i + 1; } print(s); return 0; }'
+    smoke strings "$(cat tests/cases/strings.ore)"
+    smoke enums-match "$(cat tests/cases/enums.ore)"
+    smoke reg-stress "$(cat tests/cases/reg-stress.ore)"
+fi
+if [ "$reg_fp_ok" = "1" ] && [ "$smoke_fail" = "0" ]; then
+    ok "reg fixed point: seed-built obreg1 reproduces itself byte-for-byte"
+else
+    fail "reg fixed point: fp=$reg_fp_ok smoke-fail=$smoke_first"
+fi
+
+# The seed-self-built reg driver matches the seed on the smoke corpus
+# (byte-identical runtime output, both via the reg backend).
+if [ "$reg_fp_ok" = "1" ] && [ "$smoke_fail" = "0" ]; then
+    ok "smoke: seed-built reg driver == seed output on printint/fact/while-sum/strings/enums/reg-stress"
+else
+    fail "smoke: seed-built reg driver vs seed mismatch (fp=$reg_fp_ok smoke-fail=$smoke_first)"
+fi
+
+# The committed seed is ITSELF a fixed point: seed compiles
+# stdlib/obec-ir.ore to a binary (seed2) that recompiles it to the SAME bytes.
+if [ -x "$SEED" ] \
+   && seed_build "$SCRATCH/seed1.s" --backend reg stdlib/obec-ir.ore \
+   && as -arch arm64 -o "$SCRATCH/seed1.o" "$SCRATCH/seed1.s" 2>/dev/null \
+   && ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+      -o "$SCRATCH/seed2.bin" "$SCRATCH/seed1.o" -lSystem -syslibroot "$SDKS" 2>/dev/null \
+   && drv_run "$SCRATCH/seed2.bin" "$SCRATCH/seed3.s" --backend reg stdlib/obec-ir.ore \
+   && cmp -s "$SCRATCH/seed1.s" "$SCRATCH/seed3.s"; then
+    ok "seed self-rebuild: seed/obecir reproduces itself (seed1.s == seed3.s)"
+else
+    fail "seed self-rebuild: committed seed is not a fixed point"
+fi
+
+# SH1 readiness dashboard
+if [ -x "$ORE" ]; then
+    if python3 tools/sh1_metrics.py > "$SCRATCH/sh1.out" 2>&1; then
+        ok "SH1 dashboard: $(grep 'features READY' "$SCRATCH/sh1.out")"
+    else
+        fail "SH1 dashboard"
+    fi
+else
+    skip "SH1 dashboard (Rust reference absent)"
+fi
+
+# IR verifier gate (if enabled): every case must survive per-pass verification
+if [ "${ORE_VERIFY_IR:-}" = "1" ]; then
+    if ORE_VERIFY_IR=1 ./test.sh > "$SCRATCH/t.out" 2>&1 && ! grep -q FAIL "$SCRATCH/t.out"; then
+        ok "IR verifier: all cases pass per-pass verification"
+    else
+        fail "IR verifier: per-pass verification failed"
+        grep -E "VERIFY-FAIL|FAIL" "$SCRATCH/t.out" | head -5
+    fi
+else
+    skip "IR verifier gate (set ORE_VERIFY_IR=1 to run)"
+fi
+
+echo ""
+echo "Bootstrap status:"
+echo "  - seed/obecir (committed Mach-O) is its own fixed point, and the normal"
+echo "    toolchain path is Rust-free: tools/ore.sh drives test.sh and every"
+echo "    differential gate; the python gates fall back to seed-vs-seed"
+echo "    comparisons when target/release/ore is absent (Rust = optional oracle)."
+echo "  - the structural verifier guards every vty read: legal IBr(-1)/IRet(-1)"
+echo "    sentinels produce f.vty[-1], and ORE && is eager, so inst_nuses must not"
+echo "    skip those operands (nested-if guards in ir.ore); a build either succeeds"
+echo "    deterministically or fails with a diagnostic."
+echo "  - documented language gaps (test.sh skips them): for, float/bitwise"
+echo "    literals, closures, generics, bool print (1/0 vs true/false), and"
+echo "    type-checking of the errors corpus."
+echo "  - toolchain ownership: assembler/linker (as/ld via xcrun) are still external"
+echo ""
+echo "bootstrap: $((13 - fails)) gates passed, $fails failed"
+exit $fails

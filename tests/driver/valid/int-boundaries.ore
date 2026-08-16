@@ -1,0 +1,9 @@
+fn main() -> int {
+    var big = 9223372036854775807;
+    var small = -9223372036854775807 - 1;
+    var n = 0;
+    if (big > 0) { n = n + 1; }
+    if (small < 0) { n = n + 1; }
+    if (small + 1 < 0) { n = n + 1; }
+    return n;
+}

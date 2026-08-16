@@ -1,0 +1,9 @@
+struct Item { val: int }
+fn main() -> int {
+    var items = new Arr(3);
+    items[0] = Item(5).val;
+    items[1] = Item(6).val;
+    items[2] = items[0] + items[1];
+    print(items[2]);
+    return 0;
+}

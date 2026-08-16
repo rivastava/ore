@@ -1,0 +1,2567 @@
+// SPDX-License-Identifier: Apache-2.0
+// ore's AST: parsed programs as enum trees, written in ore.
+// front.ore lexes, parses and type-checks ore programs into these trees.
+
+enum Expr {
+    EInt(v: int),
+    EFloat(v: float),
+    EBool(v: bool),
+    EStr(s: str),
+    EVar(n: str),
+    EBin(op: int, a: Expr, b: Expr),
+    ECons(h: Expr, t: Expr),
+    ECall(f: str, args: Expr),
+    EArrNew(e: Expr),
+    EIndex(a: Expr, i: Expr),
+    EFieldGet(a: Expr, f: str),
+    ENull,
+    ENullPtr,
+}
+
+enum Stmt {
+    SSeq(h: Stmt, t: Stmt),
+    SLet(n: str, e: Expr),       // let: immutable binding (FZ-FRONT immutable-assign)
+    SVarDecl(n: str, e: Expr),   // var: mutable binding
+    SAssign(n: str, e: Expr),
+    SIndexSet(a: Expr, i: Expr, v: Expr),
+    SFieldSet(a: Expr, f: str, v: Expr),
+    SReturn(e: Expr),
+    SExpr(e: Expr),
+    SIf(c: Expr, a: Stmt, b: Stmt),
+    SWhile(c: Expr, b: Stmt),
+    SMatch(e: Expr, arms: ptr<MatchArm>),
+    SBreak,
+    SContinue,
+    SNop,
+}
+
+struct MatchArm {
+    variant: str,
+    binds: Expr,
+    body: Stmt,
+    next: ptr<MatchArm>,
+}
+
+// ---------------- lexer ----------------
+
+fn is_digit(c: int) -> bool {
+    return c >= 48 && c <= 57;
+}
+fn is_hexdigit(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+fn is_alpha(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+fn is_space(c: int) -> bool { return c == 32 || c == 10 || c == 9 || c == 13; }
+
+fn is_op_char(c: int) -> bool {
+    return c == 43 || c == 45 || c == 42 || c == 47 || c == 61 || c == 40 || c == 41
+        || c == 123 || c == 125 || c == 59 || c == 44 || c == 58 || c == 60 || c == 62
+        || c == 46 || c == 91 || c == 93 || c == 33
+        || c == 37 || c == 126 || c == 38 || c == 94 || c == 124;
+}
+
+extern fn strcmp(a: str, b: str) -> int;
+
+// stderr diagnostics (FZ-FRONT-016): compile diagnostics must not corrupt
+// the .s output stream (stdout). libc write(2, ...) provides fd 2.
+extern fn write(fd: int, buf: str, n: int) -> int;
+fn diag(s: str) {
+    write(2, s, len(s));
+}
+
+fn ident_kind(src: str, s: int, e: int) -> int {
+    var w = slice(src, s, e);
+    if (strcmp(w, "fn") == 0) { return 5; }
+    if (strcmp(w, "let") == 0) { return 6; }
+    if (strcmp(w, "var") == 0) { return 7; }
+    if (strcmp(w, "if") == 0) { return 8; }
+    if (strcmp(w, "else") == 0) { return 9; }
+    if (strcmp(w, "while") == 0) { return 10; }
+    if (strcmp(w, "return") == 0) { return 11; }
+    if (strcmp(w, "true") == 0) { return 30; }
+    if (strcmp(w, "false") == 0) { return 31; }
+    if (strcmp(w, "new") == 0) { return 70; }
+    if (strcmp(w, "Arr") == 0) { return 71; }
+    if (strcmp(w, "struct") == 0) { return 72; }
+    if (strcmp(w, "enum") == 0) { return 73; }
+    if (strcmp(w, "match") == 0) { return 74; }
+    if (strcmp(w, "extern") == 0) { return 75; }
+    if (strcmp(w, "for") == 0) { return 76; }
+    if (strcmp(w, "break") == 0) { return 77; }
+    if (strcmp(w, "continue") == 0) { return 78; }
+    if (strcmp(w, "null") == 0) { return 79; }
+    return 0;
+}
+
+fn lex_all(src: str, kinds: ptr, starts: ptr, ends: ptr, n: int) -> int {
+    var i = 0;
+    var ns = len(src);
+    var count = 0;
+    // FZ-FRONT-008/-013, FZ-IR-007: lexing failures return -1 so drivers
+    // reject the build deterministically instead of emitting garbage.
+    while (i < ns) {
+        var c = code(src, i);
+        if (is_space(c)) { i = i + 1; continue; }
+        if (c == 47 && i + 1 < ns && code(src, i + 1) == 47) {
+            while (i < ns && code(src, i) != 10) { i = i + 1; }
+            continue;
+        }
+        var start = i;
+        if (is_alpha(c)) {
+            while (i < ns && (is_alpha(code(src, i)) || is_digit(code(src, i)))) { i = i + 1; }
+            if (count < n) {
+                kinds[count] = ident_kind(src, start, i);
+                starts[count] = start;
+                ends[count] = i;
+            }
+            count = count + 1;
+            continue;
+        }
+        if (is_digit(c)) {
+            if (c == 48 && i + 1 < ns && (code(src, i + 1) == 120 || code(src, i + 1) == 88)) {
+                // 0x / 0X hex literal: consume the hex digits, emit a number
+                // token (parse_int_str handles the base-16 conversion).
+                i = i + 2;
+                while (i < ns && is_hexdigit(code(src, i))) { i = i + 1; }
+            } else {
+                while (i < ns && is_digit(code(src, i))) { i = i + 1; }
+            }
+            // FZ-IR-007: a digit immediately followed by '.' and a digit is
+            // a float literal. Floats are unsupported; reject with a clear
+            // lex error instead of the confusing 1 . 5 field-access parse.
+            if (i < ns && code(src, i) == 46) {
+                if (i + 1 < ns && is_digit(code(src, i + 1))) {
+                    print("LEX ERROR: float literals are not supported\n");
+                    return -1;
+                }
+            }
+            if (count < n) {
+                kinds[count] = 1;
+                starts[count] = start;
+                ends[count] = i;
+            }
+            count = count + 1;
+            continue;
+        }
+        // string literal: "..."  content is stored (quotes stripped)
+        if (c == 34) {
+            i = i + 1;
+            while (i < ns && code(src, i) != 34) {
+                if (code(src, i) == 92 && i + 1 < ns) { i = i + 1; }
+                i = i + 1;
+            }
+            if (i >= ns) {
+                // FZ-FRONT-008: the string never closed; the token must not
+                // silently span to EOF.
+                print("LEX ERROR: unterminated string literal\n");
+                return -1;
+            }
+            i = i + 1; // closing quote
+            if (count < n) {
+                kinds[count] = 3;
+                starts[count] = start + 1;
+                ends[count] = i - 1;
+            }
+            count = count + 1;
+            continue;
+        }
+        var k2 = -1;
+        if (i + 1 < ns) {
+            var c1 = code(src, i);
+            var c2 = code(src, i + 1);
+            if (c1 == 61 && c2 == 61) { k2 = 52; i = i + 2; } // ==
+            if (c1 == 33 && c2 == 61) { k2 = 53; i = i + 2; } // !=
+            if (c1 == 60 && c2 == 61) { k2 = 54; i = i + 2; } // <=
+            if (c1 == 62 && c2 == 61) { k2 = 55; i = i + 2; } // >=
+            if (c1 == 38 && c2 == 38) { k2 = 60; i = i + 2; } // &&
+            if (c1 == 124 && c2 == 124) { k2 = 61; i = i + 2; } // ||
+            if (c1 == 60 && c2 == 60) { k2 = 56; i = i + 2; } // <<
+            if (c1 == 62 && c2 == 62) { k2 = 58; i = i + 2; } // >>
+            if (c1 == 45 && c2 == 62) { k2 = 12; i = i + 2; } // ->
+            if (c1 == 61 && c2 == 62) { k2 = 29; i = i + 2; } // =>
+        }
+        if (k2 >= 0) {
+            if (count < n) {
+                kinds[count] = k2;
+                starts[count] = start;
+                ends[count] = i;
+            }
+            count = count + 1;
+            continue;
+        }
+        if (is_op_char(c)) {
+            var k = 4;
+            if (c == 40) { k = 15; }
+            if (c == 41) { k = 16; }
+            if (c == 123) { k = 13; }
+            if (c == 125) { k = 14; }
+            if (c == 59) { k = 17; }
+            if (c == 58) { k = 18; }
+            if (c == 44) { k = 19; }
+            if (c == 61) { k = 20; }
+            if (c == 43) { k = 40; } // +
+            if (c == 45) { k = 41; } // -
+            if (c == 42) { k = 42; } // *
+            if (c == 47) { k = 43; } // /
+            if (c == 60) { k = 50; } // <
+            if (c == 62) { k = 51; } // >
+            if (c == 91) { k = 80; } // [
+            if (c == 93) { k = 81; } // ]
+            if (c == 46) { k = 82; } // . field access
+            if (c == 33) { k = 57; } // ! unary not
+            if (c == 37) { k = 44; } // %
+            if (c == 126) { k = 45; } // ~
+            if (c == 38) { k = 46; } // &
+            if (c == 94) { k = 47; } // ^
+            if (c == 124) { k = 48; } // |
+            if (count < n) {
+                kinds[count] = k;
+                starts[count] = start;
+                ends[count] = i + 1;
+            }
+            count = count + 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    // FZ-FRONT-013: reject oversized token streams (count+1 > n would make
+    // the Parser read kinds[i] out of bounds past the array).
+    if (count >= n - 1) {
+        print("LEX ERROR: token stream exceeds buffer (");
+        print(itoa(n));
+        print(" tokens)\n");
+        return -1;
+    }
+    kinds[count] = 21;
+    starts[count] = ns;
+    ends[count] = ns;
+    return count + 1;
+}
+
+// ---------------- parser -> AST ----------------
+
+struct Parser {
+    src: str,
+    kinds: ptr,
+    starts: ptr,
+    ends: ptr,
+    n: int,
+    pos: int,
+    nerr: int,
+}
+
+struct PRes {
+    p: Parser,
+    e: Expr,
+}
+
+struct SRes {
+    p: Parser,
+    s: Stmt,
+}
+
+fn tok_is(p: Parser, k: int) -> bool { return p.kinds[p.pos] == k; }
+fn tok_kind(p: Parser) -> int { return p.kinds[p.pos]; }
+fn tok_text(p: Parser) -> str {
+    return slice(p.src, p.starts[p.pos], p.ends[p.pos]);
+}
+
+fn bump(p: Parser) -> Parser {
+    var q = p;
+    // never advance past the EOF token (index n-1) so all token access is safe
+    if (p.pos + 1 < p.n) {
+        q.pos = p.pos + 1;
+    }
+    return q;
+}
+fn expect(p: Parser, k: int) -> Parser {
+    var q = p;
+    if (tok_is(p, k)) {
+        q.pos = p.pos + 1;
+        if (q.pos >= p.n) { q.pos = p.n - 1; }
+    } else {
+        // FZ-FRONT-016: record the error (the driver fails the build) and
+        // send the diagnostic to stderr so the .s stream stays clean.
+        q.nerr = q.nerr + 1;
+        diag("PARSE ERROR at token ");
+        diag(itoa(p.kinds[p.pos]));
+        diag(" pos ");
+        diag(itoa(p.pos));
+        diag(" srcpos ");
+        diag(itoa(p.starts[p.pos]));
+        diag("\n");
+        // advance past the offending token so parsing always makes progress
+        q.pos = p.pos + 1;
+        if (q.pos >= p.n) { q.pos = p.n - 1; }
+    }
+    return q;
+}
+
+fn is_arith_op(p: Parser) -> bool {
+    var k = tok_kind(p);
+    if (k == 40 || k == 41 || k == 42 || k == 43) { return true; }
+    return false;
+}
+
+fn is_cmp_op(p: Parser) -> bool {
+    var k = tok_kind(p);
+    if (k == 50 || k == 51 || k == 52 || k == 53 || k == 54 || k == 55) { return true; }
+    return false;
+}
+
+fn is_logic_op(p: Parser) -> bool {
+    var k = tok_kind(p);
+    if (k == 60 || k == 61) { return true; }
+    return false;
+}
+
+// parse an integer from a digit-only string (no negatives)
+fn parse_int_str(s: str) -> int {
+    var v = 0;
+    var i = 0;
+    var n = len(s);
+    var hex = 0;
+    if (n >= 2 && code(s, 0) == 48 && (code(s, 1) == 120 || code(s, 1) == 88)) {
+        hex = 1;
+        i = 2;
+    }
+    while (i < n) {
+        var c = code(s, i);
+        if (hex == 1) {
+            if (c >= 48 && c <= 57) { v = v * 16 + (c - 48); }
+            else if (c >= 65 && c <= 70) { v = v * 16 + (c - 55); }
+            else { v = v * 16 + (c - 87); }
+        } else {
+            v = v * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn parse_primary(p: Parser) -> PRes {
+    var q = p;
+    var k = tok_kind(p);
+    if (k == 70) { // new Arr ( n )
+        q = bump(p); // new
+        q = bump(q); // Arr
+        q = expect(q, 15); // (
+        var r = parse_expr(q);
+        q = expect(r.p, 16); // )
+        return PRes(q, EArrNew(r.e));
+    }
+    if (k == 1) {
+        var v = parse_int_str(tok_text(p));
+        q = bump(p);
+        return PRes(q, EInt(v));
+    }
+    if (k == 30) {
+        q = bump(p);
+        return PRes(q, EBool(true));
+    }
+    if (k == 31) {
+        q = bump(p);
+        return PRes(q, EBool(false));
+    }
+    if (k == 3) {
+        // string literal: content already stripped of quotes by lexer
+        var s = tok_text(p);
+        q = bump(p);
+        return PRes(q, EStr(s));
+    }
+    if (k == 79) {
+        q = bump(p);
+        return PRes(q, ENullPtr);
+    }
+    if (k == 0) {
+        var name = tok_text(p);
+        // FZ-FRONT-013: guard the peek so a lookahead at the EOF token
+        // (index n-1) can never read kinds[n] out of bounds.
+        if (p.pos + 1 < p.n) {
+            if (p.kinds[p.pos + 1] == 15) {
+                // function call: name(args)
+                q = bump(p); // name
+                q = bump(q); // (
+                var rev = ENull;
+                while (!tok_is(q, 16) && !tok_is(q, 21)) {
+                    var r = parse_expr(q);
+                    rev = ECons(r.e, rev);
+                    q = r.p;
+                    if (tok_is(q, 19)) { q = bump(q); }
+                }
+                q = expect(q, 16);
+                return PRes(q, ECall(name, rev_chain(rev)));
+            }
+        }
+        q = bump(p);
+        return PRes(q, EVar(name));
+    }
+    if (k == 15) {
+        q = bump(p);
+        var r = parse_expr(q);
+        q = expect(r.p, 16);
+        return PRes(q, r.e);
+    }
+    if (k == 80) {
+        // Array literals `[...]` are not supported by the self-hosted
+        // frontend (only new Arr(n) + element assignment). They must be
+        // rejected explicitly instead of silently degrading to ENull
+        // (FZ-FRONT arr-element-type).
+        q.nerr = q.nerr + 1;
+        diag("array literals are not supported (use new Arr(n) + assignment)\n");
+        q = bump(p);
+        return PRes(q, ENull);
+    }
+    q = bump(p);
+    return PRes(q, ENull);
+}
+
+// parse a primary then any postfix indexing: a[i][j]... and field access a.x
+fn parse_postfix(p: Parser) -> PRes {
+    var r = parse_primary(p);
+    var q = r.p;
+    while (true) {
+        if (tok_is(q, 80)) { // [
+            q = bump(q);
+            var idx = parse_expr(q);
+            q = expect(idx.p, 81); // ]
+            r = PRes(q, EIndex(r.e, idx.e));
+        } else if (tok_is(q, 82)) { // .
+            q = bump(q);
+            var fname = tok_text(q);
+            q = bump(q);
+            r = PRes(q, EFieldGet(r.e, fname));
+        } else {
+            return r;
+        }
+    }
+    return r;
+}
+
+// reverse an ECons chain (args were prepended while parsing)
+fn rev_chain(c: Expr) -> Expr {
+    var out = ENull;
+    var cur = c;
+    while (true) {
+        var tag = -1;
+        match (cur) {
+            ECons(h, t) => { tag = 0; }
+            _ => { tag = 1; }
+        }
+        if (tag == 1) { return out; }
+        var h = ENull;
+        var t = ENull;
+        match (cur) {
+            ECons(x, y) => { h = x; t = y; }
+            _ => { h = ENull; t = ENull; }
+        }
+        out = ECons(h, out);
+        cur = t;
+    }
+    return out;
+}
+
+fn parse_unary(p: Parser) -> PRes {
+    if (tok_kind(p) == 41) { // unary minus
+        var q = bump(p);
+        var r = parse_unary(q);
+        return PRes(r.p, EBin(6, ENull, r.e));
+    }
+    if (tok_kind(p) == 57) { // unary !
+        var q = bump(p);
+        var r = parse_unary(q);
+        return PRes(r.p, EBin(7, ENull, r.e));
+    }
+    if (tok_kind(p) == 45) { // unary ~ bitnot
+        var q = bump(p);
+        var r = parse_unary(q);
+        return PRes(r.p, EBin(28, ENull, r.e));
+    }
+    return parse_postfix(p);
+}
+
+fn parse_mul(p: Parser) -> PRes {
+    var r = parse_unary(p);
+    var q = r.p;
+    while (tok_kind(q) == 42 || tok_kind(q) == 43 || tok_kind(q) == 44) {
+        var op = 2; // mul
+        if (tok_kind(q) == 43) { op = 3; } // div
+        if (tok_kind(q) == 44) { op = 27; } // mod
+        var q2 = bump(q);
+        var rhs = parse_unary(q2);
+        q = rhs.p;
+        r = PRes(q, EBin(op, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_add(p: Parser) -> PRes {
+    var r = parse_mul(p);
+    var q = r.p;
+    while (tok_kind(q) == 40 || tok_kind(q) == 41) {
+        var op = 0; // add
+        if (tok_kind(q) == 41) { op = 1; } // sub
+        var q2 = bump(q);
+        var rhs = parse_mul(q2);
+        q = rhs.p;
+        r = PRes(q, EBin(op, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_shift(p: Parser) -> PRes {
+    var r = parse_add(p);
+    var q = r.p;
+    while (tok_kind(q) == 56 || tok_kind(q) == 58) {
+        var op = 25; // shl
+        if (tok_kind(q) == 58) { op = 26; } // shr
+        var q2 = bump(q);
+        var rhs = parse_add(q2);
+        q = rhs.p;
+        r = PRes(q, EBin(op, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_cmp(p: Parser) -> PRes {
+    var r = parse_shift(p);
+    var q = r.p;
+    while (is_cmp_op(q)) {
+        var op = tok_kind(q);
+        q = bump(q);
+        var rhs = parse_shift(q);
+        q = rhs.p;
+        // comparison: op codes 10..15 (lt, gt, eq, ne, le, ge)
+        var code = 10 + (op - 50);
+        r = PRes(q, EBin(code, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_bitand(p: Parser) -> PRes {
+    var r = parse_cmp(p);
+    var q = r.p;
+    while (tok_kind(q) == 46) {
+        q = bump(q);
+        var rhs = parse_cmp(q);
+        q = rhs.p;
+        r = PRes(q, EBin(22, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_bitxor(p: Parser) -> PRes {
+    var r = parse_bitand(p);
+    var q = r.p;
+    while (tok_kind(q) == 47) {
+        q = bump(q);
+        var rhs = parse_bitand(q);
+        q = rhs.p;
+        r = PRes(q, EBin(24, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_bitor(p: Parser) -> PRes {
+    var r = parse_bitxor(p);
+    var q = r.p;
+    while (tok_kind(q) == 48) {
+        q = bump(q);
+        var rhs = parse_bitxor(q);
+        q = rhs.p;
+        r = PRes(q, EBin(23, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_expr(p: Parser) -> PRes {
+    // FZ-FRONT-003: && must bind tighter than ||. Two levels: parse_logical_or
+    // (||, tok 61) -> parse_logical_and (&&, tok 60) -> parse_bitor (|).
+    return parse_logical_or(p);
+}
+
+fn parse_logical_or(p: Parser) -> PRes {
+    var r = parse_logical_and(p);
+    var q = r.p;
+    while (tok_kind(q) == 61) { // ||
+        q = bump(q);
+        var rhs = parse_logical_and(q);
+        q = rhs.p;
+        r = PRes(q, EBin(21, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_logical_and(p: Parser) -> PRes {
+    var r = parse_bitor(p);
+    var q = r.p;
+    while (tok_kind(q) == 60) { // &&
+        q = bump(q);
+        var rhs = parse_bitor(q);
+        q = rhs.p;
+        r = PRes(q, EBin(20, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_block(p: Parser) -> SRes {
+    var q = expect(p, 13);
+    var seq = SNop;
+    while (!tok_is(q, 14)) {
+        var r = parse_stmt(q);
+        q = r.p;
+        seq = append_stmt(seq, r.s);
+        if (tok_is(q, 21)) { break; }
+    }
+    q = expect(q, 14);
+    return SRes(q, seq);
+}
+
+// append `s` to the end of the SNop-terminated statement chain
+fn append_stmt(seq: Stmt, s: Stmt) -> Stmt {
+    var tag = 0;
+    match (seq) {
+        SNop => { tag = 0; }
+        SSeq(h, t) => { tag = 1; }
+        _ => { tag = 2; }
+    }
+    if (tag == 0) {
+        return SSeq(s, SNop);
+    }
+    if (tag == 1) {
+        var h = SNop;
+        var t = SNop;
+        match (seq) {
+            SSeq(a, b) => { h = a; t = b; }
+            _ => { h = SNop; t = SNop; }
+        }
+        return SSeq(h, append_stmt(t, s));
+    }
+    return seq;
+}
+
+// parse a match statement: match ( e ) { Pat(b1, b2) => { ... } _ => { ... } }
+fn parse_match(p: Parser) -> SRes {
+    var q = expect(p, 74); // match
+    q = expect(q, 15); // (
+    var subj = parse_expr(q);
+    q = expect(subj.p, 16); // )
+    q = expect(q, 13); // {
+    var arms = null;
+    while (!tok_is(q, 14) && !tok_is(q, 21)) {
+        var vname = tok_text(q); // variant name or _
+        q = bump(q);
+        var binds = ENull;
+        if (tok_is(q, 15)) { // ( bindings
+            q = bump(q);
+            while (!tok_is(q, 16) && !tok_is(q, 21)) {
+                var bn = tok_text(q);
+                q = bump(q);
+                binds = ECons(EStr(bn), binds);
+                if (tok_is(q, 19)) { q = bump(q); }
+            }
+            q = expect(q, 16);
+        }
+        q = expect(q, 29); // =>
+        var body = parse_block(q);
+        q = body.p;
+        arms = MatchArm(vname, binds, body.s, arms);
+        if (tok_is(q, 19)) { q = bump(q); } // ,
+    }
+    q = expect(q, 14); // }
+    return SRes(q, SMatch(subj.e, arms));
+}
+
+fn parse_stmt(p: Parser) -> SRes {
+    var q = p;
+    var k = tok_kind(p);
+    if (k == 74) { // match
+        return parse_match(p);
+    }
+    if (k == 8) { // if
+        q = bump(p);
+        q = expect(q, 15);
+        var cond = parse_expr(q);
+        q = expect(cond.p, 16);
+        var then = parse_block(q);
+        q = then.p;
+        var els = SNop;
+        if (tok_is(q, 9)) { // else
+            q = bump(q);
+            if (tok_is(q, 8)) { // else if -> nested if as the else branch
+                var ei = parse_stmt(q);
+                q = ei.p;
+                els = ei.s;
+            } else {
+                var eb = parse_block(q);
+                q = eb.p;
+                els = eb.s;
+            }
+        }
+        return SRes(q, SIf(cond.e, then.s, els));
+    }
+    if (k == 10) { // while
+        q = bump(p);
+        q = expect(q, 15);
+        var cond = parse_expr(q);
+        q = expect(cond.p, 16);
+        var body = parse_block(q);
+        q = body.p;
+        return SRes(q, SWhile(cond.e, body.s));
+    }
+    if (k == 11) { // return
+        q = bump(p);
+        // bare `return;` is a void return
+        if (tok_is(q, 17)) {
+            q = bump(q);
+            return SRes(q, SReturn(ENull));
+        }
+        var e = parse_expr(q);
+        q = expect(e.p, 17);
+        return SRes(q, SReturn(e.e));
+    }
+    if (k == 74) { // match
+        return parse_match(p);
+    }
+    if (k == 77) { // break
+        q = bump(p);
+        q = expect(q, 17);
+        return SRes(q, SBreak);
+    }
+    if (k == 78) { // continue
+        q = bump(p);
+        q = expect(q, 17);
+        return SRes(q, SContinue);
+    }
+    if (k == 6 || k == 7) { // let / var
+        q = bump(p);
+        var n = tok_text(q);
+        q = bump(q);
+        q = expect(q, 20);
+        var e = parse_expr(q);
+        q = expect(e.p, 17);
+        // FZ-FRONT immutable-assign: `let` is an immutable binding, `var`
+        // is mutable. They must be distinct in the AST so an assignment to
+        // a let-bound name can be rejected instead of silently accepted.
+        if (k == 6) {
+            return SRes(q, SLet(n, e.e));
+        }
+        return SRes(q, SVarDecl(n, e.e));
+    }
+    // assignment or expr stmt
+    // FZ-FRONT-013: nested ifs — ORE && is eager, so `k == 0 && kinds[p.pos+1]`
+    // would read kinds[n] OOB when p.pos is the EOF token (index n-1).
+    if (k == 0) {
+        if (p.pos + 1 < p.n) {
+            if (p.kinds[p.pos + 1] == 20) {
+                var n = tok_text(p);
+                q = bump(p);
+                q = expect(q, 20);
+                var e = parse_expr(q);
+                q = expect(e.p, 17);
+                return SRes(q, SAssign(n, e.e));
+            }
+        }
+    }
+    // index assignment: a[i] = v
+    if (k == 0) {
+        if (p.pos + 1 < p.n) {
+            if (p.kinds[p.pos + 1] == 80) {
+                var a = parse_postfix(p);
+                q = a.p;
+                q = expect(q, 20);
+                var v = parse_expr(q);
+                q = expect(v.p, 17);
+                return SRes(q, SIndexSet(a.e, ENull, v.e));
+            }
+        }
+    }
+    // field assignment: a.x = v
+    if (k == 0) {
+        if (p.pos + 1 < p.n) {
+            if (p.kinds[p.pos + 1] == 82) {
+                var a = parse_postfix(p);
+                q = a.p;
+                q = expect(q, 20);
+                var v = parse_expr(q);
+                q = expect(v.p, 17);
+                // a chain ending in [i] (e.g. x.f[i] = v) is an index assignment:
+                // hand the EIndex node to SIndexSet for the lower to unwrap
+                var isidx = 0;
+                match (a.e) {
+                    EIndex(_, _) => { isidx = 1; }
+                    _ => {}
+                }
+                if (isidx == 1) {
+                    return SRes(q, SIndexSet(a.e, ENull, v.e));
+                }
+                // extract the field name from the EFieldGet postfix node
+                var fname = "";
+                match (a.e) {
+                    EFieldGet(_, f) => { fname = f; }
+                    _ => { fname = ""; }
+                }
+                var base = ENull;
+                match (a.e) {
+                    EFieldGet(x, _) => { base = x; }
+                    _ => { base = ENull; }
+                }
+                return SRes(q, SFieldSet(base, fname, v.e));
+            }
+        }
+    }
+    var e = parse_expr(p);
+    q = expect(e.p, 17);
+    return SRes(q, SExpr(e.e));
+}
+
+struct Param {
+    name: str,
+    ty: int,
+    elem: int,     // ptr<X>: element struct type id (5+i), else 0
+    next: ptr<Param>,
+}
+
+struct Field {
+    name: str,
+    ty: int,
+    elem: int,      // for ptr<X>: the element's struct type id (5+i), else 0
+    next: ptr<Field>,
+}
+
+struct StructDecl {
+    name: str,
+    fields: ptr<Field>,
+    next: ptr<StructDecl>,
+}
+
+struct FnSig {
+    name: str,
+    ret: int,
+    retelem: int,  // ptr<X> return: element struct type id (5+i), else 0
+    params: ptr<Param>,
+    body: Stmt,
+    next: ptr<FnSig>,
+    isextern: int,
+}
+
+struct FnRes {
+    p: Parser,
+    sig: ptr<FnSig>,
+}
+
+struct EnumVar {
+    name: str,
+    fields: ptr<Field>,
+    next: ptr<EnumVar>,
+}
+
+struct EnumDecl {
+    name: str,
+    variants: ptr<EnumVar>,
+    next: ptr<EnumDecl>,
+}
+
+// resolve a type name: primitives (0-4), struct (5+idx), enum (100+idx), or
+// -1 (FZ-FRONT-004: an unknown name must never silently become int).
+fn resolve_type(t: str, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    if (strcmp(t, "int") == 0) { return 0; }
+    var pt = type_of(t);
+    if (pt > 0) { return pt; }   // float/bool/str/ptr (NOT -1: unknown)
+    var sid = struct_type_id(structs, t);
+    if (sid >= 5) { return sid; }
+    var eid = enum_type_id(enums, t);
+    if (eid >= 100) { return eid; }
+    return -1;
+}
+
+fn parse_fn(p: Parser, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> FnRes {
+    var q = expect(p, 5); // fn
+    var fname = tok_text(q);
+    q = bump(q); // name
+    q = expect(q, 15);
+    var params = null;
+    while (!tok_is(q, 16) && !tok_is(q, 21)) {
+        var pname = tok_text(q);
+        q = bump(q); // param name
+        q = expect(q, 18); // :
+        var pty = resolve_type(tok_text(q), structs, enums);
+        // FZ-FRONT-004: unknown type names must be a parse error, not int.
+        if (pty < 0) {
+            q.nerr = q.nerr + 1;
+            diag("unknown type '");
+            diag(tok_text(q));
+            diag("' in parameter '");
+            diag(pname);
+            diag("'\n");
+            pty = 0;
+        }
+        q = bump(q); // param type
+        var pelem = 0;
+        if (tok_is(q, 50) && pty == 4) { // ptr<X>: keep the element type
+            q = bump(q); // <
+            pelem = struct_type_id(structs, tok_text(q));
+            q = bump(q); // element type name
+            q = expect(q, 51); // >
+        }
+        params = Param(pname, pty, pelem, params);
+        if (tok_is(q, 19)) { q = bump(q); }
+    }
+    q = expect(q, 16);
+    // FZ-IR-005: a function with no `-> T` annotation is VOID, distinct from
+    // int (0). VOID_TY = 200 sits above the enum id space (100+i; the stdlib
+    // has 3 enums) and is not -1 (the checker's error sentinel). The verifier's
+    // IRet check keys off this distinction.
+    var ret = 200;
+    var retelem = 0;
+    if (tok_is(q, 12)) {
+        q = bump(q); // ->
+        ret = resolve_type(tok_text(q), structs, enums);
+        // FZ-FRONT-004: unknown return type names must be a parse error.
+        if (ret < 0) {
+            q.nerr = q.nerr + 1;
+            diag("unknown return type '");
+            diag(tok_text(q));
+            diag("' in function '");
+            diag(fname);
+            diag("'\n");
+            ret = 0;
+        }
+        q = bump(q); // type
+        if (tok_is(q, 50) && ret == 4) { // ptr<X>: keep the element type
+            q = bump(q); // <
+            retelem = struct_type_id(structs, tok_text(q));
+            q = bump(q); // element type name
+            q = expect(q, 51); // >
+        }
+    }
+    var b = SNop;
+    var isext = 0;
+    if (tok_is(q, 13)) {
+        var blk = parse_block(q);
+        q = blk.p;
+        b = blk.s;
+    } else {
+        isext = 1;
+        q = expect(q, 17); // ; extern signature, no body
+    }
+    var sig = FnSig(fname, ret, retelem, params, b, null, isext);
+    return FnRes(q, sig);
+}
+
+struct Prog {
+    fns: ptr<FnSig>,
+    structs: ptr<StructDecl>,
+    enums: ptr<EnumDecl>,
+}
+
+fn parse_program(p: Parser) -> Prog {
+    // Phase 0: pre-register all struct and enum names in source order so that
+    // positional type ids (5+i, 100+i) are stable for the whole parse+check.
+    // Parser is passed by reference, so restore p.pos afterwards.
+    var pos0 = p.pos;
+    var q = p;
+    var structs = null;
+    var enums = null;
+    var nst = 0;
+    var nen = 0;
+    while (!tok_is(q, 21)) {
+        if (tok_is(q, 72)) { // struct
+            q = bump(q); // struct
+            var name = tok_text(q);
+            q = bump(q); // name
+            // FZ-FRONT struct-dup: duplicate type names are a parse error.
+            if (struct_by_name(structs, name) != null) {
+                q.nerr = q.nerr + 1;
+                diag("duplicate struct '");
+                diag(name);
+                diag("'\n");
+            }
+            structs = StructDecl(name, null, structs);
+            nst = nst + 1;
+            // skip the { ... } body
+            if (tok_is(q, 13)) {
+                var depth = 1;
+                q = bump(q);
+                while (depth > 0 && !tok_is(q, 21)) {
+                    if (tok_is(q, 13)) { depth = depth + 1; }
+                    if (tok_is(q, 14)) { depth = depth - 1; }
+                    q = bump(q);
+                }
+            }
+        } else if (tok_is(q, 73)) { // enum
+            q = bump(q); // enum
+            var name = tok_text(q);
+            q = bump(q); // name
+            // FZ-FRONT struct-dup: duplicate type names are a parse error.
+            if (enum_by_name(enums, name) != null) {
+                q.nerr = q.nerr + 1;
+                diag("duplicate enum '");
+                diag(name);
+                diag("'\n");
+            }
+            enums = EnumDecl(name, null, enums);
+            nen = nen + 1;
+            if (tok_is(q, 13)) {
+                var depth = 1;
+                q = bump(q);
+                while (depth > 0 && !tok_is(q, 21)) {
+                    if (tok_is(q, 13)) { depth = depth + 1; }
+                    if (tok_is(q, 14)) { depth = depth - 1; }
+                    q = bump(q);
+                }
+            }
+        } else {
+            q = bump(q);
+        }
+    }
+    // FZ-FRONT-014: type-id space collision. Struct ids are 5+i (i = index),
+    // enum ids are 100+i, and VOID_TY is 200. 96 structs => struct id 100
+    // collides with enum id 100; 100 enums => enum id 200 collides with
+    // VOID_TY. There is no way to express these in source, so reject them
+    // loudly instead of letting positional ids silently collide.
+    if (nst >= 96) {
+        p.nerr = p.nerr + 1;
+        diag("too many structs (");
+        diag(itoa(nst));
+        diag(" >= 96): struct type id space collides with enum ids\n");
+    }
+    if (nen >= 100) {
+        p.nerr = p.nerr + 1;
+        diag("too many enums (");
+        diag(itoa(nen));
+        diag(" >= 100): enum type id space collides with VOID_TY\n");
+    }
+    // Phase 1: parse declarations, filling in the pre-registered registries.
+    p.pos = pos0;
+    q = p;
+    var fns = null;
+    while (!tok_is(q, 21)) {
+        if (tok_is(q, 72)) {
+            q = bump(q); // struct
+            var name = tok_text(q);
+            q = bump(q); // name
+            q = expect(q, 13); // {
+            var fields = null;
+            while (!tok_is(q, 14) && !tok_is(q, 21)) {
+                var fname = tok_text(q);
+                q = bump(q); // field name
+                q = expect(q, 18); // :
+                var fty = resolve_type(tok_text(q), structs, enums);
+                // FZ-FRONT-004: unknown field type names are a parse error.
+                if (fty < 0) {
+                    q.nerr = q.nerr + 1;
+                    diag("unknown field type '");
+                    diag(tok_text(q));
+                    diag("' in struct '");
+                    diag(name);
+                    diag("'\n");
+                    fty = 0;
+                }
+                q = bump(q); // field type
+                var felem = 0;
+                if (tok_is(q, 50) && fty == 4) { // ptr<X>: keep the element type
+                    q = bump(q); // <
+                    felem = struct_type_id(structs, tok_text(q));
+                    q = bump(q); // element type name
+                    q = expect(q, 51); // >
+                }
+                fields = Field(fname, fty, felem, fields);
+                if (tok_is(q, 19)) { q = bump(q); } // ,
+            }
+            q = expect(q, 14); // }
+            var sd = struct_by_name(structs, name);
+            if (sd != null) { sd.fields = fields; }
+        } else if (tok_is(q, 73)) {
+            q = bump(q); // enum
+            var name = tok_text(q);
+            q = bump(q); // name
+            q = expect(q, 13); // {
+            var variants = null;
+            while (!tok_is(q, 14) && !tok_is(q, 21)) {
+                var vname = tok_text(q);
+                q = bump(q); // variant name
+                var vf = null;
+                if (tok_is(q, 15)) { // ( payload
+                    q = bump(q);
+                    while (!tok_is(q, 16) && !tok_is(q, 21)) {
+                        var fname = tok_text(q);
+                        q = bump(q); // field name
+                        q = expect(q, 18); // :
+                        var fty = resolve_type(tok_text(q), structs, enums);
+                        // FZ-FRONT-004: unknown payload field types error.
+                        if (fty < 0) {
+                            q.nerr = q.nerr + 1;
+                            diag("unknown payload field type '");
+                            diag(tok_text(q));
+                            diag("' in enum '");
+                            diag(name);
+                            diag("'\n");
+                            fty = 0;
+                        }
+                        q = bump(q); // field type
+                        var felem = 0;
+                        if (tok_is(q, 50) && fty == 4) { // ptr<X>: keep element type
+                            q = bump(q); // <
+                            felem = struct_type_id(structs, tok_text(q));
+                            q = bump(q); // element type name
+                            q = expect(q, 51); // >
+                        }
+                        vf = Field(fname, fty, felem, vf);
+                        if (tok_is(q, 19)) { q = bump(q); } // ,
+                    }
+                    q = expect(q, 16);
+                }
+                variants = EnumVar(vname, vf, variants);
+                if (tok_is(q, 19)) { q = bump(q); } // ,
+            }
+            q = expect(q, 14); // }
+            var ed = enum_by_name(enums, name);
+            if (ed != null) { ed.variants = variants; }
+        } else if (tok_is(q, 5)) {
+            var r = parse_fn(q, structs, enums);
+            q = r.p;
+            r.sig.next = fns;
+            fns = r.sig;
+        } else if (tok_is(q, 75)) {
+            // extern fn: parse signature, no body
+            q = bump(q); // extern
+            var r = parse_fn(q, structs, enums);
+            q = r.p;
+            r.sig.next = fns;
+            fns = r.sig;
+        } else {
+            // FZ-FRONT stray-brace: a stray top-level token (e.g. an extra
+            // `}`) was silently skipped; it must be a parse error.
+            q.nerr = q.nerr + 1;
+            diag("unexpected token at top level (kind ");
+            diag(itoa(tok_kind(q)));
+            diag(" pos ");
+            diag(itoa(q.pos));
+            diag(")\n");
+            q = bump(q);
+        }
+    }
+    return Prog(fns, structs, enums);
+}
+
+// ---------------- type checker ----------------
+// Types: 0 int, 1 float, 2 bool, 3 str, -1 error/unknown
+// Environment: linked list of (name, type) entries held in a shared struct so
+// statement checking can mutate it and the changes propagate to callers.
+
+struct Entry {
+    name: str,
+    ty: int,
+    next: ptr<Entry>,
+}
+
+struct EnvRef {
+    head: ptr<Entry>,
+    structs: ptr<StructDecl>,
+    nstructs: int,
+    enums: ptr<EnumDecl>,
+    imms: ptr<Entry>,   // let-bound (immutable) names; same node shape reused
+}
+
+fn type_of(t: str) -> int {
+    if (strcmp(t, "int") == 0) { return 0; }
+    if (strcmp(t, "float") == 0) { return 1; }
+    if (strcmp(t, "bool") == 0) { return 2; }
+    if (strcmp(t, "str") == 0) { return 3; }
+    if (strcmp(t, "ptr") == 0) { return 4; }
+    return -1;  // FZ-FRONT-004: unknown names must not silently resolve
+}
+
+// enum registry: find an enum by name; return its type id (100 + index) or -1.
+fn enum_by_name(enums: ptr<EnumDecl>, name: str) -> ptr<EnumDecl> {
+    var cur = enums;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return null;
+}
+
+// find an enum by its type id (100 + index)
+fn enum_by_id(enums: ptr<EnumDecl>, id: int) -> ptr<EnumDecl> {
+    var cur = enums;
+    var i = 0;
+    while (cur != null) {
+        if (100 + i == id) {
+            return cur;
+        }
+        i = i + 1;
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn enum_type_id(enums: ptr<EnumDecl>, name: str) -> int {
+    var cur = enums;
+    var i = 0;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return 100 + i;
+        }
+        i = i + 1;
+        cur = cur.next;
+    }
+    return -1;
+}
+
+// find a variant within an enum by name; return its EnumVar or null.
+fn enum_variant_by_name(e: ptr<EnumDecl>, vname: str) -> ptr<EnumVar> {
+    var v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) {
+            return v;
+        }
+        v = v.next;
+    }
+    return null;
+}
+
+// which enum type has a variant with this name? returns type id or -1.
+fn variant_enum_type(enums: ptr<EnumDecl>, vname: str) -> int {
+    var cur = enums;
+    var i = 0;
+    while (cur != null) {
+        if (enum_variant_by_name(cur, vname) != null) {
+            return 100 + i;
+        }
+        i = i + 1;
+        cur = cur.next;
+    }
+    return -1;
+}
+
+// count payload fields of a variant
+fn variant_nfields(v: ptr<EnumVar>) -> int {
+    var f = v.fields;
+    var n = 0;
+    while (f != null) { n = n + 1; f = f.next; }
+    return n;
+}
+
+// type of payload field `i` of variant `v` (fields stored reversed)
+fn variant_field_type(v: ptr<EnumVar>, i: int) -> int {
+    var n = variant_nfields(v);
+    var target = n - 1 - i;
+    var f = v.fields;
+    var fi = 0;
+    while (f != null) {
+        if (fi == target) { return f.ty; }
+        fi = fi + 1;
+        f = f.next;
+    }
+    return -1;
+}
+
+fn lookup_fn(fns: ptr<FnSig>, name: str) -> ptr<FnSig> {
+    var cur = fns;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn env_lookup(r: EnvRef, name: str) -> int {
+    var cur = r.head;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur.ty;
+        }
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn env_add(r: EnvRef, name: str, ty: int) {
+    r.head = Entry(name, ty, r.head);
+}
+
+// FZ-FRONT immutable-assign: mark a name as let-bound (immutable).
+fn env_add_imm(r: EnvRef, name: str) {
+    r.imms = Entry(name, 0, r.imms);
+}
+
+fn env_is_imm(r: EnvRef, name: str) -> int {
+    var cur = r.imms;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return 1;
+        }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+// struct type registry: find a struct by name; return its type id (5 + index)
+// or -1. field_of returns the type of a field, or -1.
+fn struct_by_name(structs: ptr<StructDecl>, name: str) -> ptr<StructDecl> {
+    var cur = structs;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn struct_type_id(structs: ptr<StructDecl>, name: str) -> int {
+    var cur = structs;
+    var i = 0;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return 5 + i;
+        }
+        i = i + 1;
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn field_type(structs: ptr<StructDecl>, tyid: int, fname: str) -> int {
+    var s = structs;
+    var i = 0;
+    while (s != null) {
+        if (5 + i == tyid) {
+            var f = s.fields;
+            while (f != null) {
+                if (strcmp(f.name, fname) == 0) {
+                    return f.ty;
+                }
+                f = f.next;
+            }
+            return -1;
+        }
+        i = i + 1;
+        s = s.next;
+    }
+    return -1;
+}
+
+// field lookup through a ptr<Struct>: searches every struct for the field.
+fn field_type_any(structs: ptr<StructDecl>, fname: str) -> int {
+    var s = structs;
+    while (s != null) {
+        var f = s.fields;
+        while (f != null) {
+            if (strcmp(f.name, fname) == 0) {
+                return f.ty;
+            }
+            f = f.next;
+        }
+        s = s.next;
+    }
+    return -1;
+}
+
+fn type_name(t: int) -> str {
+    if (t == 0) { return "int"; }
+    if (t == 1) { return "float"; }
+    if (t == 2) { return "bool"; }
+    if (t == 3) { return "str"; }
+    if (t == 4) { return "array"; }
+    if (t >= 100) { return "enum"; }
+    if (t >= 5) { return "struct"; }
+    return "unknown";
+}
+
+// arithmetic binops: + = 0, - = 1, * = 2, / = 3, unary minus = 6, unary not = 7
+// comparisons: 10 lt, 11 gt, 12 eq, 13 ne, 14 le, 15 ge  -> bool
+// logic: 20 (and/or) -> bool
+fn binop_ok(op: int) -> bool {
+    if (op == 0 || op == 1 || op == 2 || op == 3 || op == 6 || op == 7) { return true; }
+    return false;
+}
+fn cmp_op_ok(op: int) -> bool {
+    if (op >= 10 && op <= 15) { return true; }
+    return false;
+}
+
+fn count_args(a: Expr) -> int {
+    var cur = a;
+    var n = 0;
+    while (true) {
+        var t = -1;
+        match (cur) {
+            ECons(h, t2) => { t = 0; }
+            _ => { t = 1; }
+        }
+        if (t == 1) { break; }
+        var h = ENull;
+        var tl = ENull;
+        match (cur) {
+            ECons(x, y) => { h = x; tl = y; }
+            _ => { h = ENull; tl = ENull; }
+        }
+        n = n + 1;
+        cur = tl;
+    }
+    return n;
+}
+
+fn nth_arg(a: Expr, i: int) -> Expr {
+    var cur = a;
+    var j = 0;
+    while (j < i) {
+        var t = -1;
+        match (cur) {
+            ECons(h, t2) => { t = 0; }
+            _ => { t = 1; }
+        }
+        if (t == 1) { break; }
+        var h = ENull;
+        var tl = ENull;
+        match (cur) {
+            ECons(x, y) => { h = x; tl = y; }
+            _ => { h = ENull; tl = ENull; }
+        }
+        cur = tl;
+        j = j + 1;
+    }
+    var t2 = -1;
+    match (cur) {
+        ECons(h, t3) => { t2 = 0; }
+        _ => { t2 = 1; }
+    }
+    if (t2 == 1) { return ENull; }
+    var hh = ENull;
+    var tt = ENull;
+    match (cur) {
+        ECons(x, y) => { hh = x; tt = y; }
+        _ => { hh = ENull; tt = ENull; }
+    }
+    return hh;
+}
+
+fn first_arg_type(a: Expr, env: EnvRef, fns: ptr<FnSig>) -> int {
+    var e = nth_arg(a, 0);
+    return check_expr(e, env, fns);
+}
+fn second_arg_type(a: Expr, env: EnvRef, fns: ptr<FnSig>) -> int {
+    var e = nth_arg(a, 1);
+    return check_expr(e, env, fns);
+}
+fn third_arg_type(a: Expr, env: EnvRef, fns: ptr<FnSig>) -> int {
+    var e = nth_arg(a, 2);
+    return check_expr(e, env, fns);
+}
+
+fn check_expr(e: Expr, env: EnvRef, fns: ptr<FnSig>) -> int {
+    var tag = -1;
+    match (e) {
+        EInt(v) => { tag = 0; }
+        EFloat(v) => { tag = 1; }
+        EBool(v) => { tag = 2; }
+        EStr(s) => { tag = 3; }
+        EVar(n) => { tag = 4; }
+        EBin(op, a, b) => { tag = 5; }
+        ECons(h, t) => { tag = 6; }
+        ECall(f, args) => { tag = 7; }
+        EArrNew(e) => { tag = 9; }
+        EIndex(a, i) => { tag = 10; }
+        EFieldGet(a, f) => { tag = 11; }
+        ENull => { tag = 8; }
+        ENullPtr => { tag = 12; }
+    }
+    if (tag == 0) {
+        return 0;
+    }
+    if (tag == 1) {
+        return 1;
+    }
+    if (tag == 2) {
+        return 2;
+    }
+    if (tag == 3) {
+        return 3;
+    }
+    if (tag == 12) {
+        return 4; // null literal has pointer type
+    }
+    if (tag == 4) {
+        var n = "";
+        match (e) {
+            EVar(nm) => { n = nm; }
+            _ => { n = ""; }
+        }
+        var t = env_lookup(env, n);
+        if (t < 0) {
+            // maybe a zero-field enum variant used as a value
+            var vte = variant_enum_type(env.enums, n);
+            if (vte >= 100) {
+                return vte;
+            }
+            print("type error: undefined variable '");
+            print(n);
+            print("'\n");
+            return -1;
+        }
+        return t;
+    }
+    if (tag == 5) {
+        var op = -1;
+        var a = ENull;
+        var b = ENull;
+        match (e) {
+            EBin(o, x, y) => { op = o; a = x; b = y; }
+            _ => {}
+        }
+        if (op == 6) {
+            var ut = check_expr(b, env, fns);
+            if (ut == 0 || ut == 1) {
+                return ut;
+            }
+            print("type error: unary '-' needs int/float, got ");
+            print(type_name(ut));
+            print("\n");
+            return -1;
+        }
+        if (op == 7) {
+            var ut = check_expr(b, env, fns);
+            if (ut == 2) {
+                return 2;
+            }
+            print("type error: unary '!' needs bool, got ");
+            print(type_name(ut));
+            print("\n");
+            return -1;
+        }
+        if (op == 28) {
+            var ut = check_expr(b, env, fns);
+            if (ut == 0) {
+                return 0;
+            }
+            print("type error: unary '~' needs int, got ");
+            print(type_name(ut));
+            print("\n");
+            return -1;
+        }
+        if (binop_ok(op)) {
+            var ta = check_expr(a, env, fns);
+            var tb = check_expr(b, env, fns);
+            if (ta == -1 || tb == -1) {
+                return -1;
+            }
+            if (ta == 0 && tb == 0) { return 0; }
+            if (ta == 1 || tb == 1) {
+                if (ta == 2 || tb == 2) {
+                    print("type error: arithmetic on bool\n");
+                    return -1;
+                }
+                return 1;
+            }
+            print("type error: arithmetic on non-numeric operands\n");
+            return -1;
+        }
+        if (cmp_op_ok(op)) {
+            var ta = check_expr(a, env, fns);
+            var tb = check_expr(b, env, fns);
+            if (ta == -1 || tb == -1) {
+                return -1;
+            }
+            if (ta == 2 || tb == 2) {
+                print("type error: comparison on bool\n");
+                return -1;
+            }
+            // FZ-OPT-003: string relationals (< <= > >=) are raw pointer
+            // compares — the reference compiler rejects them; only ==/!=
+            // on strings is defined (content equality).
+            if ((op == 10 || op == 11 || op == 14 || op == 15) && (ta == 3 || tb == 3)) {
+                print("type error: string relational comparison is not supported (use strcmp or ==/!=)\n");
+                return -1;
+            }
+            return 2;
+        }
+        if (op == 22 || op == 23 || op == 24 || op == 25 || op == 26 || op == 27) {
+            var ta = check_expr(a, env, fns);
+            var tb = check_expr(b, env, fns);
+            if (ta == -1 || tb == -1) {
+                return -1;
+            }
+            if (ta == 0 && tb == 0) {
+                return 0;
+            }
+            print("type error: bitwise op needs int operands, got ");
+            print(type_name(ta));
+            print(" and ");
+            print(type_name(tb));
+            print("\n");
+            return -1;
+        }
+        if (op == 20 || op == 21) {
+            var ta = check_expr(a, env, fns);
+            var tb = check_expr(b, env, fns);
+            if (ta == -1 || tb == -1) {
+                return -1;
+            }
+            if (ta != 2 || tb != 2) {
+                print("type error: logic operands must be bool\n");
+                return -1;
+            }
+            return 2;
+        }
+        // comparison / logic -> bool
+        var ca = check_expr(a, env, fns);
+        var cb = check_expr(b, env, fns);
+        if (ca == -1 || cb == -1) {
+            return -1;
+        }
+        return 2;
+    }
+    if (tag == 6) {
+        print("type error: stray expression list\n");
+        return -1;
+    }
+    if (tag == 7) {
+        var name = "";
+        var args = ENull;
+        match (e) {
+            ECall(f, a) => { name = f; args = a; }
+            _ => { name = ""; args = ENull; }
+        }
+        var is_print = 0;
+        if (strcmp(name, "print") == 0) { is_print = 1; }
+        // string builtins: len(s)->int, code(s,i)->int, slice(s,a,b)->str
+        var is_builtin = 0;
+        if (strcmp(name, "len") == 0) { is_builtin = 1; }
+        if (strcmp(name, "code") == 0) { is_builtin = 2; }
+        if (strcmp(name, "slice") == 0) { is_builtin = 3; }
+        if (strcmp(name, "cat") == 0) { is_builtin = 4; }
+        if (strcmp(name, "itoa") == 0) { is_builtin = 5; }
+        if (strcmp(name, "strcmp") == 0) { is_builtin = 6; }
+        if (strcmp(name, "int") == 0) { is_builtin = 7; }   // identity cast
+        if (strcmp(name, "float") == 0) { is_builtin = 7; } // identity cast
+        // struct construction: name is a struct, arguments are its fields
+        var sreg = struct_by_name(env.structs, name);
+        if (sreg != null && is_print == 0) {
+            var i = 0;
+            var cur = args;
+            var sfields = sreg.fields;
+            var nfields = 0;
+            var sf = sreg.fields;
+            while (sf != null) { nfields = nfields + 1; sf = sf.next; }
+            var nargs = 0;
+            while (true) {
+                var htag = -1;
+                match (cur) {
+                    ECons(h, t) => { htag = 0; }
+                    _ => { htag = 1; }
+                }
+                if (htag == 1) { break; }
+                var h = ENull;
+                var t = ENull;
+                match (cur) {
+                    ECons(x, y) => { h = x; t = y; }
+                    _ => { h = ENull; t = ENull; }
+                }
+                var at = check_expr(h, env, fns);
+                if (at < 0) { return -1; }
+                // fields were prepended while parsing, so the list is in
+                // reverse declaration order; arg i maps to reversed-index
+                // (nfields - 1 - i).
+                var ft = -1;
+                var target = nfields - 1 - i;
+                var sf2 = sreg.fields;
+                var si = 0;
+                while (sf2 != null) {
+                    if (si == target) { ft = sf2.ty; }
+                    si = si + 1;
+                    sf2 = sf2.next;
+                }
+                if (ft >= 0 && at != ft && !(ft == 1 && at == 0) && !(ft == 4 && at >= 5)) {
+                    print("type error: field ");
+                    print(i);
+                    print(" of '");
+                    print(name);
+                    print("' expects ");
+                    print(type_name(ft));
+                    print(", got ");
+                    print(type_name(at));
+                    print("\n");
+                    return -1;
+                }
+                nargs = nargs + 1;
+                i = i + 1;
+                cur = t;
+            }
+            if (nargs != nfields) {
+                print("type error: struct '");
+                print(name);
+                print("' expects ");
+                print(nfields);
+                print(" fields, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            return struct_type_id(env.structs, name);
+        }
+        // enum variant construction: name is a variant, args are its payload
+        var evid = variant_enum_type(env.enums, name);
+        if (evid >= 100 && is_print == 0) {
+            var ed = enum_by_id(env.enums, evid);
+            var ev = enum_variant_by_name(ed, name);
+            var nfields = variant_nfields(ev);
+            var i = 0;
+            var cur = args;
+            var nargs = 0;
+            while (true) {
+                var htag = -1;
+                match (cur) {
+                    ECons(h, t) => { htag = 0; }
+                    _ => { htag = 1; }
+                }
+                if (htag == 1) { break; }
+                var h = ENull;
+                var t = ENull;
+                match (cur) {
+                    ECons(x, y) => { h = x; t = y; }
+                    _ => { h = ENull; t = ENull; }
+                }
+                var at = check_expr(h, env, fns);
+                if (at < 0) { return -1; }
+                var ft = variant_field_type(ev, i);
+                if (ft >= 0 && at != ft && !(ft == 1 && at == 0) && !(ft == 4 && at >= 5)) {
+                    print("type error: payload ");
+                    print(i);
+                    print(" of '");
+                    print(name);
+                    print("' expects ");
+                    print(type_name(ft));
+                    print(", got ");
+                    print(type_name(at));
+                    print("\n");
+                    return -1;
+                }
+                nargs = nargs + 1;
+                i = i + 1;
+                cur = t;
+            }
+            if (nargs != nfields) {
+                print("type error: variant '");
+                print(name);
+                print("' expects ");
+                print(nfields);
+                print(" payloads, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            return evid;
+        }
+        if (is_builtin == 1) { // len(s: str) -> int
+            var nargs = count_args(args);
+            if (nargs != 1) {
+                print("type error: 'len' expects 1 arg, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            if (at0 < 0) { return -1; }
+            if (at0 != 3) {
+                print("type error: 'len' expects str, got ");
+                print(type_name(at0));
+                print("\n");
+                return -1;
+            }
+            return 0;
+        }
+        if (is_builtin == 2) { // code(s: str, i: int) -> int
+            var nargs = count_args(args);
+            if (nargs != 2) {
+                print("type error: 'code' expects 2 args, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            var at1 = second_arg_type(args, env, fns);
+            if (at0 < 0 || at1 < 0) { return -1; }
+            if (at0 != 3) {
+                print("type error: 'code' expects str, got ");
+                print(type_name(at0));
+                print("\n");
+                return -1;
+            }
+            if (at1 != 0) {
+                print("type error: 'code' index expects int, got ");
+                print(type_name(at1));
+                print("\n");
+                return -1;
+            }
+            return 0;
+        }
+        if (is_builtin == 3) { // slice(s: str, a: int, b: int) -> str
+            var nargs = count_args(args);
+            if (nargs != 3) {
+                print("type error: 'slice' expects 3 args, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            var at1 = second_arg_type(args, env, fns);
+            var at2 = third_arg_type(args, env, fns);
+            if (at0 < 0 || at1 < 0 || at2 < 0) { return -1; }
+            if (at0 != 3) {
+                print("type error: 'slice' expects str, got ");
+                print(type_name(at0));
+                print("\n");
+                return -1;
+            }
+            if (at1 != 0 || at2 != 0) {
+                print("type error: 'slice' bounds expect int\n");
+                return -1;
+            }
+            return 3;
+        }
+        if (is_builtin == 4) { // cat(a: str, b: str) -> str
+            var nargs = count_args(args);
+            if (nargs != 2) {
+                print("type error: 'cat' expects 2 args, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            var at1 = second_arg_type(args, env, fns);
+            if (at0 < 0 || at1 < 0) { return -1; }
+            if (at0 != 3 || at1 != 3) {
+                print("type error: 'cat' expects two str args\n");
+                return -1;
+            }
+            return 3;
+        }
+        if (is_builtin == 5) { // itoa(i: int) -> str
+            var nargs = count_args(args);
+            if (nargs != 1) {
+                print("type error: 'itoa' expects 1 arg, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            if (at0 < 0) { return -1; }
+            if (at0 != 0) {
+                print("type error: 'itoa' expects an int arg\n");
+                return -1;
+            }
+            return 3;
+        }
+        if (is_builtin == 6) { // strcmp(a: str, b: str) -> int
+            var nargs = count_args(args);
+            if (nargs != 2) {
+                print("type error: 'strcmp' expects 2 args, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            var at1 = second_arg_type(args, env, fns);
+            if (at0 < 0 || at1 < 0) { return -1; }
+            if (at0 != 3 || at1 != 3) {
+                print("type error: 'strcmp' expects two str args\n");
+                return -1;
+            }
+            return 0;
+        }
+        if (is_builtin == 7) { // int(x)/float(x): identity casts (floats are int-backed)
+            var nargs = count_args(args);
+            if (nargs != 1) {
+                print("type error: cast expects 1 arg, got ");
+                print(nargs);
+                print("\n");
+                return -1;
+            }
+            var at0 = first_arg_type(args, env, fns);
+            if (at0 < 0) { return -1; }
+            // the codegen passes the operand vreg through and retypes it int
+            // (lower.ore:560-567); float(x) stays float-typed in the checker's
+            // type model but compiles to the same int-backed value
+            if (strcmp(name, "int") == 0) { return 0; }
+            return 1;
+        }
+        // count and check each argument against the callee's parameter types
+        var i = 0;
+        var n = 0;
+        var cur = args;
+        while (true) {
+            var htag = -1;
+            match (cur) {
+                ECons(h, t) => { htag = 0; }
+                _ => { htag = 1; }
+            }
+            if (htag == 1) { break; }
+            var h = ENull;
+            var t = ENull;
+            match (cur) {
+                ECons(x, y) => { h = x; t = y; }
+                _ => { h = ENull; t = ENull; }
+            }
+            var at = check_expr(h, env, fns);
+            if (at < 0) { return -1; }
+            if (is_print == 0) {
+                var sig = lookup_fn(fns, name);
+                var pt = -1;
+                if (sig != null) {
+                    // params were prepended while parsing (reversed order)
+                    var nparams = 0;
+                    var pc = sig.params;
+                    while (pc != null) { nparams = nparams + 1; pc = pc.next; }
+                    var target = nparams - 1 - i;
+                    var pp = sig.params;
+                    var pi = 0;
+                    while (pp != null) {
+                        if (pi == target) { pt = pp.ty; }
+                        pi = pi + 1;
+                        pp = pp.next;
+                    }
+                }
+                var arg_ok = pt >= 0 && at == pt;
+                if (pt == 1 && at == 0) { arg_ok = true; } // int -> float
+                if (pt == 4 && at >= 5) { arg_ok = true; } // struct -> ptr
+                if (pt >= 5 && at == 4) { arg_ok = true; } // ptr/null -> struct slot
+                if (!arg_ok) {
+                    print("type error: arg ");
+                    print(i);
+                    print(" of '");
+                    print(name);
+                    print("' expects ");
+                    print(type_name(pt));
+                    print(", got ");
+                    print(type_name(at));
+                    print("\n");
+                    return -1;
+                }
+            }
+            n = n + 1;
+            i = i + 1;
+            cur = t;
+        }
+        if (is_print == 1) {
+            return 0;
+        }
+        var sig = lookup_fn(fns, name);
+        if (sig == null) {
+            print("type error: undefined function '");
+            print(name);
+            print("'\n");
+            return -1;
+        }
+        var nparams = 0;
+        var pp = sig.params;
+        while (pp != null) {
+            nparams = nparams + 1;
+            pp = pp.next;
+        }
+        if (n != nparams) {
+            print("type error: '");
+            print(name);
+            print("' expects ");
+            print(nparams);
+            print(" args, got ");
+            print(n);
+            print("\n");
+            return -1;
+        }
+        return sig.ret;
+    }
+    if (tag == 9) {
+        var sz = ENull;
+        match (e) {
+            EArrNew(x) => { sz = x; }
+            _ => { sz = ENull; }
+        }
+        var st = check_expr(sz, env, fns);
+        if (st < 0) { return -1; }
+        if (st != 0) {
+            print("type error: 'new Arr' size must be int, got ");
+            print(type_name(st));
+            print("\n");
+            return -1;
+        }
+        return 4; // array of int
+    }
+    if (tag == 10) {
+        var a = ENull;
+        var i = ENull;
+        match (e) {
+            EIndex(x, y) => { a = x; i = y; }
+            _ => { a = ENull; i = ENull; }
+        }
+        var at = check_expr(a, env, fns);
+        if (at < 0) { return -1; }
+        if (at != 4) {
+            print("type error: indexing a non-array (got ");
+            print(type_name(at));
+            print(")\n");
+            return -1;
+        }
+        var it = check_expr(i, env, fns);
+        if (it < 0) { return -1; }
+        if (it != 0) {
+            print("type error: array index must be int, got ");
+            print(type_name(it));
+            print("\n");
+            return -1;
+        }
+        return 0; // element is int
+    }
+    if (tag == 11) {
+        var a = ENull;
+        var f = "";
+        match (e) {
+            EFieldGet(x, y) => { a = x; f = y; }
+            _ => { a = ENull; f = ""; }
+        }
+        var at = check_expr(a, env, fns);
+        if (at < 0) { return -1; }
+        var ft = -1;
+        if (at == 4) {
+            // field access through a ptr<Struct>: auto-deref, search all structs
+            ft = field_type_any(env.structs, f);
+            if (ft < 0) {
+                print("type error: unknown field '");
+                print(f);
+                print("' on pointer\n");
+                return -1;
+            }
+        } else if (at < 5) {
+            print("type error: field access on non-struct (got ");
+            print(type_name(at));
+            print(")\n");
+            return -1;
+        } else {
+            ft = field_type(env.structs, at, f);
+            if (ft < 0) {
+                print("type error: unknown field '");
+                print(f);
+                print("'\n");
+                return -1;
+            }
+        }
+        return ft;
+    }
+    print("type error: null expression\n");
+    return -1;
+}
+
+fn check_match_arms(arms: ptr<MatchArm>, ed: ptr<EnumDecl>, env: EnvRef, ret: int, fns: ptr<FnSig>) -> int {
+    var arm = arms;
+    while (arm != null) {
+        var vname = arm.variant;
+        if (strcmp(vname, "_") == 0) {
+            var rw = check_stmt(arm.body, env, ret, fns);
+            if (rw != 0) { return rw; }
+        } else {
+            var ev = enum_variant_by_name(ed, vname);
+            if (ev == null) {
+                print("type error: '");
+                print(vname);
+                print("' is not a variant of the match subject\n");
+                return -1;
+            }
+            var nf = variant_nfields(ev);
+            var bi = 0;
+            var bcur = arm.binds;
+            while (true) {
+                var btag = -1;
+                match (bcur) {
+                    ECons(h, t) => { btag = 0; }
+                    _ => { btag = 1; }
+                }
+                if (btag == 1 || bi >= nf) { break; }
+                var h = ENull;
+                var t = ENull;
+                match (bcur) {
+                    ECons(x, y) => { h = x; t = y; }
+                    _ => { h = ENull; t = ENull; }
+                }
+                var bn = "";
+                match (h) {
+                    EStr(s2) => { bn = s2; }
+                    _ => { bn = ""; }
+                }
+                // bindings were prepended while parsing (reversed), so binding
+                // bi maps to payload field (nf - 1 - bi)
+                var bt = variant_field_type(ev, nf - 1 - bi);
+                env_add(env, bn, bt);
+                bi = bi + 1;
+                bcur = t;
+            }
+            if (bi != nf) {
+                print("type error: arm '");
+                print(vname);
+                print("' binds ");
+                print(bi);
+                print(" vars, variant has ");
+                print(nf);
+                print(" payloads\n");
+                return -1;
+            }
+            var rarm = check_stmt(arm.body, env, ret, fns);
+            if (rarm != 0) { return rarm; }
+        }
+        arm = arm.next;
+    }
+    return 0;
+}
+
+fn check_stmt(s: Stmt, env: EnvRef, ret: int, fns: ptr<FnSig>) -> int {
+    var e2 = env;
+    var tag = -1;
+    match (s) {
+        SSeq(h, t) => { tag = 0; }
+        SLet(n, e) => { tag = 1; }
+        SVarDecl(n, e) => { tag = 13; }
+        SAssign(n, e) => { tag = 2; }
+        SIndexSet(a, i, v) => { tag = 8; }
+        SFieldSet(a, f, v) => { tag = 9; }
+        SReturn(e) => { tag = 3; }
+        SExpr(e) => { tag = 4; }
+        SIf(c, a, b) => { tag = 5; }
+        SWhile(c, b) => { tag = 6; }
+        SMatch(e, arms) => { tag = 10; }
+        SBreak => { tag = 11; }
+        SContinue => { tag = 12; }
+        SNop => { tag = 7; }
+    }
+    if (tag == 0) {
+        var h = SNop;
+        var t = SNop;
+        match (s) {
+            SSeq(x, y) => { h = x; t = y; }
+            _ => {}
+        }
+        var r1 = check_stmt(h, e2, ret, fns);
+        var r2 = check_stmt(t, e2, ret, fns);
+        if (r1 != 0) { return r1; }
+        return r2;
+    }
+    if (tag == 1) {
+        var n = "";
+        var e = ENull;
+        match (s) {
+            SLet(nm, ex) => { n = nm; e = ex; }
+            _ => {}
+        }
+        var t = check_expr(e, e2, fns);
+        if (t < 0) { return -1; }
+        env_add(e2, n, t);
+        env_add_imm(e2, n);
+        return 0;
+    }
+    if (tag == 13) {
+        // var: mutable binding
+        var n = "";
+        var e = ENull;
+        match (s) {
+            SVarDecl(nm, ex) => { n = nm; e = ex; }
+            _ => {}
+        }
+        var t = check_expr(e, e2, fns);
+        if (t < 0) { return -1; }
+        env_add(e2, n, t);
+        return 0;
+    }
+    if (tag == 2) {
+        var n = "";
+        var e = ENull;
+        match (s) {
+            SAssign(nm, ex) => { n = nm; e = ex; }
+            _ => {}
+        }
+        var vt = env_lookup(e2, n);
+        if (vt < 0) {
+            print("type error: assignment to undefined '");
+            print(n);
+            print("'\n");
+            return -1;
+        }
+        // FZ-FRONT immutable-assign: assignment to a let-bound (immutable)
+        // name is a type error, matching the Rust reference.
+        if (env_is_imm(e2, n) == 1) {
+            print("type error: cannot assign to immutable variable '");
+            print(n);
+            print("'\n");
+            return -1;
+        }
+        var et = check_expr(e, e2, fns);
+        if (et < 0) { return -1; }
+        var ok = vt == et;
+        if (vt == 1 && et == 0) { ok = true; } // int -> float
+        if (vt == 4 && et >= 5) { ok = true; } // struct -> ptr (structs are ptrs)
+        if (vt >= 5 && et == 4) { ok = true; } // ptr/null -> struct slot
+        if (!ok) {
+            print("type error: assigning ");
+            print(type_name(et));
+            print(" to ");
+            print(type_name(vt));
+            print(" '");
+            print(n);
+            print("'\n");
+            return -1;
+        }
+        return 0;
+    }
+    if (tag == 3) {
+        var e = ENull;
+        match (s) {
+            SReturn(ex) => { e = ex; }
+            _ => {}
+        }
+        // FZ-FRONT-007 alignment: bare `return;` (ENull) is a VOID return —
+        // legal only in a void fn (ret == 200). `return expr;` is legal only
+        // in a value fn, and the value type must match the fn's return type.
+        var is_bare = 0;
+        match (e) {
+            ENull => { is_bare = 1; }
+            _ => { is_bare = 0; }
+        }
+        if (is_bare == 1) {
+            if (ret != 200) {
+                print("type error: bare 'return;' in a value-returning fn\n");
+                return -1;
+            }
+            return 0;
+        }
+        var t = check_expr(e, e2, fns);
+        if (t < 0) { return -1; }
+        if (ret == 200) {
+            print("type error: returning a value from a void fn\n");
+            return -1;
+        }
+        if (t != ret && !(ret == 1 && t == 0) && !(ret == 4 && t >= 5)) {
+            print("type error: returning ");
+            print(type_name(t));
+            print(" from fn returning ");
+            print(type_name(ret));
+            print("\n");
+            return -1;
+        }
+        return 0;
+    }
+    if (tag == 4) {
+        var e = ENull;
+        match (s) {
+            SExpr(ex) => { e = ex; }
+            _ => {}
+        }
+        var t = check_expr(e, e2, fns);
+        if (t < 0) { return -1; }
+        return 0;
+    }
+    if (tag == 5) {
+        var c = ENull;
+        var a = SNop;
+        var b = SNop;
+        match (s) {
+            SIf(cc, x, y) => { c = cc; a = x; b = y; }
+            _ => {}
+        }
+        var ct = check_expr(c, e2, fns);
+        if (ct != 2) {
+            print("type error: 'if' condition must be bool, got ");
+            print(type_name(ct));
+            print("\n");
+            return -1;
+        }
+        var r1 = check_stmt(a, e2, ret, fns);
+        var r2 = check_stmt(b, e2, ret, fns);
+        if (r1 != 0) { return r1; }
+        return r2;
+    }
+    if (tag == 6) {
+        var c = ENull;
+        var b = SNop;
+        match (s) {
+            SWhile(cc, x) => { c = cc; b = x; }
+            _ => {}
+        }
+        var ct = check_expr(c, e2, fns);
+        if (ct != 2) {
+            print("type error: 'while' condition must be bool, got ");
+            print(type_name(ct));
+            print("\n");
+            return -1;
+        }
+        return check_stmt(b, e2, ret, fns);
+    }
+    if (tag == 10) {
+        // SMatch: subject must be an enum; each arm binds payload fields.
+        var subj = ENull;
+        var arms = null;
+        match (s) {
+            SMatch(e, a) => { subj = e; arms = a; }
+            _ => { subj = ENull; arms = null; }
+        }
+        var st = check_expr(subj, e2, fns);
+        if (st < 0) { return -1; }
+        if (st < 100) {
+            print("type error: match subject must be an enum, got ");
+            print(type_name(st));
+            print("\n");
+            return -1;
+        }
+        var ed = enum_by_id(e2.enums, st);
+        return check_match_arms(arms, ed, e2, ret, fns);
+    }
+    if (tag == 11) {
+        return 0; // break
+    }
+    if (tag == 12) {
+        return 0; // continue
+    }
+    if (tag == 8) {
+        // SIndexSet: the array expression is an EIndex node; extract its base
+        var a = ENull;
+        var v = ENull;
+        match (s) {
+            SIndexSet(x, y, z) => { a = x; v = z; }
+            _ => { a = ENull; v = ENull; }
+        }
+        var base = ENull;
+        var idx = ENull;
+        match (a) {
+            EIndex(x, y) => { base = x; idx = y; }
+            _ => {
+                print("type error: index-assign target is not an index\n");
+                return -1;
+            }
+        }
+        var at = check_expr(base, e2, fns);
+        if (at < 0) { return -1; }
+        if (at != 4) {
+            print("type error: assigning into a non-array (got ");
+            print(type_name(at));
+            print(")\n");
+            return -1;
+        }
+        var it = check_expr(idx, e2, fns);
+        if (it < 0) { return -1; }
+        if (it != 0) {
+            print("type error: array index must be int, got ");
+            print(type_name(it));
+            print("\n");
+            return -1;
+        }
+        var vt = check_expr(v, e2, fns);
+        if (vt < 0) { return -1; }
+        if (vt != 0) {
+            print("type error: assigning ");
+            print(type_name(vt));
+            print(" into an int array\n");
+            return -1;
+        }
+        return 0;
+    }
+    if (tag == 9) {
+        // SFieldSet: base.f = v
+        var a = ENull;
+        var f = "";
+        var v = ENull;
+        match (s) {
+            SFieldSet(x, y, z) => { a = x; f = y; v = z; }
+            _ => { a = ENull; f = ""; v = ENull; }
+        }
+        var at = check_expr(a, e2, fns);
+        if (at < 0) { return -1; }
+        var ft = -1;
+        if (at == 4) {
+            ft = field_type_any(e2.structs, f);
+        } else if (at < 5) {
+            print("type error: assigning into a non-struct (got ");
+            print(type_name(at));
+            print(")\n");
+            return -1;
+        } else {
+            ft = field_type(e2.structs, at, f);
+        }
+        if (ft < 0) {
+            print("type error: unknown field '");
+            print(f);
+            print("'\n");
+            return -1;
+        }
+        var vt = check_expr(v, e2, fns);
+        if (vt < 0) { return -1; }
+        if (vt != ft && !(ft == 1 && vt == 0) && !(ft == 4 && vt >= 5)) {
+            print("type error: assigning ");
+            print(type_name(vt));
+            print(" to field '");
+            print(f);
+            print("' (expects ");
+            print(type_name(ft));
+            print(")\n");
+            return -1;
+        }
+        return 0;
+    }
+    return 0; // Nop
+}
+
+fn typecheck_fn(body: Stmt, ret: int, fns: ptr<FnSig>) -> int {
+    var env = EnvRef(null, null, 0, null, null);
+    return check_stmt(body, env, ret, fns);
+}
+
+fn indent(n: int) {
+    var i = 0;
+     while (i < n) { print("  "); i = i + 1; }
+ }
+
+fn print_expr(e: Expr, d: int) {
+    indent(d);
+    match (e) {
+        EInt(v) => { print("Int "); print(v); print("\n"); }
+        EFloat(v) => { print("Float "); print(v); print("\n"); }
+        EBool(v) => { print("Bool "); if (v) { print("true\n"); } else { print("false\n"); } }
+        EStr(s) => { print("Str "); print(s); print("\n"); }
+        EVar(n) => { print("Var "); print(n); print("\n"); }
+        EBin(op, a, b) => {
+            print("Bin");
+            print(op);
+            print("\n");
+            print_expr(a, d + 1);
+            print_expr(b, d + 1);
+        }
+        ECons(h, t) => {
+            print("Cons\n");
+            print_expr(h, d + 1);
+            print_expr(t, d + 1);
+        }
+        ECall(f, args) => {
+            print("Call ");
+            print(f);
+            print("\n");
+            print_expr(args, d + 1);
+        }
+        EArrNew(e) => {
+            print("ArrNew\n");
+            print_expr(e, d + 1);
+        }
+        EIndex(a, i) => {
+            print("Index\n");
+            print_expr(a, d + 1);
+            print_expr(i, d + 1);
+        }
+        EFieldGet(a, f) => {
+            print("FieldGet ");
+            print(f);
+            print("\n");
+            print_expr(a, d + 1);
+        }
+        ENull => { print("Null\n"); }
+    }
+}
+
+fn print_stmt(s: Stmt, d: int) {
+    indent(d);
+    match (s) {
+        SSeq(h, t) => {
+            print("Seq\n");
+            print_stmt(h, d + 1);
+            print_stmt(t, d + 1);
+        }
+        SLet(n, e) => {
+            print("Let ");
+            print(n);
+            print("\n");
+            print_expr(e, d + 1);
+        }
+        SVarDecl(n, e) => {
+            print("Var ");
+            print(n);
+            print("\n");
+            print_expr(e, d + 1);
+        }
+        SAssign(n, e) => {
+            print("Assign ");
+            print(n);
+            print("\n");
+            print_expr(e, d + 1);
+        }
+        SIndexSet(a, i, v) => {
+            print("IndexSet\n");
+            print_expr(a, d + 1);
+            print_expr(i, d + 1);
+            print_expr(v, d + 1);
+        }
+        SFieldSet(a, f, v) => {
+            print("FieldSet ");
+            print(f);
+            print("\n");
+            print_expr(a, d + 1);
+            print_expr(v, d + 1);
+        }
+        SReturn(e) => {
+            print("Return\n");
+            print_expr(e, d + 1);
+        }
+        SExpr(e) => {
+            print("Expr\n");
+            print_expr(e, d + 1);
+        }
+        SIf(c, a, b) => {
+            print("If\n");
+            print_expr(c, d + 1);
+            print_stmt(a, d + 1);
+            print_stmt(b, d + 1);
+        }
+        SWhile(c, b) => {
+            print("While\n");
+            print_expr(c, d + 1);
+            print_stmt(b, d + 1);
+        }
+        SNop => { print("Nop\n"); }
+    }
+}
+
+// ---------------- driver entry ----------------
+// Run the whole front-end on a source string and return 0 if it type-checks.
+// Every function body is checked (each seeded with its own parameters) against
+// the whole-program function table, so calls and self-recursion resolve.
+// `ret` is kept for compatibility and is ignored.
+fn check_src(src: str, ret: int) -> int {
+    var n = 400000;
+    var kinds = new Arr(n);
+    var starts = new Arr(n);
+    var ends = new Arr(n);
+    var ntoks = lex_all(src, kinds, starts, ends, n);
+    if (ntoks < 0) { return -1; }
+    var p = Parser(src, kinds, starts, ends, ntoks, 0, 0);
+    var prog = parse_program(p);
+    // FZ-FRONT-016: a program that did not parse is not type-checkable.
+    if (p.nerr > 0) { return -1; }
+    var fns = prog.fns;
+    var structs = prog.structs;
+    var enums = prog.enums;
+    var rc = 0;
+    var cur = fns;
+    while (cur != null) {
+        var env = EnvRef(null, structs, 0, enums, null);
+        var pp = cur.params;
+        while (pp != null) {
+            env_add(env, pp.name, pp.ty);
+            pp = pp.next;
+        }
+        var r = check_stmt(cur.body, env, cur.ret, fns);
+        if (r != 0) { rc = -1; }
+        cur = cur.next;
+    }
+    return rc;
+}

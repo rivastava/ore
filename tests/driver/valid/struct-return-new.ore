@@ -1,0 +1,10 @@
+struct Pair { a: int, b: int }
+fn make(v: int) -> ptr {
+    var p = Pair(v, v + 1);
+    return p;
+}
+fn main() -> int {
+    var r = make(10);
+    print(r);
+    return 0;
+}

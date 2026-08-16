@@ -1,0 +1,2 @@
+fn noop(x: int) -> int { return x; }
+fn main() -> int { return noop(42); }

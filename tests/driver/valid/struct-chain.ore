@@ -1,0 +1,8 @@
+struct B { val: int }
+struct A { b: ptr }
+fn main() -> int {
+    var bb = B(42);
+    var aa = A(bb);
+    print(bb.val);
+    return 0;
+}

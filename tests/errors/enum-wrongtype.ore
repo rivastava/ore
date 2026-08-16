@@ -1,0 +1,10 @@
+enum Color { Red, Green, Blue }
+fn main() -> int {
+    var x = 5;
+    match (x) {
+        Red => { print(1); }
+        Green => { print(2); }
+        Blue => { print(3); }
+    }
+    return 0;
+}

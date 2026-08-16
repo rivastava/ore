@@ -1,0 +1,60 @@
+// ore's own lexer, written in ore — the first self-hosting component
+struct Token { kind: str, text: str }
+
+fn is_digit(c: int) -> bool {
+    return c >= 48 && c <= 57;
+}
+fn is_alpha(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+fn is_space(c: int) -> bool {
+    return c == 32 || c == 10 || c == 9 || c == 13;
+}
+fn is_op(c: int) -> bool {
+    return c == 43 || c == 45 || c == 42 || c == 47 || c == 61 || c == 40 || c == 41
+        || c == 123 || c == 125 || c == 59 || c == 44 || c == 58 || c == 60 || c == 62
+        || c == 38 || c == 124 || c == 33 || c == 46 || c == 91 || c == 93;
+}
+
+fn lex(src: str) -> int {
+    var i = 0;
+    var n = len(src);
+    var count = 0;
+    while (i < n) {
+        var c = code(src, i);
+        if (is_space(c)) {
+            i = i + 1;
+            continue;
+        }
+        if (is_alpha(c)) {
+            var start = i;
+            while (i < n && is_alpha(code(src, i))) {
+                i = i + 1;
+            }
+            print(slice(src, start, i));
+            count = count + 1;
+            continue;
+        }
+        if (is_digit(c)) {
+            var start = i;
+            while (i < n && is_digit(code(src, i))) {
+                i = i + 1;
+            }
+            print(slice(src, start, i));
+            count = count + 1;
+            continue;
+        }
+        if (is_op(c)) {
+            print(slice(src, i, i + 1));
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn main() -> int {
+    var src = "fn main() -> int { var x = 42; return x; }";
+    print(lex(src));
+    return 0;
+}

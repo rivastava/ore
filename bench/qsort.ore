@@ -1,0 +1,46 @@
+fn qsort(arr: ptr, lo: int, hi: int) -> int {
+    if (lo < hi) {
+        var pivot = arr[hi];
+        var i = lo - 1;
+        var j = lo;
+        while (j < hi) {
+            if (arr[j] < pivot) {
+                i = i + 1;
+                var tmp = arr[i];
+                arr[i] = arr[j];
+                arr[j] = tmp;
+            }
+            j = j + 1;
+        }
+        var tmp2 = arr[i + 1];
+        arr[i + 1] = arr[hi];
+        arr[hi] = tmp2;
+        var p = i + 1;
+        qsort(arr, lo, p - 1);
+        qsort(arr, p + 1, hi);
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var n = 1000000;
+    var buf = new Arr(n);
+    var state = 88172645463325252;
+    var i = 0;
+    while (i < n) {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        buf[i] = (state >> 33) & 0xffffff;
+        i = i + 1;
+    }
+    qsort(buf, 0, n - 1);
+    var ok = 1;
+    i = 1;
+    while (i < n) {
+        if (buf[i] < buf[i - 1]) { ok = 0; }
+        i = i + 1;
+    }
+    print(buf[0]);
+    print(buf[n - 1]);
+    print(ok);
+    return 0;
+}

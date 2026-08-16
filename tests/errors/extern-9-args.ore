@@ -1,0 +1,6 @@
+// extern 9-arg rejection: AAPCS64 register arguments cover x0-x7 only.
+// ORE-to-ORE calls may use the x0-x8 9-argument convention (the reg backend's
+// x8 is the 9th argument register), but an extern call must follow AAPCS64,
+// so a 9-argument extern must be rejected rather than emit a non-AAPCS64 call.
+extern fn nine(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int;
+fn main() -> int { return nine(1, 2, 3, 4, 5, 6, 7, 8, 9); }

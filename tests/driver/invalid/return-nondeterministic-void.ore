@@ -1,0 +1,4 @@
+fn f(x: int) -> int {
+    return;
+}
+fn main() -> int { return 0; }

@@ -1,0 +1,5 @@
+fn main() -> int {
+    var b = true;
+    b = 7;
+    return 0;
+}

@@ -1,0 +1,10 @@
+struct Pt { x: int }
+fn main() -> int {
+    var a = Pt(1);
+    var b = Pt(2);
+    var c = Pt(3);
+    print(a.x);
+    print(b.x);
+    print(c.x);
+    return 0;
+}

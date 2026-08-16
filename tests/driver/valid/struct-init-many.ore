@@ -1,0 +1,6 @@
+struct S4 { a: int, b: int, c: int, d: int }
+fn main() -> int {
+    var s = S4(1, 2, 3, 4);
+    print(s.a + s.b + s.c + s.d);
+    return 0;
+}

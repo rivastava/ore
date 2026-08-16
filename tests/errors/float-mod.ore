@@ -1,0 +1,4 @@
+fn main() -> int {
+    print(5.5 % 2);
+    return 0;
+}

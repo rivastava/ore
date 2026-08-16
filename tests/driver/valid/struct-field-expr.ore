@@ -1,0 +1,7 @@
+struct Pt { x: int, y: int }
+fn main() -> int {
+    var p = Pt(10, 20);
+    var dx = 5;
+    print(p.x + p.y + dx);
+    return 0;
+}

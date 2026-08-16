@@ -1,0 +1,5 @@
+fn f(a: int) -> int {
+    var a = 5;
+    return a;
+}
+fn main() -> int { return f(9); }

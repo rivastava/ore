@@ -1,0 +1,776 @@
+// interp.ore — the ORE-written SEMANTIC INTERPRETER for the typed IR.
+// Include AFTER ir.ore (IProg/IFn/Inst/IBlock types) and front.ore (FnSig
+// registry for extern classification).
+//
+// A deliberately boring explicit-stack executor that mirrors the native
+// semantics of ircodegen.ore / backend.ore exactly:
+//   - ints are 64-bit, wrapping (the interpreter itself runs on AArch64,
+//     so add/sub/mul/div/mod/and/or/xor/shl/shr/neg/bitnot have identical
+//     semantics, incl. sdiv: /0 -> 0, INT64_MIN / -1 -> INT64_MIN — AArch64
+//     does NOT trap on division);
+//   - bools are 0/1 ints; print emits true/false, not 1/0;
+//   - strs are ORE strings; string == / != compares the POINTERS (heap
+//     indexes here), matching the native cmp-on-register behavior;
+//   - heap objects are word-indexed linked-list nodes (ORE has no hash
+//     arrays); out-of-range loads return 0 and out-of-range stores grow the
+//     heap — an approximation valid for well-typed programs;
+//   - builtins are modeled directly: cat (concat), itoa (_ore_itoa
+//     byte-exact, incl. its INT64_MIN wrap artifacts), len (strlen),
+//     strcmp (bytewise -1/0/1), code (unchecked ldrb: idx == len reads the
+//     NUL, idx > len traps), slice (s[a..b), b exclusive);
+//   - IPrint(v<0) prints a bare "\n"; IPrint(v,t) prints sval for t==3
+//     else the %lld decimal of the value.
+//
+// State is threaded by value (ORE has no globals); Frame / HeapNode / FVal
+// nodes are heap-allocated and mutated through pointers.
+
+struct FVal {
+    ival: int,   // int / bool / pointer (heap word index) value
+    kind: int,   // 0 = int-backed, 1 = str
+    sval: str,   // string content when kind == 1
+    next: ptr<FVal>,
+}
+
+struct HeapNode {
+    idx: int,    // heap word index (pointer identity)
+    kind: int,   // 0 = word, 1 = string content
+    val: int,
+    strv: str,
+    next: ptr<HeapNode>,
+}
+
+struct Frame {
+    fi: int,          // function index in p.fns (diagnostics)
+    blk: ptr<IBlock>, // current block
+    inst: ptr<INode>, // next instruction; null = end of block
+    vals: ptr<FVal>,  // vregs, list position = vreg id
+    slots: ptr<FVal>, // frame slots, list position = slot id
+    next: ptr<Frame>, // unused; kept for structural parity
+    ret_to: ptr<Frame>, // caller frame (null in main)
+    ret_dst: int,     // caller vreg receiving the return value (-1 = void)
+}
+
+struct ISt {
+    prog: ptr<IProg>,
+    fns: ptr<FnSig>,
+    frame: ptr<Frame>,
+    heap: ptr<HeapNode>,
+    heap_top: int, // next free heap index
+    out: str,      // captured stdout
+    steps: int,
+    status: int,   // 0 running, 1 ok, 2 trap, 3 timeout, 4 extern
+    err: str,
+    maxsteps: int,
+}
+
+extern fn putchar(c: int) -> int;
+
+// ---------------- value helpers ----------------
+
+fn fv_get(vals: ptr<FVal>, k: int) -> FVal {
+    var p = vals;
+    var i = 0;
+    while (p != null && i < k) { p = p.next; i = i + 1; }
+    if (p == null) { return FVal(0, 0, "", null); }
+    return FVal(p.ival, p.kind, p.sval, null);
+}
+
+fn fv_set(vals: ptr<FVal>, k: int, kind: int, ival: int, sval: str) {
+    var p = vals;
+    var i = 0;
+    while (p != null && i < k) { p = p.next; i = i + 1; }
+    if (p != null) {
+        p.ival = ival;
+        p.kind = kind;
+        p.sval = sval;
+    }
+}
+
+// push a fresh frame for f: vregs 0..nvregs-1 (params 0..nparams-1 from
+// args in call order), slots 0..nslots-1 initialized to 0.
+fn ip_new_frame(st: ISt, f: ptr<IFn>, fi: int, args: ptr<FVal>, nargs: int,
+                ret_to: ptr<Frame>, ret_dst: int) -> ISt {
+    var s = st;
+    var vals = null;
+    var i = f.nvregs - 1;
+    while (i >= 0) {
+        vals = FVal(0, 0, "", vals);
+        i = i - 1;
+    }
+    var p = args;
+    var k = 0;
+    while (p != null && k < nargs) {
+        fv_set(vals, k, p.kind, p.ival, p.sval);
+        p = p.next;
+        k = k + 1;
+    }
+    var slots = null;
+    i = f.nslots - 1;
+    while (i >= 0) {
+        slots = FVal(0, 0, "", slots);
+        i = i - 1;
+    }
+    var entry = f.blocks;
+    var fr = Frame(fi, entry, null, vals, slots, null, ret_to, ret_dst);
+    if (entry != null) { fr.inst = entry.insts; }
+    s.frame = fr;
+    return s;
+}
+
+// ---------------- heap helpers ----------------
+
+fn hp_find(h: ptr<HeapNode>, idx: int) -> ptr<HeapNode> {
+    var p = h;
+    while (p != null) {
+        if (p.idx == idx) { return p; }
+        p = p.next;
+    }
+    return null;
+}
+
+// allocate w zero words at heap_top (w == 0 allocates nothing)
+fn hp_alloc(s: ISt, w: int) -> ISt {
+    var base = s.heap_top;
+    s.heap_top = s.heap_top + w;
+    var chain = s.heap;
+    var k = w - 1;
+    while (k >= 0) {
+        chain = HeapNode(base + k, 0, 0, "", chain);
+        k = k - 1;
+    }
+    s.heap = chain;
+    return s;
+}
+
+// one string node at heap_top; caller reads the index before calling
+fn hp_str(s: ISt, content: str) -> ISt {
+    var base = s.heap_top;
+    s.heap_top = s.heap_top + 1;
+    s.heap = HeapNode(base, 1, 0, content, s.heap);
+    return s;
+}
+
+// ---------------- string helpers ----------------
+
+// single char 39..57 (the _ore_itoa digit/artifact range)
+fn ip_chr(c: int) -> str {
+    var t = "'()*+,-./0123456789";
+    if (c >= 39 && c <= 57) { return slice(t, c - 39, c - 39 + 1); }
+    return "?";
+}
+
+// one ASCII byte as a 1-char string. Control bytes 9/10/13 are produced
+// from escape sequences the compiler lexers accept; 8/11/12 cannot be
+// written in an ORE string literal and are dropped (no corpus escape
+// produces them).
+fn ip_chr2(c: int) -> str {
+    if (c == 9) { return "\t"; }
+    if (c == 10) { return "\n"; }
+    if (c == 13) { return "\r"; }
+    if (c == 34) { return "\""; }
+    if (c == 92) { return "\\"; }
+    var t2 = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    if (c >= 32 && c <= 126) { return slice(t2, c - 32, c - 32 + 1); }
+    return "";
+}
+
+// apply the assembler's .asciz escape conversion: the frontend stores the
+// raw source text; native strings are the converted bytes.
+fn ip_unescape(s: str) -> str {
+    var out = "";
+    var i = 0;
+    var n = len(s);
+    while (i < n) {
+        var c = code(s, i);
+        if (c == 92 && i + 1 < n) {
+            var c2 = code(s, i + 1);
+            if (c2 == 48) { return out; } // \0 truncates (NUL terminator)
+            var r = -1;
+            if (c2 == 110) { r = 10; }
+            if (c2 == 116) { r = 9; }
+            if (c2 == 114) { r = 13; }
+            if (c2 == 98) { r = 8; }
+            if (c2 == 102) { r = 12; }
+            if (c2 == 118) { r = 11; }
+            if (c2 == 34) { r = 34; }
+            if (c2 == 92) { r = 92; }
+            if (r < 0) { r = c2; } // unknown escape: keep the escaped char
+            out = cat(out, ip_chr2(r));
+            i = i + 2;
+            continue;
+        }
+        out = cat(out, ip_chr2(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+// libc printf("%lld")-exact decimal formatting
+fn ip_itoa_printf(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) {
+        neg = 1;
+        x = 0 - x;
+    }
+    if (neg == 1 && x == v) {
+        // INT64_MIN: the negation wrapped; hardcode the exact decimal
+        return "-9223372036854775808";
+    }
+    var s = "";
+    while (x != 0) {
+        var q = x / 10;
+        var d = x - q * 10;
+        s = cat(s, ip_chr(d + 48));
+        x = q;
+    }
+    if (neg == 1) { s = cat(s, "-"); }
+    var n = len(s);
+    var out = "";
+    var i = n - 1;
+    while (i >= 0) {
+        out = cat(out, slice(s, i, i + 1));
+        i = i - 1;
+    }
+    return out;
+}
+
+// _ore_itoa byte-exact: the native helper negates (wrapping) then emits
+// base-10 digits with udiv/msub in a do-while, then reverses. INT64_MIN's
+// wrapped magnitude (2^63) must therefore print as 2^63 — FZ-ABI-001 fixed
+// the native helper (sdiv -> udiv); this oracle mirrors the corrected bytes.
+fn ip_itoa_ore(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    if (neg == 1 && x == v) {
+        // INT64_MIN: the negation wrapped; the magnitude is 2^63
+        return "-9223372036854775808";
+    }
+    var s = "";
+    while (x != 0) {
+        var q = x / 10;
+        var d = x - q * 10;
+        s = cat(s, ip_chr(d + 48));
+        x = q;
+    }
+    if (neg == 1) { s = cat(s, "-"); }
+    var n = len(s);
+    var out = "";
+    var i = n - 1;
+    while (i >= 0) {
+        out = cat(out, slice(s, i, i + 1));
+        i = i - 1;
+    }
+    return out;
+}
+
+// bytewise compare like native _strcmp: -1 / 0 / 1
+fn ip_strcmp(a: str, b: str) -> int {
+    var na = len(a);
+    var nb = len(b);
+    var i = 0;
+    while (i < na && i < nb) {
+        var ca = code(a, i);
+        var cb = code(b, i);
+        if (ca < cb) { return -1; }
+        if (ca > cb) { return 1; }
+        i = i + 1;
+    }
+    if (na < nb) { return -1; }
+    if (nb < na) { return 1; }
+    return 0;
+}
+
+// ---------------- call-arg helpers ----------------
+
+// evaluate ICall args in call order from the frame's vregs
+fn ip_eval_args(vals: ptr<FVal>, args: ptr<IArg>) -> ptr<FVal> {
+    if (args == null) { return null; }
+    var v = fv_get(vals, args.v);
+    var head = FVal(v.ival, v.kind, v.sval, null);
+    var tail = head;
+    var p = args.next;
+    while (p != null) {
+        var vv = fv_get(vals, p.v);
+        var n = FVal(vv.ival, vv.kind, vv.sval, null);
+        tail.next = n;
+        tail = n;
+        p = p.next;
+    }
+    return head;
+}
+
+fn ip_count_args(args: ptr<IArg>) -> int {
+    var n = 0;
+    var p = args;
+    while (p != null) { n = n + 1; p = p.next; }
+    return n;
+}
+
+// ---------------- instruction execution ----------------
+
+// execute one instruction of the top frame. Branch/call/ret update frame
+// control state; everything else advances to the next instruction.
+fn ip_step(st: ISt) -> ISt {
+    var s = st;
+    var fr = s.frame;
+    var node = fr.inst;
+    if (node == null) {
+        // fell off the block: fall through to the next block in list order
+        if (fr.blk == null) {
+            s.status = 2;
+            s.err = "fell off the end of a function";
+            return s;
+        }
+        var nb = fr.blk.next;
+        if (nb == null) {
+            s.status = 2;
+            s.err = "fell off the end of a function";
+            return s;
+        }
+        fr.blk = nb;
+        fr.inst = nb.insts;
+        return s;
+    }
+    var i = node.i;
+    var tag = -1;
+    match (i) {
+        IConst(_, _, _) => { tag = 0; }
+        IStrC(_, _) => { tag = 1; }
+        IBin(_, _, _, _) => { tag = 2; }
+        ICmp(_, _, _, _) => { tag = 3; }
+        IUn(_, _, _) => { tag = 4; }
+        IMov(_, _) => { tag = 5; }
+        ILoad(_, _, _) => { tag = 6; }
+        IStore(_, _, _) => { tag = 7; }
+        IAlloc(_, _) => { tag = 8; }
+        ICall(_, _, _) => { tag = 9; }
+        IPrint(_, _) => { tag = 10; }
+        IRet(_) => { tag = 11; }
+        IBr(_, _, _) => { tag = 12; }
+        INop => { tag = 13; }
+    }
+    if (tag == 0) {
+        var d = 0;
+        var v = 0;
+        match (i) { IConst(dd, _, vv) => { d = dd; v = vv; } _ => {} }
+        fv_set(fr.vals, d, 0, v, "");
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 1) {
+        var d = 0;
+        var cs = "";
+        match (i) { IStrC(dd, ss) => { d = dd; cs = ss; } _ => {} }
+        cs = ip_unescape(cs);
+        var idx = s.heap_top;
+        s = hp_str(s, cs);
+        fv_set(fr.vals, d, 1, idx, cs);
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 2 || tag == 3) {
+        var op = 0;
+        var d = 0;
+        var a = 0;
+        var b = 0;
+        if (tag == 2) {
+            match (i) { IBin(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        } else {
+            match (i) { ICmp(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        }
+        var va = fv_get(fr.vals, a);
+        var vb = fv_get(fr.vals, b);
+        if (tag == 3 && (va.kind == 1 || vb.kind == 1)) {
+            // string comparisons: lowering emits ICall(strcmp)+ICmp for ==/!=
+            // (content equality, ABI.md); this raw ICmp-on-string path is only
+            // reachable from hand-built IR (ra_check.ore) and keeps the old
+            // pointer-compare behavior for those cases.
+            var r = 0;
+            if (op == 12 && va.ival == vb.ival) { r = 1; }
+            if (op == 13 && va.ival != vb.ival) { r = 1; }
+            if (op == 10 && va.ival < vb.ival) { r = 1; }
+            if (op == 11 && va.ival > vb.ival) { r = 1; }
+            if (op == 14 && va.ival <= vb.ival) { r = 1; }
+            if (op == 15 && va.ival >= vb.ival) { r = 1; }
+            fv_set(fr.vals, d, 0, r, "");
+            fr.inst = node.next;
+            return s;
+        }
+        var r = 0;
+        if (op == 0) { r = va.ival + vb.ival; }
+        if (op == 1) { r = va.ival - vb.ival; }
+        if (op == 2) { r = va.ival * vb.ival; }
+        if (op == 3) { r = va.ival / vb.ival; }
+        if (op == 20) { r = va.ival & vb.ival; }
+        if (op == 21) { r = va.ival | vb.ival; }
+        if (op == 22) { r = va.ival & vb.ival; }
+        if (op == 23) { r = va.ival | vb.ival; }
+        if (op == 24) { r = va.ival ^ vb.ival; }
+        if (op == 25) { r = va.ival << vb.ival; }
+        if (op == 26) { r = va.ival >> vb.ival; }
+        if (op == 27) { r = va.ival % vb.ival; }
+        if (op == 10) { if (va.ival < vb.ival) { r = 1; } }
+        if (op == 11) { if (va.ival > vb.ival) { r = 1; } }
+        if (op == 12) { if (va.ival == vb.ival) { r = 1; } }
+        if (op == 13) { if (va.ival != vb.ival) { r = 1; } }
+        if (op == 14) { if (va.ival <= vb.ival) { r = 1; } }
+        if (op == 15) { if (va.ival >= vb.ival) { r = 1; } }
+        fv_set(fr.vals, d, 0, r, "");
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 4) {
+        var op = 0;
+        var d = 0;
+        var src = 0;
+        match (i) { IUn(o, dd, ss) => { op = o; d = dd; src = ss; } _ => {} }
+        var v = fv_get(fr.vals, src);
+        var r = 0;
+        if (op == 6) { r = 0 - v.ival; }
+        if (op == 7) { if (v.ival == 0) { r = 1; } }
+        if (op == 28) { r = ~v.ival; }
+        fv_set(fr.vals, d, 0, r, "");
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 5) {
+        var d = 0;
+        var src = 0;
+        match (i) { IMov(dd, ss) => { d = dd; src = ss; } _ => {} }
+        var v = fv_get(fr.vals, src);
+        fv_set(fr.vals, d, v.kind, v.ival, v.sval);
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 6) {
+        var d = 0;
+        var base = 0;
+        var idx = 0;
+        match (i) { ILoad(dd, bb, ii) => { d = dd; base = bb; idx = ii; } _ => {} }
+        if (base < 0) {
+            var v = fv_get(fr.slots, idx);
+            fv_set(fr.vals, d, v.kind, v.ival, v.sval);
+            fr.inst = node.next;
+            return s;
+        }
+        var bv = fv_get(fr.vals, base);
+        var iv = fv_get(fr.vals, idx);
+        var addr = bv.ival + iv.ival;
+        var hn = hp_find(s.heap, addr);
+        if (hn == null) {
+            // out-of-range read: 0 (approximation of unchecked loads)
+            fv_set(fr.vals, d, 0, 0, "");
+        } else if (hn.kind == 1) {
+            fv_set(fr.vals, d, 1, addr, hn.strv);
+        } else {
+            fv_set(fr.vals, d, 0, hn.val, "");
+        }
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 7) {
+        var base = 0;
+        var idx = 0;
+        var v = 0;
+        match (i) { IStore(bb, ii, vv) => { base = bb; idx = ii; v = vv; } _ => {} }
+        if (base < 0) {
+            var sv = fv_get(fr.vals, v);
+            fv_set(fr.slots, idx, sv.kind, sv.ival, sv.sval);
+            fr.inst = node.next;
+            return s;
+        }
+        var bv = fv_get(fr.vals, base);
+        var iv = fv_get(fr.vals, idx);
+        var vv = fv_get(fr.vals, v);
+        var addr = bv.ival + iv.ival;
+        var hn = hp_find(s.heap, addr);
+        if (hn == null) {
+            // out-of-range store: grow the heap (approximation)
+            s.heap = HeapNode(addr, vv.kind, vv.ival, vv.sval, s.heap);
+        } else {
+            hn.kind = vv.kind;
+            hn.val = vv.ival;
+            hn.strv = vv.sval;
+        }
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 8) {
+        var d = 0;
+        var nb = 0;
+        match (i) { IAlloc(dd, nn) => { d = dd; nb = nn; } _ => {} }
+        var nv = fv_get(fr.vals, nb);
+        if (nv.ival < 0) {
+            s.status = 2;
+            s.err = "alloc with negative size";
+            return s;
+        }
+        var w = (nv.ival + 7) / 8;
+        var base = s.heap_top;
+        s = hp_alloc(s, w);
+        fv_set(fr.vals, d, 0, base, "");
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 9) {
+        var d = 0;
+        var name = "";
+        var args = null;
+        match (i) { ICall(dd, nm, aa) => { d = dd; name = nm; args = aa; } _ => {} }
+        var av = ip_eval_args(fr.vals, args);
+        var nargs = ip_count_args(args);
+        if (strcmp(name, "cat") == 0) {
+            var a0 = fv_get(av, 0);
+            var a1 = fv_get(av, 1);
+            var content = cat(a0.sval, a1.sval);
+            var idx = s.heap_top;
+            s = hp_str(s, content);
+            if (d >= 0) { fv_set(fr.vals, d, 1, idx, content); }
+            fr.inst = node.next;
+            return s;
+        }
+        if (strcmp(name, "itoa") == 0) {
+            var a0 = fv_get(av, 0);
+            var content = ip_itoa_ore(a0.ival);
+            var idx = s.heap_top;
+            s = hp_str(s, content);
+            if (d >= 0) { fv_set(fr.vals, d, 1, idx, content); }
+            fr.inst = node.next;
+            return s;
+        }
+        if (strcmp(name, "len") == 0) {
+            var a0 = fv_get(av, 0);
+            if (d >= 0) { fv_set(fr.vals, d, 0, len(a0.sval), ""); }
+            fr.inst = node.next;
+            return s;
+        }
+        if (strcmp(name, "strcmp") == 0) {
+            var a0 = fv_get(av, 0);
+            var a1 = fv_get(av, 1);
+            var r = ip_strcmp(a0.sval, a1.sval);
+            if (d >= 0) { fv_set(fr.vals, d, 0, r, ""); }
+            fr.inst = node.next;
+            return s;
+        }
+        if (strcmp(name, "code") == 0) {
+            var a0 = fv_get(av, 0);
+            var a1 = fv_get(av, 1);
+            var ix = a1.ival;
+            var n = len(a0.sval);
+            if (ix < 0 || ix > n) {
+                s.status = 2;
+                s.err = "code out of range";
+                return s;
+            }
+            var r = 0;
+            if (ix < n) { r = code(a0.sval, ix); }
+            if (d >= 0) { fv_set(fr.vals, d, 0, r, ""); }
+            fr.inst = node.next;
+            return s;
+        }
+        if (strcmp(name, "slice") == 0) {
+            var a0 = fv_get(av, 0);
+            var a1 = fv_get(av, 1);
+            var a2 = fv_get(av, 2);
+            var ia = a1.ival;
+            var ib = a2.ival;
+            var n = len(a0.sval);
+            if (ia < 0 || ib < ia || ib > n) {
+                s.status = 2;
+                s.err = "slice out of range";
+                return s;
+            }
+            var content = slice(a0.sval, ia, ib);
+            var idx = s.heap_top;
+            s = hp_str(s, content);
+            if (d >= 0) { fv_set(fr.vals, d, 1, idx, content); }
+            fr.inst = node.next;
+            return s;
+        }
+        var callee = null;
+        var walk = s.prog.fns;
+        while (walk != null) {
+            if (strcmp(walk.name, name) == 0) { callee = walk; }
+            walk = walk.next;
+        }
+        if (callee == null) {
+            var sig = find_fn(s.fns, name);
+            if (sig != null) {
+                if (sig.isextern == 1) {
+                    s.status = 4;
+                    s.err = name;
+                    return s;
+                }
+            }
+            s.status = 2;
+            s.err = cat("call to unknown function ", name);
+            return s;
+        }
+        // resume the caller after the call
+        fr.inst = node.next;
+        var fi = 0;
+        var fw = s.prog.fns;
+        while (fw != null && fw != callee) { fi = fi + 1; fw = fw.next; }
+        s = ip_new_frame(s, callee, fi, av, nargs, fr, d);
+        return s;
+    }
+    if (tag == 10) {
+        var v = 0;
+        var t = 0;
+        match (i) { IPrint(vv, tt) => { v = vv; t = tt; } _ => {} }
+        if (v < 0) {
+            s.out = cat(s.out, "\n");
+        } else {
+            var val = fv_get(fr.vals, v);
+            if (t == 3) {
+                s.out = cat(s.out, val.sval);
+                s.out = cat(s.out, "\n");
+            } else if (t == 2) {
+                // FZ-FRONT-010: bool prints "true"/"false" (matches the
+                // native emitters' Lstr_true/Lstr_false wiring).
+                if (val.ival == 0) {
+                    s.out = cat(s.out, "false");
+                } else {
+                    s.out = cat(s.out, "true");
+                }
+                s.out = cat(s.out, "\n");
+            } else {
+                s.out = cat(s.out, ip_itoa_printf(val.ival));
+                s.out = cat(s.out, "\n");
+            }
+        }
+        fr.inst = node.next;
+        return s;
+    }
+    if (tag == 11) {
+        var v = 0;
+        match (i) { IRet(vv) => { v = vv; } _ => {} }
+        var res = FVal(0, 0, "", null);
+        if (v >= 0) { res = fv_get(fr.vals, v); }
+        var to = fr.ret_to;
+        if (to == null) {
+            s.status = 1;
+            return s;
+        }
+        if (fr.ret_dst >= 0) {
+            fv_set(to.vals, fr.ret_dst, res.kind, res.ival, res.sval);
+        }
+        s.frame = to;
+        return s;
+    }
+    if (tag == 12) {
+        match (i) {
+            IBr(cc, tt, ee) => {
+                if (cc < 0) {
+                    fr.blk = tt;
+                    fr.inst = tt.insts;
+                    return s;
+                }
+                var cv = fv_get(fr.vals, cc);
+                if (cv.ival != 0) {
+                    fr.blk = tt;
+                    fr.inst = tt.insts;
+                } else {
+                    fr.blk = ee;
+                    fr.inst = ee.insts;
+                }
+                return s;
+            }
+            _ => {}
+        }
+        fr.inst = node.next;
+        return s;
+    }
+    // INop and anything else: advance
+    fr.inst = node.next;
+    return s;
+}
+
+// run the top frame to completion; status ends != 0
+fn ip_run(st: ISt) -> ISt {
+    var s = st;
+    while (s.status == 0) {
+        s.steps = s.steps + 1;
+        if (s.steps > s.maxsteps) {
+            s.status = 3;
+            return s;
+        }
+        var fr = s.frame;
+        if (fr == null) {
+            s.status = 2;
+            s.err = "no frame";
+            return s;
+        }
+        if (fr.inst == null) {
+            if (fr.blk == null) {
+                s.status = 2;
+                s.err = "fell off the end of a function";
+                return s;
+            }
+            var nb = fr.blk.next;
+            if (nb == null) {
+                s.status = 2;
+                s.err = "fell off the end of a function";
+                return s;
+            }
+            fr.blk = nb;
+            fr.inst = nb.insts;
+            continue;
+        }
+        s = ip_step(s);
+    }
+    return s;
+}
+
+// emit the captured output byte by byte (no trailing newline is added)
+fn ip_out_all(s: str) {
+    var i = 0;
+    var n = len(s);
+    while (i < n) {
+        putchar(code(s, i));
+        i = i + 1;
+    }
+}
+
+// interp_prog: run the IR program; print its captured output on success.
+// Returns 0 on a clean return of main, 1 on trap/timeout/extern.
+fn interp_prog(p: ptr<IProg>, fns: ptr<FnSig>) -> int {
+    var st = ISt(p, fns, null, null, 0, "", 0, 0, "", 50000000);
+    var f = p.fns;
+    // find main; eager && would deref null when the list runs out
+    while (f != null) {
+        if (strcmp(f.name, "main") == 0) { break; }
+        f = f.next;
+    }
+    if (f == null) {
+        print("TRAP: no main\n");
+        return 1;
+    }
+    var fi = 0;
+    var fw = p.fns;
+    while (fw != null && fw != f) { fi = fi + 1; fw = fw.next; }
+    st = ip_new_frame(st, f, fi, null, 0, null, -1);
+    st = ip_run(st);
+    if (st.status == 2) {
+        print("TRAP: ");
+        print(st.err);
+        print("\n");
+        return 1;
+    }
+    if (st.status == 3) {
+        print("TIMEOUT\n");
+        return 1;
+    }
+    if (st.status == 4) {
+        print("EXTERN: ");
+        print(st.err);
+        print("\n");
+        return 1;
+    }
+    ip_out_all(st.out);
+    return 0;
+}

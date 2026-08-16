@@ -1,0 +1,6 @@
+fn main() -> int {
+    var p = new Arr(1000000000);
+    p[0] = 1;
+    print("X");
+    return 0;
+}

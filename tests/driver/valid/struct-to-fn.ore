@@ -1,0 +1,7 @@
+struct Point { x: int, y: int }
+fn main() -> int {
+    var pt = Point(10, 32);
+    var sum = pt.x + pt.y;
+    print(sum);
+    return 0;
+}

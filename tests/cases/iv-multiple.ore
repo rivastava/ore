@@ -1,0 +1,12 @@
+fn main() -> int {
+    var i = 0;
+    var j = 100;
+    var s = 0;
+    while (i < 5) {
+        s = s + i + j;
+        i = i + 1;
+        j = j - 2;
+    }
+    print(s);
+    return 0;
+}

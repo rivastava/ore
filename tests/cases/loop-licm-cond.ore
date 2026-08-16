@@ -1,0 +1,17 @@
+fn chk(n: int) -> int { return 0; }
+fn main() -> int {
+    var cur = 5;
+    var rc = 0;
+    while (cur > 0) {
+        var r = chk(cur);
+        if (r != 0) { rc = -1; }
+        cur = cur - 1;
+    }
+    print(rc);
+    var i = 0;
+    while (i < 10) {
+        i = i + 1;
+        print(i * 0);
+    }
+    return 0;
+}

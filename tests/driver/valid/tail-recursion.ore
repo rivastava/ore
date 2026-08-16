@@ -1,0 +1,5 @@
+fn count(n: int, acc: int) -> int {
+    if (n == 0) { return acc; }
+    return count(n - 1, acc + n);
+}
+fn main() -> int { return count(100, 0); }

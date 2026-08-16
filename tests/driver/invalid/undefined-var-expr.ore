@@ -1,0 +1,4 @@
+fn main() -> int {
+    var y = missing + 1;
+    return y;
+}

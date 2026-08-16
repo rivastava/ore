@@ -1,0 +1,5 @@
+struct M { val: float }
+fn main() -> int {
+    var m = M(true);
+    return 0;
+}

@@ -1,0 +1,4 @@
+fn g(a: int) -> int { return a; }
+fn main() -> int {
+    return g(1, 2, 3);
+}

@@ -1,0 +1,2 @@
+fn pick(a: int, b: int, c: int) -> int { return a * 100 + b * 10 + c; }
+fn main() -> int { return pick(1, 2, 3); }

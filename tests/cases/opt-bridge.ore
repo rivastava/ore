@@ -1,0 +1,34 @@
+// opt-bridge: early-return bridges (if/return then fallthrough) must merge;
+// while(false) bodies and dead code after return must be dropped entirely.
+fn choose(c: int) -> int {
+    if (c > 0) {
+        return 42;
+    }
+    return 0;
+}
+
+fn early(c: int) -> int {
+    if (c == 7) {
+        return 100;
+    }
+    var acc = 0;
+    var i = 0;
+    while (i < 3) {
+        acc = acc + i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() -> int {
+    print(choose(1));
+    print(choose(-1));
+    print(early(7));
+    print(early(3));
+    var i = 0;
+    while (false) {
+        i = i + 1;
+    }
+    print(99);
+    return 0;
+}

@@ -1,0 +1,43 @@
+// opt-fold: constant-folding stress — arithmetic chains, shifts masked like
+// the hardware, bitwise ops, unary neg/not, INT64_MIN corners. Division by
+// zero lives in DEAD code (an uncalled function): the fold guard must leave
+// it as a runtime op, never a folded const.
+fn div_zero() -> int {
+    var c = 5 / 0;
+    var d = 5 % 0;
+    return c + d;
+}
+
+fn main() -> int {
+    var a = 1 + 2 * 3 - 4;
+    var b = a * 100 + 20 + 3;
+    print(a);
+    print(b);
+    var e = 1 << 4;
+    print(e);
+    var f = -100 >> 2;
+    print(f);
+    var g = 17 % 5;
+    print(g);
+    var h = 17 / 5;
+    print(h);
+    var i2 = 5 & 3;
+    print(i2);
+    var j = 5 | 2;
+    print(j);
+    var k = 5 ^ 3;
+    print(k);
+    var l = -7;
+    print(l);
+    var mi = 0;
+    if (!(1 == 2)) { mi = 1; }
+    print(mi);
+    var ni = 0;
+    if ((3 < 4) && (2 > 1)) { ni = 1; }
+    print(ni);
+    var o = 7 << 63;
+    print(o);
+    var p = 0 - 9223372036854775807 - 1;
+    print(p);
+    return 0;
+}

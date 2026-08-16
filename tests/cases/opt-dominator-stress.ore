@@ -1,0 +1,165 @@
+fn main() -> int {
+  var x = 0;
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  if (x == 0) {
+    var j = 0;
+    while (j < 3) { j = j + 1; x = x + 1; }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  }
+  print(x);
+  return 0;
+}

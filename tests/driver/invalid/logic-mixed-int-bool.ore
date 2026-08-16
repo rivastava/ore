@@ -1,0 +1,6 @@
+fn main() -> int {
+    var x = 1;
+    var b = true;
+    var r = x && b;
+    return r;
+}

@@ -1,0 +1,6 @@
+#include "include/helpers.ore"
+
+fn main() -> int {
+    print(triple(7));
+    return 0;
+}

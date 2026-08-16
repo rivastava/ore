@@ -1,0 +1,7 @@
+fn inc(x: int) -> int { return x + 1; }
+fn main() -> int {
+    var a = inc(1);
+    var b = inc(a);
+    var c = inc(a);
+    return b + c;
+}

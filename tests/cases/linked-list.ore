@@ -1,0 +1,46 @@
+// Linked list + map/fold via closures — all in ore
+struct Node { val: int, next: ptr<Node> }
+struct List { head: ptr<Node>, len: int }
+
+fn list_new() -> List {
+    return List(null, 0);
+}
+
+fn list_push(l: List, v: int) -> List {
+    var n = Node(v, l.head);
+    return List(n, l.len + 1);
+}
+
+fn list_sum(l: List) -> int {
+    var total = 0;
+    var cur = l.head;
+    while (cur != null) {
+        total = total + cur.val;
+        cur = cur.next;
+    }
+    return total;
+}
+
+fn list_fold(l: List, f: fn(int, int) -> int, init: int) -> int {
+    var acc = init;
+    var cur = l.head;
+    while (cur != null) {
+        acc = f(acc, cur.val);
+        cur = cur.next;
+    }
+    return acc;
+}
+
+fn main() -> int {
+    var l = list_new();
+    l = list_push(l, 5);
+    l = list_push(l, 10);
+    l = list_push(l, 15);
+    print(l.len);
+    print(list_sum(l));
+    var sum = list_fold(l, fn(a: int, b: int) -> int { return a + b; }, 0);
+    var prod = list_fold(l, fn(a: int, b: int) -> int { return a * b; }, 1);
+    print(sum);
+    print(prod);
+    return 0;
+}

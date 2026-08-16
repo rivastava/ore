@@ -1,0 +1,22 @@
+// loop-carried IVs live across calls inside the loop body: k, acc and s
+// all cross the print(k) and step(k) calls, so the allocator must keep
+// them in callee-saved registers or spills and reload them each iteration.
+
+fn step(n: int) -> int {
+    return n * 2 + 1;
+}
+
+fn main() -> int {
+    var k = 0;
+    var acc = 0;
+    var s = 1;
+    while (k < 30) {
+        print(k);
+        acc = acc + step(k);
+        s = s + k;
+        k = k + 1;
+    }
+    print(acc);
+    print(s);
+    return 0;
+}

@@ -1,0 +1,21 @@
+fn main() -> int {
+    print();
+    print("");
+    print(0);
+    print(1);
+    print(-1);
+    print(9223372036854775807);
+    print(-9223372036854775808);
+    print(1000000000000000000);
+    print(-1000000000000000000);
+    print(itoa(-9223372036854775808));
+    print(itoa(9223372036854775807));
+    var s = "0123456789";
+    print(slice(s, 0, 0));
+    print(slice(s, 0, 1));
+    print(slice(s, 0, 10));
+    print(slice(s, 10, 10));
+    print(slice(s, 3, 7));
+    print(slice(s, 9, 10));
+    return 0;
+}

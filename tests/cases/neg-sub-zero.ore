@@ -1,0 +1,11 @@
+fn negtest(x: int) -> int {
+    print(x - 0);
+    print(x ^ x);
+    print(x - 0);
+    return x;
+}
+fn main() -> int {
+    var r = negtest(-877559);
+    print(r);
+    return 0;
+}

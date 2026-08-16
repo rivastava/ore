@@ -1,0 +1,5 @@
+fn main() -> int {
+    var x = 1;
+    if (missing) { x = 2; }
+    return x;
+}

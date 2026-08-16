@@ -1,0 +1,27 @@
+fn main() -> int {
+    var data = [64, 34, 25, 12, 22, 11, 90, 5, 3, 77, 41, 33, 56, 88, 19, 27, 66, 44, 2, 8];
+    var n = 20;
+    var i = 0;
+    while (i < n - 1) {
+        var j = 0;
+        while (j < n - i - 1) {
+            if (data[j] > data[j + 1]) {
+                var t = data[j];
+                data[j] = data[j + 1];
+                data[j + 1] = t;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var sum = 0;
+    i = 0;
+    while (i < n) {
+        sum = sum + data[i];
+        i = i + 1;
+    }
+    print(data[0]);
+    print(data[19]);
+    print(sum);
+    return 0;
+}

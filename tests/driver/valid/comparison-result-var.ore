@@ -1,0 +1,6 @@
+fn main() -> int {
+    var c = 5 < 10;
+    var d = 5 > 10;
+    if (c) { return 1; }
+    return 0;
+}

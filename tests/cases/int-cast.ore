@@ -1,0 +1,9 @@
+fn main() -> int {
+    var x = 42;
+    print(int(x));
+    print("\n");
+    var y = 7;
+    print(int(y));
+    print("\n");
+    return 0;
+}

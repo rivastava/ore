@@ -1,0 +1,10 @@
+// FZ-FRONT-002 regression: unknown struct field WRITE must be
+// rejected by every backend (the historical silent off<0 -> off=0 fallback
+// in the stack backend compiled this to a store into word 0).
+struct P { x: int }
+fn main() -> int {
+    var p = P(7);
+    p.z = 5;
+    print(p.x);
+    return 0;
+}

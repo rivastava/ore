@@ -1,0 +1,9 @@
+struct Inner { v: int }
+struct Outer { in: ptr, tag: int }
+fn main() -> int {
+    var i = Inner(7);
+    var o = Outer(i, 3);
+    print(i.v);
+    print(o.tag);
+    return 0;
+}

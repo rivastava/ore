@@ -1,0 +1,15 @@
+fn main() -> int {
+    var s = "hello, ore";
+    print(len(s));
+    print(code(s, 0));
+    print(code(s, 7));
+    print(slice(s, 0, 5));
+    print(slice(s, 7, 10));
+    var a = "abc";
+    var b = "abc";
+    var c = "abd";
+    print(a == b);
+    print(a == c);
+    print(a != c);
+    return 0;
+}

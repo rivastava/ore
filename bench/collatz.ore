@@ -1,0 +1,17 @@
+fn main() -> int {
+    var n = 27;
+    var steps = 0;
+    var maxval = n;
+    while (n != 1) {
+        if (n % 2 == 0) {
+            n = n / 2;
+        } else {
+            n = 3 * n + 1;
+        }
+        if (n > maxval) { maxval = n; }
+        steps = steps + 1;
+    }
+    print(steps);
+    print(maxval);
+    return 0;
+}

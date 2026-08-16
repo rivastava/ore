@@ -1,0 +1,7 @@
+fn main() -> int {
+    var a = -3;
+    var b = -a;
+    var c = -(-a);
+    var d = a * -b;
+    return b + c + d;
+}

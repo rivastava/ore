@@ -1,0 +1,13 @@
+fn main() -> int {
+    print(tco(100000));
+    print(accum(100000));
+    return 0;
+}
+fn tco(n: int) -> int {
+    if (n == 0) { return 0; }
+    return tco(n - 1);
+}
+fn accum(n: int) -> int {
+    if (n == 0) { return 0; }
+    return n + accum(n - 1);
+}

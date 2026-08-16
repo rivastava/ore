@@ -1,0 +1,16 @@
+extern fn sqrt(x: float) -> float;
+extern fn pow(a: float, b: float) -> float;
+extern fn strcmp(a: str, b: str) -> int;
+extern fn abs(x: int) -> int;
+
+fn main() -> int {
+    print(sqrt(2.0));
+    print(sqrt(144.0));
+    print(pow(2.0, 10.0));
+    print(pow(5.0, 3.0));
+    print(abs(-42));
+    print(abs(7));
+    print(strcmp("abc", "abc"));
+    print(strcmp("abc", "abd"));
+    return 0;
+}

@@ -1,0 +1,9 @@
+fn main() -> int {
+    var x = 10;
+    var y = 20;
+    var n = 0;
+    if (x < y && y > 15) { n = n + 1; }
+    if (x >= 10 || y <= 10) { n = n + 1; }
+    if (!(x == y) && x != y) { n = n + 1; }
+    return n;
+}

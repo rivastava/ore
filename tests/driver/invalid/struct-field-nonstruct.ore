@@ -1,0 +1,6 @@
+struct Point { x: int, y: int }
+fn main() -> int {
+    var n = 5;
+    var p = n.x;
+    return 0;
+}

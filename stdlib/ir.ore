@@ -1,0 +1,1053 @@
+// ir.ore — the ORE-owned typed explicit-CFG IR, written in ORE.
+// Include AFTER front.ore (uses its StructDecl/EnumDecl/FnSig types).
+//
+// Design (binding IR contract):
+//  - 14 instruction kinds, linked-list basic blocks, pointer branch targets.
+//  - vregs are SINGLE-DEF temps by builder construction (Rule S in lower.ore:
+//    any variable assigned anywhere in its function lives in a frame slot;
+//    ILoad/IStore with base == -1 address slot idx. slot id is a slot number,
+//    not a vreg). No phi nodes, no mutable vregs — the whole pass suite is
+//    simpler because nothing is ever redefined.
+//  - type ids reuse front.ore's encoding: 0 int, 1 float, 2 bool, 3 str,
+//    4 ptr, 5+i struct, 100+i enum. bool is int-compatible.
+//  - binop/cmp/unop codes reuse front.ore's EBin codes:
+//    0 add 1 sub 2 mul 3 div 6 neg 7 not 10 lt 11 gt 12 eq 13 ne 14 le 15 ge
+//    20 and 21 or.
+//
+// Constant offsets (struct fields, payloads) are represented as an IConst
+// vreg used as ILoad/IStore idx; the codegen folds const idx vregs back into
+// immediate offsets.
+
+enum Inst {
+    IConst(dst: int, ty: int, v: int),     // int/bool/null literal (null: v=0)
+    IStrC(dst: int, s: str),
+    IBin(op: int, dst: int, a: int, b: int),
+    ICmp(op: int, dst: int, a: int, b: int),
+    IUn(op: int, dst: int, s: int),        // 6 neg, 7 not
+    IMov(dst: int, s: int),
+    ILoad(dst: int, base: int, idx: int),  // dst = [base + 8*idx]; base -1 = slot
+    IStore(base: int, idx: int, v: int),   // [base + 8*idx] = v;  base -1 = slot
+    IAlloc(dst: int, nbytes: int),          // nbytes is a VREG use
+    ICall(dst: int, name: str, args: ptr<IArg>),  // dst -1 = void
+    IPrint(v: int, ty: int),
+    IRet(v: int),                          // -1 = void return
+    IBr(c: int, tgt: ptr<IBlock>, else_tgt: ptr<IBlock>),
+    // c == -1: unconditional jump to tgt (else_tgt unused, store tgt).
+    // c >= 0: taken -> tgt, not taken -> else_tgt. No implicit fallthrough:
+    // every block ends with an explicit branch, so block list order never
+    // carries semantics.
+    INop,
+}
+
+struct IArg {
+    v: int,
+    next: ptr<IArg>,
+}
+
+struct INode {
+    i: Inst,
+    next: ptr<INode>,
+}
+
+struct IBlock {
+    id: int,
+    insts: ptr<INode>,
+    next: ptr<IBlock>,
+}
+
+// Register-allocator location encoding (regalloc.ore's ra_allocate fills
+// locs; a register emitter consumes it). lower.ore initializes every entry
+// to the sentinel -100 ("unallocated"); ra_allocate rebuilds the array to
+// size nvregs and overwrites every entry before the emitter may run.
+//   locs[v] >= 0  -> SPILL SLOT number locs[v] (a fresh frame slot).
+//   locs[v] <  0  -> physical register (-locs[v]) - 1.
+// Register numbers: 0..6   = x9..x15 (caller-saved, locs -1..-7),
+//                   7..16  = x19..x28 (callee-saved, locs -17..-8).
+// Callee-saved check: locs[v] <= -8. nspills = spill slot count.
+
+struct IFn {
+    name: str,
+    ret: int,       // return type id (0..4 prim, 5+i struct, 100+i enum)
+    retelem: int,   // ptr<X> return: element struct id (5+i), else 0
+    nparams: int,   // params are vregs 0..nparams-1 (first-declared = vreg 0)
+    nvregs: int,
+    nslots: int,
+    locs: ptr,      // Arr(int): vreg -> location; see the encoding above
+    nspills: int,   // number of spill slots used (filled by ra_allocate)
+    vty: ptr,       // Arr(int): vreg -> type id
+    velem: ptr,     // Arr(int): vreg -> ptr element struct id (5+i), else 0
+    slty: ptr,      // Arr(int): slot -> type id
+    blocks: ptr<IBlock>,
+    nblocks: int,
+    next: ptr<IFn>,
+}
+
+struct IProg {
+    fns: ptr<IFn>,
+    structs: ptr<StructDecl>,
+    enums: ptr<EnumDecl>,
+    err: str,        // non-empty: lowering failed (e.g. undefined variable)
+}
+
+// ---------------- instruction queries ----------------
+
+fn inst_def(i: Inst) -> int {
+    var d = -1;
+    match (i) {
+        IConst(dst, _, _) => { d = dst; }
+        IStrC(dst, _) => { d = dst; }
+        IBin(_, dst, _, _) => { d = dst; }
+        ICmp(_, dst, _, _) => { d = dst; }
+        IUn(_, dst, _) => { d = dst; }
+        IMov(dst, _) => { d = dst; }
+        ILoad(dst, _, _) => { d = dst; }
+        IAlloc(dst, _) => { d = dst; }
+        ICall(dst, _, _) => { d = dst; }
+        _ => {}
+    }
+    return d;
+}
+
+fn iarg_count(a: ptr<IArg>) -> int {
+    var n = 0;
+    var p = a;
+    while (p != null) { n = n + 1; p = p.next; }
+    return n;
+}
+
+// number of vreg uses (slots addressed by ILoad/IStore with base -1 are NOT
+// vreg uses).
+fn inst_nuses(i: Inst) -> int {
+    var n = 0;
+    match (i) {
+        IBin(_, _, a, b) => { n = 2; }
+        ICmp(_, _, a, b) => { n = 2; }
+        IUn(_, _, s) => { n = 1; }
+        IMov(_, s) => { n = 1; }
+        ILoad(_, base, idx) => { if (base >= 0) { n = 2; } }
+        IAlloc(_, _) => { n = 1; }
+        IStore(base, idx, v) => {
+            if (base >= 0) { n = 2; }
+            n = n + 1;
+        }
+        ICall(_, _, args) => { n = iarg_count(args); }
+        IPrint(v, _) => { if (v >= 0) { n = 1; } }
+        IRet(v) => { if (v >= 0) { n = 1; } }
+        IBr(c, _, _) => { if (c >= 0) { n = 1; } }
+        _ => {}
+    }
+    return n;
+}
+
+// the k-th use vreg (0-based), or -1 if k is out of range.
+fn inst_use(i: Inst, k: int) -> int {
+    match (i) {
+        IBin(_, _, a, b) => {
+            if (k == 0) { return a; }
+            if (k == 1) { return b; }
+        }
+        ICmp(_, _, a, b) => {
+            if (k == 0) { return a; }
+            if (k == 1) { return b; }
+        }
+        IUn(_, _, s) => {
+            if (k == 0) { return s; }
+        }
+        IMov(_, s) => {
+            if (k == 0) { return s; }
+        }
+        ILoad(_, base, idx) => {
+            if (base >= 0) {
+                if (k == 0) { return base; }
+                if (k == 1) { return idx; }
+            }
+        }
+        IAlloc(_, nb) => {
+            if (k == 0) { return nb; }
+        }
+        IStore(base, idx, v) => {
+            if (base >= 0) {
+                if (k == 0) { return base; }
+                if (k == 1) { return idx; }
+                if (k == 2) { return v; }
+            } else {
+                if (k == 0) { return v; }
+            }
+        }
+        ICall(_, _, args) => {
+            var p = args;
+            var kk = k;
+            while (p != null && kk > 0) { p = p.next; kk = kk - 1; }
+            if (p != null) { return p.v; }
+        }
+        IPrint(v, _) => {
+            if (k == 0) { return v; }
+        }
+        IRet(v) => {
+            if (v >= 0 && k == 0) { return v; }
+        }
+        IBr(c, _, _) => {
+            if (c >= 0 && k == 0) { return c; }
+        }
+        _ => {}
+    }
+    return -1;
+}
+
+// ---------------- block queries ----------------
+
+fn blk_last(blk: ptr<IBlock>) -> Inst {
+    var n = blk.insts;
+    if (n == null) { return INop; }
+    while (n.next != null) { n = n.next; }
+    return n.i;
+}
+
+// number of successors: 0 (IRet or fallthrough-free tail), 1 (unconditional
+// IBr), 2 (conditional IBr).
+fn blk_nsucc(blk: ptr<IBlock>) -> int {
+    var t = blk_last(blk);
+    var tag = -1;
+    match (t) {
+        IBr(c, _, _) => { tag = 0; }
+        IRet(_) => { tag = 1; }
+        _ => { tag = 99; }
+    }
+    if (tag == 0) {
+        var c = 0;
+        match (t) { IBr(cc, _, _) => { c = cc; } _ => {} }
+        if (c < 0) { return 1; }
+        return 2;
+    }
+    return 0;
+}
+
+// k-th successor block (0-based); null if out of range.
+fn blk_succ(blk: ptr<IBlock>, k: int) -> ptr<IBlock> {
+    var t = blk_last(blk);
+    match (t) {
+        IBr(c, tgt, else_tgt) => {
+            if (c < 0) {
+                if (k == 0) { return tgt; }
+            } else {
+                if (k == 0) { return tgt; }
+                if (k == 1) { return else_tgt; }
+            }
+        }
+        _ => {}
+    }
+    return null;
+}
+
+// ---------------- builder utilities ----------------
+
+fn arr_grow(a: ptr, n: int, newn: int) -> ptr {
+    var b = new Arr(newn);
+    var i = 0;
+    while (i < n) { b[i] = a[i]; i = i + 1; }
+    return b;
+}
+
+// append inst i to the end of block blk
+fn blk_append(blk: ptr<IBlock>, i: Inst) -> ptr<IBlock> {
+    var n = blk.insts;
+    if (n == null) {
+        blk.insts = INode(i, null);
+    } else {
+        while (n.next != null) { n = n.next; }
+        n.next = INode(i, null);
+    }
+    return blk;
+}
+
+// ---------------- printer ----------------
+
+fn ty_name(t: int) -> str {
+    if (t == 0) { return "int"; }
+    if (t == 1) { return "float"; }
+    if (t == 2) { return "bool"; }
+    if (t == 3) { return "str"; }
+    if (t == 4) { return "ptr"; }
+    if (t >= 100) { return cat("enum", itoa(t - 100)); }
+    if (t >= 5) { return cat("struct", itoa(t - 5)); }
+    return "?";
+}
+
+fn inst_str(i: Inst) -> str {
+    match (i) {
+        IConst(d, t, v) => {
+            return cat(cat(cat(cat("%", itoa(d)), "<"), ty_name(t)), cat("> = const ", itoa(v)));
+        }
+        IStrC(d, s) => {
+            return cat(cat("%", itoa(d)), cat("<str> = str \"", cat(s, "\"")));
+        }
+        IBin(op, d, a, b) => {
+            var s = cat(cat(cat(cat("%", itoa(d)), " = bin"), itoa(op)), " %");
+            s = cat(s, itoa(a));
+            s = cat(s, cat(", %", itoa(b)));
+            return s;
+        }
+        ICmp(op, d, a, b) => {
+            var s = cat(cat(cat(cat("%", itoa(d)), " = cmp"), itoa(op)), " %");
+            s = cat(s, itoa(a));
+            s = cat(s, cat(", %", itoa(b)));
+            return s;
+        }
+        IUn(op, d, s) => {
+            return cat(cat(cat(cat("%", itoa(d)), " = un"), itoa(op)), cat(" %", itoa(s)));
+        }
+        IMov(d, s) => {
+            return cat(cat(cat("%", itoa(d)), " = mov %"), itoa(s));
+        }
+        ILoad(d, base, idx) => {
+            if (base < 0) {
+                return cat(cat(cat("%", itoa(d)), " = load slot"), itoa(idx));
+            }
+            var s = cat(cat(cat("%", itoa(d)), " = load [%"), itoa(base));
+            s = cat(s, cat(" + 8*%", itoa(idx)));
+            return cat(s, "]");
+        }
+        IStore(base, idx, v) => {
+            if (base < 0) {
+                return cat(cat(cat("store slot", itoa(idx)), " = %"), itoa(v));
+            }
+            var s = cat(cat("store [%", itoa(base)), cat(" + 8*%", itoa(idx)));
+            s = cat(s, "] = %");
+            return cat(s, itoa(v));
+        }
+        IAlloc(d, n) => {
+            return cat(cat(cat("%", itoa(d)), " = alloc %"), itoa(n));
+        }
+        ICall(d, name, args) => {
+            var s = "";
+            if (d < 0) {
+                s = cat(s, cat("call ", name));
+            } else {
+                s = cat(s, cat(cat(cat("%", itoa(d)), " = call "), name));
+            }
+            s = cat(s, "(");
+            var p = args;
+            while (p != null) {
+                if (p != args) { s = cat(s, ", "); }
+                s = cat(s, cat("%", itoa(p.v)));
+                p = p.next;
+            }
+            return cat(s, ")");
+        }
+        IPrint(v, t) => {
+            return cat(cat(cat("print ", ty_name(t)), " %"), itoa(v));
+        }
+        IRet(v) => {
+            if (v < 0) { return "ret"; }
+            return cat("ret %", itoa(v));
+        }
+        IBr(c, tgt, else_tgt) => {
+            if (c < 0) { return cat("jmp b", itoa(tgt.id)); }
+            return cat(cat(cat(cat("br %", itoa(c)), " b"), itoa(tgt.id)), cat(" else b", itoa(else_tgt.id)));
+        }
+        INop => { return "nop"; }
+    }
+    return "?";
+}
+
+fn dump_fn(f: ptr<IFn>) -> str {
+    var s = cat("fn ", f.name);
+    s = cat(s, cat(" (", itoa(f.nvregs)));
+    s = cat(s, cat(" vregs, ", itoa(f.nslots)));
+    s = cat(s, " slots)\n");
+    var b = f.blocks;
+    while (b != null) {
+        s = cat(s, cat(cat("b", itoa(b.id)), ":\n"));
+        var n = b.insts;
+        while (n != null) {
+            s = cat(s, "  ");
+            s = cat(s, inst_str(n.i));
+            s = cat(s, "\n");
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return s;
+}
+
+fn dump_prog(p: IProg) -> str {
+    var s = "";
+    var f = p.fns;
+    while (f != null) {
+        s = cat(s, dump_fn(f));
+        f = f.next;
+    }
+    return s;
+}
+
+// ---------------- verifier v1 ----------------
+// Structural + def-use + type checks. Prints VERIFY-FAIL lines, returns the
+// error count. verify_prog also checks ICall signatures against the FnSig
+// registry (front.ore types).
+
+fn vf_fail(fname: str, blk: int, msg: str) -> int {
+    print("VERIFY-FAIL fn=");
+    print(fname);
+    print(" block=");
+    print(itoa(blk));
+    print(": ");
+    print(msg);
+    print("\n");
+    return 1;
+}
+
+fn type_compatible(a: int, b: int) -> bool {
+    if (a == b) { return true; }
+    // struct/enum refs are machine pointers; mirror front.ore check_stmt's
+    // assignment rules: ptr (4) <-> any struct id (5..99) / enum id (100+)
+    if (a == 4 && b >= 5) { return true; }
+    if (a >= 5 && b == 4) { return true; }
+    return false;
+}
+
+// pointer-like: str (3), ptr (4), struct (5+i), enum (100+i) — all heap refs
+fn is_ptr_like(t: int) -> bool { return t >= 3; }
+
+// int-like is INT ONLY (not bool): bools must not leak into int arithmetic,
+// alloc sizes, neg, or shift widths (front.ore keeps the types distinct)
+fn is_int_like(t: int) -> bool { return t == 0; }
+
+// walk one block's insts; errs accumulates failures
+fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
+    var e = errs;
+    var n = blk.insts;
+    while (n != null) {
+        var i = n.i;
+        var d = inst_def(i);
+        var tag = -1;
+        match (i) {
+            IConst(_, _, _) => { tag = 0; }
+            IStrC(_, _) => { tag = 1; }
+            IBin(_, _, _, _) => { tag = 2; }
+            ICmp(_, _, _, _) => { tag = 3; }
+            IUn(_, _, _) => { tag = 4; }
+            IMov(_, _) => { tag = 5; }
+            ILoad(_, _, _) => { tag = 6; }
+            IStore(_, _, _) => { tag = 7; }
+            IAlloc(_, _) => { tag = 8; }
+            ICall(_, _, _) => { tag = 9; }
+            IPrint(_, _) => { tag = 10; }
+            IRet(_) => { tag = 11; }
+            IBr(_, _, _) => { tag = 12; }
+            INop => { tag = 13; }
+        }
+        // vreg range checks
+        var nu = inst_nuses(i);
+        var k = 0;
+        while (k < nu) {
+            var u = inst_use(i, k);
+            if (u < 0 || u >= f.nvregs) {
+                e = e + vf_fail(f.name, blk.id, cat("use vreg out of range: %", itoa(u)));
+            }
+            k = k + 1;
+        }
+        // def vreg out of range: inst_def returns -1 for the no-def inst
+        // kinds (IPrint/IRet/IBr/IStore/INop) — that -1 is LEGAL. But a
+        // MALFORMED defining instruction with dst=-1 (e.g. IConst(-1,...))
+        // also yields -1 here, and the type-check branches below would read
+        // f.vty[-1] (FZ-IR-004). Distinguish: defining kinds must have
+        // d >= 0; ICall alone may use d == -1 (the legal void-call form).
+        var is_defining = (tag >= 0 && tag <= 6) || tag == 8;
+        if (d >= f.nvregs) {
+            e = e + vf_fail(f.name, blk.id, cat("def vreg out of range: ", itoa(d)));
+        } else if (is_defining && d < 0) {
+            e = e + vf_fail(f.name, blk.id, "defining inst with negative dst vreg");
+        } else if (tag == 9 && d < -1) {
+            e = e + vf_fail(f.name, blk.id, "call dst vreg below -1");
+        }
+        // ORE && / || do not short-circuit: a use/def out of range must abort
+        // BEFORE any type-check branch reads f.vty[bad], or vf_block OOB-reads
+        // f.vty[-1] on legal sentinel operands (IBr(-1,..)/IRet(-1)/IPrint(-1,0)).
+        if (e != 0) { return e; }
+        // per-inst type checks
+        if (tag == 0) {
+            var t = 0;
+            var v = 0;
+            match (i) { IConst(_, tt, vv) => { t = tt; v = vv; } _ => {} }
+            if (!(v == 0 && is_ptr_like(t))) {
+                if (t == 0 || t == 2) {
+                    if (!type_compatible(f.vty[d], t)) {
+                        e = e + vf_fail(f.name, blk.id, "const type mismatch");
+                    }
+                }
+            }
+        } else if (tag == 1) {
+            if (f.vty[d] != 3) { e = e + vf_fail(f.name, blk.id, "str const into non-str vreg"); }
+        } else if (tag == 2) {
+            var op = 0;
+            match (i) { IBin(o, _, _, _) => { op = o; } _ => {} }
+            if (op == 20 || op == 21) {
+                // logic ops (&&, ||) produce a bool
+                if (f.vty[d] != 2) { e = e + vf_fail(f.name, blk.id, "logic bin dst not bool"); }
+            } else if (!is_int_like(f.vty[d])) {
+                e = e + vf_fail(f.name, blk.id, "bin dst not int");
+            }
+            var kk = 0;
+            while (kk < 2) {
+                var u = inst_use(i, kk);
+                if (op == 20 || op == 21) {
+                    if (f.vty[u] != 2) { e = e + vf_fail(f.name, blk.id, "logic bin operand not bool"); }
+                } else if (!is_int_like(f.vty[u])) {
+                    e = e + vf_fail(f.name, blk.id, "bin operand not int");
+                }
+                kk = kk + 1;
+            }
+        } else if (tag == 3) {
+            if (!type_compatible(f.vty[d], 2)) { e = e + vf_fail(f.name, blk.id, "cmp dst not bool"); }
+            var ta = f.vty[inst_use(i, 0)];
+            var tb = f.vty[inst_use(i, 1)];
+            if (!(type_compatible(ta, tb))) { e = e + vf_fail(f.name, blk.id, "cmp operand types differ"); }
+        } else if (tag == 4) {
+            var op = 0;
+            match (i) { IUn(o, _, _) => { op = o; } _ => {} }
+            var ts = f.vty[inst_use(i, 0)];
+            if (op == 6 || op == 28) {
+                if (!is_int_like(ts)) { e = e + vf_fail(f.name, blk.id, "neg operand not int"); }
+            } else {
+                if (!type_compatible(ts, 2)) { e = e + vf_fail(f.name, blk.id, "not operand not bool"); }
+            }
+            if (!type_compatible(f.vty[d], ts)) { e = e + vf_fail(f.name, blk.id, "unop dst/operand types differ"); }
+        } else if (tag == 5) {
+            var ts = f.vty[inst_use(i, 0)];
+            if (!type_compatible(f.vty[d], ts)) { e = e + vf_fail(f.name, blk.id, "mov type mismatch"); }
+        } else if (tag == 6 || tag == 7) {
+            var base = 0;
+            var vv = 0;
+            if (tag == 6) {
+                match (i) { ILoad(_, bb, _) => { base = bb; } _ => {} }
+            } else {
+                match (i) { IStore(bb, _, vvv) => { base = bb; vv = vvv; } _ => {} }
+            }
+            if (base < 0) {
+                // slot access: idx is a slot number
+                var idx = 0;
+                if (tag == 6) {
+                    match (i) { ILoad(_, _, ii) => { idx = ii; } _ => {} }
+                } else {
+                    match (i) { IStore(_, ii, _) => { idx = ii; } _ => {} }
+                }
+                if (idx < 0 || idx >= f.nslots) {
+                    e = e + vf_fail(f.name, blk.id, cat("slot out of range: ", itoa(idx)));
+                } else if (tag == 7 && !type_compatible(f.slty[idx], f.vty[vv])) {
+                    var msg = cat(cat("store into slot type mismatch: slot ", itoa(idx)), cat(" slty=", itoa(f.slty[idx])));
+                    msg = cat(msg, cat(" vty=", itoa(f.vty[vv])));
+                    msg = cat(msg, cat(" v=", itoa(vv)));
+                    e = e + vf_fail(f.name, blk.id, msg);
+                }
+            } else {
+                // FZ-IR-003: memory-op typing. A str (3) is NOT a valid memory
+                // base (string chars go through the code() builtin); only
+                // pointers/arrays (4) and struct/enum refs (>=5) may be.
+                // The index must be int. An int array (base velem==0) must
+                // load/store int values — `a[0] = "hi"` on Arr(int) must not
+                // pass (it stores a heap pointer; the type pipeline's root
+                // fix is in lowering, this is the verifier's own invariant).
+                var tbase = f.vty[base];
+                if (!(tbase == 4 || tbase >= 5)) {
+                    e = e + vf_fail(f.name, blk.id, "load/store base must be a pointer/array/struct (not int/bool/str)");
+                }
+                var tidx = f.vty[inst_use(i, 1)];
+                if (tag == 7 || tag == 6) {
+                    if (!is_int_like(tidx)) {
+                        e = e + vf_fail(f.name, blk.id, "load/store index not int");
+                    }
+                }
+                if (tbase == 4 && f.velem[base] == 0) {
+                    if (tag == 6) {
+                        var dd = inst_def(i);
+                        if (!is_int_like(f.vty[dd])) {
+                            e = e + vf_fail(f.name, blk.id, "int-array load dst not int");
+                        }
+                    } else if (!is_int_like(f.vty[vv])) {
+                        e = e + vf_fail(f.name, blk.id, "int-array store value not int");
+                    }
+                }
+            }
+        } else if (tag == 8) {
+            if (!is_ptr_like(f.vty[d])) { e = e + vf_fail(f.name, blk.id, "alloc dst not pointer-like"); }
+            var nb = inst_use(i, 0);
+            if (!is_int_like(f.vty[nb])) { e = e + vf_fail(f.name, blk.id, "alloc nbytes not int"); }
+            // FZ-IR-011: an IAlloc whose size operand is a constant <= 0 is
+            // rejected (new Arr(-5) would be a huge/negative malloc and a
+            // crash). Non-constant sizes are left to the runtime.
+            var c2 = const_def_value2(f, nb);
+            if (c2 != 2147483647) {   // sentinel: not an IConst def
+                if (c2 <= 0) {
+                    e = e + vf_fail(f.name, blk.id, cat("alloc size must be positive, got ", itoa(c2)));
+                }
+            }
+        } else if (tag == 10) {
+            var t = 0;
+            match (i) { IPrint(_, tt) => { t = tt; } _ => {} }
+            if (t == 1) { t = 0; }
+            // IPrint(-1,0) is a legal bare print(); guard the read so the
+            // eager && codegen never evaluates f.vty[-1].
+            var pv = inst_use(i, 0);
+            var tv = -1;
+            if (pv >= 0) { tv = f.vty[pv]; }
+            if (!(t == 0 || t == 2 || t == 3)) { e = e + vf_fail(f.name, blk.id, "print type not int/bool/str"); }
+            if (pv >= 0 && !type_compatible(tv, t)) { e = e + vf_fail(f.name, blk.id, "print vreg type mismatch"); }
+        } else if (tag == 11) {
+            var v = 0;
+            match (i) { IRet(vv) => { v = vv; } _ => {} }
+            // FZ-IR-005: void (f.ret == 200) is distinct from int (0). The
+            // historical check skipped everything when ret==0, which disabled
+            // return typing for BOTH void and int functions.
+            if (v >= 0) {
+                if (f.ret == 200) {
+                    // value return from a void fn
+                    e = e + vf_fail(f.name, blk.id, "value return from void fn");
+                } else if (f.ret == 1) {
+                    // float return: int-backed; mirror verify_calls' 1->0 map
+                    if (!type_compatible(f.vty[v], 0)) {
+                        e = e + vf_fail(f.name, blk.id, "ret type mismatch");
+                    }
+                } else if (!type_compatible(f.vty[v], f.ret)) {
+                    e = e + vf_fail(f.name, blk.id, "ret type mismatch");
+                }
+            } else {
+                // IRet(-1): a void return. In a VALUE fn this is only legal in
+                // an unreachable dead tail (the lowerer appends it after
+                // all-returning if/while branches); in a reachable block it is
+                // a missing return value (FZ-FRONT-007).
+                if (f.ret != 200 && reach[blk.id] == 1) {
+                    e = e + vf_fail(f.name, blk.id, "missing return value (void return in value fn)");
+                }
+            }
+            if (n.next != null) {
+                e = e + vf_fail(f.name, blk.id, "ret not last instruction");
+            }
+        } else if (tag == 12) {
+            var c = 0;
+            match (i) {
+                IBr(cc, tgt, else_tgt) => {
+                    c = cc;
+                    if (tgt == null) { e = e + vf_fail(f.name, blk.id, "branch target null"); }
+                    if (else_tgt == null) { e = e + vf_fail(f.name, blk.id, "branch else target null"); }
+                }
+                _ => {}
+            }
+            // IBr(-1,..) is a legal unconditional jump; nested ifs because ORE
+            // && is eager and would still evaluate f.vty[-1].
+            if (c >= 0) {
+                // branch condition must be a bool (front.ore if/while reject
+                // int conditions); is_int_like would let ints through
+                if (f.vty[c] != 2) {
+                    e = e + vf_fail(f.name, blk.id, "branch condition not bool");
+                }
+            }
+            if (n.next != null) {
+                e = e + vf_fail(f.name, blk.id, "terminator not last instruction");
+            }
+        }
+        n = n.next;
+    }
+    // terminator discipline: IBr/IRet may only be the last inst; a block
+    // ending in a non-terminator falls through to its successor in list order.
+    var t = blk_last(blk);
+    var tag2 = -1;
+    match (t) {
+        IBr(_, _, _) => { tag2 = 0; }
+        IRet(_) => { tag2 = 1; }
+        _ => { tag2 = 99; }
+    }
+    // fallthrough blocks are legal; nothing more to check
+    return e;
+}
+
+// FZ-IR-010: is `blk` one of this function's blocks (pointer identity)?
+// NOTE: opt.ore removes dead blocks without renumbering ids, so an id-range
+// check (tgt.id < f.nblocks) would false-positive after optimization.
+fn block_in_fn(f: ptr<IFn>, blk: ptr<IBlock>) -> int {
+    var b = f.blocks;
+    while (b != null) {
+        if (b == blk) { return 1; }
+        b = b.next;
+    }
+    return 0;
+}
+
+fn verify_fn(f: ptr<IFn>) -> int {
+    var e = 0;
+    if (f.blocks == null) { e = e + vf_fail(f.name, -1, "function has no blocks"); }
+    // FZ-IR-005: compute reachability (entry = first block, follow IBr
+    // targets). Used to distinguish a REAL missing return (IRet(-1) in a
+    // reachable block of a value fn) from the unreachable dead tail the
+    // lowerer appends after all-returning if/while branches.
+    // FZ-IR-010: opt.ore removes dead blocks WITHOUT renumbering ids, so the
+    // max block id can exceed nblocks; size the reach/q arrays by max id.
+    var maxid = 0;
+    var bi = f.blocks;
+    while (bi != null) {
+        if (bi.id > maxid) { maxid = bi.id; }
+        bi = bi.next;
+    }
+    var rcap = maxid + 1;
+    if (rcap < f.nblocks) { rcap = f.nblocks; }
+    var reach = new Arr(rcap);
+    var q = new Arr(rcap);
+    var i = 0;
+    while (i < rcap) { reach[i] = 0; i = i + 1; }
+    var first = f.blocks;
+    if (first != null) {
+        reach[first.id] = 1;
+        q[0] = first.id;
+        var qhead = 0;
+        var qtail = 1;
+        while (qhead < qtail) {
+            var bid = q[qhead];
+            qhead = qhead + 1;
+            // ORE && is EAGER: `b != null && b.id != bid` would deref null
+            // when b is null. Nested ifs only.
+            var b = f.blocks;
+            var found = 0;
+            while (b != null) {
+                if (b.id == bid) { found = 1; }
+                if (found == 1) { break; }
+                b = b.next;
+            }
+            if (b != null) {
+                var nn = b.insts;
+                while (nn != null) {
+                    var tgt = null;
+                    var etgt = null;
+                    match (nn.i) {
+                        IBr(_, t, ee) => { tgt = t; etgt = ee; }
+                        _ => {}
+                    }
+                    // ORE && is EAGER: `tgt != null && reach[tgt.id]==0` would
+                    // deref null when tgt is null. Nested ifs only.
+                    // FZ-IR-010: branch targets must be in-function.
+                    if (tgt != null) {
+                        if (block_in_fn(f, tgt) == 0) {
+                            e = e + vf_fail(f.name, bid, "branch target outside function");
+                        } else {
+                            if (reach[tgt.id] == 0) { reach[tgt.id] = 1; q[qtail] = tgt.id; qtail = qtail + 1; }
+                        }
+                    }
+                    if (etgt != null) {
+                        if (block_in_fn(f, etgt) == 0) {
+                            e = e + vf_fail(f.name, bid, "branch else target outside function");
+                        } else {
+                            if (reach[etgt.id] == 0) { reach[etgt.id] = 1; q[qtail] = etgt.id; qtail = qtail + 1; }
+                        }
+                    }
+                    nn = nn.next;
+                }
+            }
+        }
+    }
+    var b = f.blocks;
+    var seen = 0;
+    // FZ-IR-010: block ids must be unique within the function. (opt.ore
+    // removes dead blocks without renumbering, so ids are sparse — only
+    // duplicates are errors, and the reach/q arrays are max-id sized.)
+    var bidmax = 0;
+    var bscan = f.blocks;
+    while (bscan != null) {
+        if (bscan.id > bidmax) { bidmax = bscan.id; }
+        bscan = bscan.next;
+    }
+    var bidseen = new Arr(bidmax + 1);
+    var bi2 = 0;
+    while (bi2 <= bidmax) { bidseen[bi2] = 0; bi2 = bi2 + 1; }
+    while (b != null) {
+        if (b.id < 0) {
+            e = e + vf_fail(f.name, -1, "negative block id");
+        } else {
+            if (bidseen[b.id] == 1) {
+                e = e + vf_fail(f.name, -1, cat("duplicate block id: ", itoa(b.id)));
+            }
+            bidseen[b.id] = 1;
+        }
+        e = e + vf_block(f, b, 0, reach);
+        seen = seen + 1;
+        b = b.next;
+    }
+    if (seen != f.nblocks) { e = e + vf_fail(f.name, -1, "nblocks != block list length"); }
+    // used-vreg must be defined: build def-count and used flags. A vreg that
+    // is allocated but never used (opt dead-code) is harmless; only flag a
+    // vreg that IS used by some inst but never defined (params = vregs
+    // 0..nparams-1 are defined by the ABI).
+    var defc = new Arr(f.nvregs);
+    var usedf = new Arr(f.nvregs);
+    var i = 0;
+    while (i < f.nvregs) { defc[i] = 0; usedf[i] = 0; i = i + 1; }
+    var bb = f.blocks;
+    while (bb != null) {
+        var nn = bb.insts;
+        while (nn != null) {
+            var d = inst_def(nn.i);
+            if (d >= 0) { defc[d] = defc[d] + 1; }
+            var nu = inst_nuses(nn.i);
+            var k = 0;
+            while (k < nu) {
+                var u = inst_use(nn.i, k);
+                if (u >= 0 && u < f.nvregs) { usedf[u] = 1; }
+                k = k + 1;
+            }
+            nn = nn.next;
+        }
+        bb = bb.next;
+    }
+    i = 0;
+    while (i < f.nvregs) {
+        // FZ-IR-010: single-def invariant — a vreg must be defined at most
+        // once (lowering emits single-def IR; a future pass silently
+        // redefining a vreg would be a miscompile).
+        if (defc[i] > 1) {
+            e = e + vf_fail(f.name, -1, cat("vreg defined multiple times: ", itoa(i)));
+        }
+        if (i >= f.nparams) {
+            if (usedf[i] == 1 && defc[i] == 0) {
+                e = e + vf_fail(f.name, -1, cat("used vreg never defined: ", itoa(i)));
+            }
+        }
+        i = i + 1;
+    }
+    return e;
+}
+
+fn find_fn(fns: ptr<FnSig>, name: str) -> ptr<FnSig> {
+    var s = fns;
+    while (s != null) {
+        if (strcmp(s.name, name) == 0) { return s; }
+        s = s.next;
+    }
+    return null;
+}
+
+// FZ-IR-011: if `vreg` is defined by an IConst anywhere in the function,
+// return its value; otherwise return the sentinel 2147483647 (so 0x7fffffff
+// itself as a real constant size is indistinguishable — acceptable, since
+// that is a legitimate huge-but-positive size and we only reject <= 0).
+fn const_def_value2(f: ptr<IFn>, vreg: int) -> int {
+    var sentinel = 2147483647;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var tag = -1;
+            match (n.i) { IConst(d, _, v) => { tag = 0; } _ => {} }
+            if (tag == 0) {
+                var d = -1;
+                var v = 0;
+                match (n.i) { IConst(dd, _, vv) => { d = dd; v = vv; } _ => {} }
+                if (d == vreg) { return v; }
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return sentinel;
+}
+
+fn vf_param(f: ptr<IFn>, name: str, pty: int, i: int, errs: int) -> int {
+    // param vregs are 0..nparams-1; declared order maps vreg i (front.ore
+    // stores params prepended, so list position k -> vreg nparams-1-k is
+    // handled by the builder; here we just check types at the given vreg).
+    var e = errs;
+    if (i >= f.nvregs) { e = e + vf_fail(f.name, -1, "param vreg out of range"); }
+    // FZ-IR-010: the param vreg's type must equal the declared param type
+    // (floats are int-backed: 1 maps to 0, matching lower.ore and the
+    // verify_calls/verify_fn float handling).
+    var et = pty;
+    if (et == 1) { et = 0; }
+    if (i < f.nvregs && !type_compatible(f.vty[i], et)) {
+        e = e + vf_fail(f.name, -1, cat("param '", cat(name, cat("' vreg type mismatch (vty ", cat(itoa(f.vty[i]), cat(" vs declared ", cat(itoa(pty), ")")))))));
+    }
+    return e;
+}
+
+// check every ICall's signature against the FnSig registry
+fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>) -> int {
+    var e = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var tag = -1;
+            match (n.i) { ICall(_, _, _) => { tag = 0; } _ => {} }
+            if (tag == 0) {
+                var d = 0; var name = ""; var args = null;
+                match (n.i) { ICall(dd, nm, aa) => { d = dd; name = nm; args = aa; } _ => {} }
+                if (!is_builtin_call(name)) {
+                    var sig = find_fn(fns, name);
+                    if (sig == null) {
+                        e = e + vf_fail(f.name, b.id, cat("call to unknown function ", name));
+                    } else {
+                        var np = 0;
+                        var p = sig.params;
+                        while (p != null) { np = np + 1; p = p.next; }
+                        // ORE-to-ORE: the reg backend passes args in x0..x{N-1}
+                        // and the allocatable pool is x9-x15/x19-x28
+                        // (backend_reg.ore), so 9 args in x0-x8 are safe but
+                        // args 10+ land in pool registers and are silently
+                        // clobbered by the callee's param-import moves.
+                        // AAPCS64 stack args are unimplemented — reject rather
+                        // than silently miscompile.
+                        // Extern calls follow AAPCS64 for the registers ORE
+                        // uses: x0-x7 only. A 9th argument would require the
+                        // x8 indirect-result slot or stack args, both
+                        // unimplemented — reject rather than emit a
+                        // non-AAPCS64 call.
+                        if (sig.isextern == 1) {
+                            if (np > 8 || iarg_count(args) > 8) {
+                                e = e + vf_fail(f.name, b.id, cat("extern call/params > 8 args unsupported (AAPCS64 x0-x7 register args only; stack args unimplemented): ", name));
+                            }
+                        } else if (np > 9 || iarg_count(args) > 9) {
+                            e = e + vf_fail(f.name, b.id, cat("call/params > 9 args unsupported (AAPCS64 stack args unimplemented): ", name));
+                        }
+                        if (iarg_count(args) != np) {
+                            e = e + vf_fail(f.name, b.id, cat("call arg count mismatch: ", name));
+                        }
+                        // per-arg type check: FnSig params are PREPENDED, so
+                        // arg k (0-based) corresponds to param position np-1-k.
+                        // Nested ifs only (eager && would read f.vty[-1]).
+                        var ak = 0;
+                        var ap = args;
+                        while (ap != null) {
+                            var av = ap.v;
+                            if (av >= 0) {
+                                var pos = np - 1 - ak;
+                                var pp = sig.params;
+                                var kk = 0;
+                                while (pp != null && kk < pos) { pp = pp.next; kk = kk + 1; }
+                                if (pp != null) {
+                                    var pt = pp.ty;
+                                    if (pt == 1) { pt = 0; }
+                                    if (!type_compatible(f.vty[av], pt)) {
+                                        e = e + vf_fail(f.name, b.id, cat(cat("call arg type mismatch: ", name), cat(" arg ", itoa(ak))));
+                                    }
+                                }
+                            }
+                            ap = ap.next;
+                            ak = ak + 1;
+                        }
+                        var rt = sig.ret;
+                        if (rt == 1) { rt = 0; }
+                        // ICall(-1,..) is the legal void-call form; guard the
+                        // f.vty read with nested ifs because ORE && is eager
+                        // and would still evaluate f.vty[-1] (SIGBUS class).
+                        if (d >= 0) {
+                            if (!type_compatible(f.vty[d], rt)) {
+                                e = e + vf_fail(f.name, b.id, cat("call dst type mismatch: ", name));
+                            }
+                        }
+                    }
+                } else {
+                    // FZ-IR-002: builtins are NOT exempt from signature
+                    // checking. Enforce the table: arg count, per-arg types
+                    // (source order; b_mk_arglist emits source order), and the
+                    // dst type. This kills `len(5)` passing the verifier and
+                    // 19+-arg builtin calls clobbering callee-saved regs.
+                    var bp = builtin_nparams(name);
+                    if (iarg_count(args) != bp) {
+                        e = e + vf_fail(f.name, b.id, cat("builtin arg count mismatch: ", name));
+                    }
+                    var bk = 0;
+                    var bap = args;
+                    while (bap != null) {
+                        var bav = bap.v;
+                        if (bav >= 0) {
+                            var bpt = builtin_param_ty(name, bk);
+                            if (bpt >= 0) {
+                                if (!type_compatible(f.vty[bav], bpt)) {
+                                    e = e + vf_fail(f.name, b.id, cat(cat("builtin arg type mismatch: ", name), cat(" arg ", itoa(bk))));
+                                }
+                            }
+                        }
+                        bap = bap.next;
+                        bk = bk + 1;
+                    }
+                    var brt = builtin_ret(name);
+                    if (d >= 0) {
+                        if (!type_compatible(f.vty[d], brt)) {
+                            e = e + vf_fail(f.name, b.id, cat("builtin dst type mismatch: ", name));
+                        }
+                    }
+                }
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return e;
+}
+
+// builtins the compiler emits as ICall by name (not declared in FnSig)
+fn is_builtin_call(name: str) -> bool {
+    if (strcmp(name, "cat") == 0) { return true; }
+    if (strcmp(name, "itoa") == 0) { return true; }
+    if (strcmp(name, "len") == 0) { return true; }
+    if (strcmp(name, "strcmp") == 0) { return true; }
+    if (strcmp(name, "code") == 0) { return true; }
+    if (strcmp(name, "slice") == 0) { return true; }
+    return false;
+}
+
+// FZ-IR-002: builtin signature table — arg count, per-arg types (SOURCE
+// order), return type. The verifier enforces these for builtin ICalls; the
+// historical blanket exemption let len(5) pass verification and native
+// SIGSEGV. Params are prepended (reversed) in IArg, so arg k in source order
+// maps to chain position np-1-k (same convention as FnSig params).
+fn builtin_nparams(name: str) -> int {
+    if (strcmp(name, "cat") == 0) { return 2; }
+    if (strcmp(name, "itoa") == 0) { return 1; }
+    if (strcmp(name, "len") == 0) { return 1; }
+    if (strcmp(name, "strcmp") == 0) { return 2; }
+    if (strcmp(name, "code") == 0) { return 2; }
+    if (strcmp(name, "slice") == 0) { return 3; }
+    return 0;
+}
+fn builtin_param_ty(name: str, pos: int) -> int {
+    if (strcmp(name, "cat") == 0) { return 3; }
+    if (strcmp(name, "itoa") == 0) { return 0; }
+    if (strcmp(name, "len") == 0) { return 3; }
+    if (strcmp(name, "strcmp") == 0) { return 3; }
+    if (strcmp(name, "code") == 0) { if (pos == 0) { return 3; } return 0; }
+    if (strcmp(name, "slice") == 0) { if (pos == 0) { return 3; } return 0; }
+    return -1;
+}
+fn builtin_ret(name: str) -> int {
+    if (strcmp(name, "cat") == 0) { return 3; }
+    if (strcmp(name, "itoa") == 0) { return 3; }
+    if (strcmp(name, "len") == 0) { return 0; }
+    if (strcmp(name, "strcmp") == 0) { return 0; }
+    if (strcmp(name, "code") == 0) { return 0; }
+    if (strcmp(name, "slice") == 0) { return 3; }
+    return -1;
+}
+
+fn verify_prog(p: IProg, fns: ptr<FnSig>) -> int {
+    var e = 0;
+    var f = p.fns;
+    while (f != null) {
+        e = e + verify_fn(f);
+        e = e + verify_calls(f, fns);
+        // FZ-IR-010: wire vf_param — declared param types must match the
+        // param vregs' types. Declared param i is vreg i (lower.ore stores
+        // declared order as vregs 0..nparams-1).
+        var sig = find_fn(fns, f.name);
+        if (sig != null) {
+            var i = 0;
+            while (i < f.nparams) {
+                var pos = f.nparams - 1 - i;
+                var pp = sig.params;
+                var k = 0;
+                while (pp != null && k < pos) { pp = pp.next; k = k + 1; }
+                if (pp != null) {
+                    e = e + vf_param(f, pp.name, pp.ty, i, e);
+                }
+                i = i + 1;
+            }
+        }
+        f = f.next;
+    }
+    return e;
+}

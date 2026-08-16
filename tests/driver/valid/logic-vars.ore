@@ -1,0 +1,12 @@
+fn main() -> int {
+    var t = true;
+    var f = false;
+    var a = (t || f) && !false;
+    var b = t && t;
+    var c = f || f;
+    var n = 0;
+    if (a && b) { n = n + 1; }
+    if (c) { n = n + 1; }
+    if (f) { n = n + 1; }
+    return n;
+}

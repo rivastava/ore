@@ -1,0 +1,19 @@
+fn sum(a: ptr) -> int {
+    var s = 0;
+    var i = 0;
+    while (i < 5) {
+        s = s + a[i];
+        i = i + 1;
+    }
+    return s;
+}
+fn main() -> int {
+    var x = new Arr(5);
+    var i = 0;
+    while (i < 5) {
+        x[i] = i * 10;
+        i = i + 1;
+    }
+    print(sum(x));
+    return 0;
+}

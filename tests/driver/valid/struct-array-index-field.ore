@@ -1,0 +1,11 @@
+struct Pt { x: int, y: int }
+fn main() -> int {
+    var pts = new Arr(2);
+    var p0 = Pt(1, 2);
+    var p1 = Pt(3, 4);
+    pts[0] = p0.x;
+    pts[1] = p1.y;
+    print(pts[0]);
+    print(pts[1]);
+    return 0;
+}

@@ -1,0 +1,10 @@
+fn main() -> int {
+    var a = new Arr(6);
+    var i = 0;
+    while (i < 6) {
+        if (i == 0 || i == 2 || i == 4) { a[i] = 1; } else { a[i] = 2; }
+        i = i + 1;
+    }
+    print(a[0] + a[1] + a[2] + a[3] + a[4] + a[5]);
+    return 0;
+}

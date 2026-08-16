@@ -1,0 +1,353 @@
+// encoder.ore — ORE-owned AArch64 instruction encoder for the subset the
+// ORE backends emit. Each encode_* returns the 32-bit instruction word.
+//
+// Specification source: the existing backends (backend_reg.ore / the Rust
+// reference) + ARM64 encoding rules, cross-checked against `as` output
+// (tests/encoder_test.py encodes and compares to known-good bytes).
+//
+// Register encoding: Xn/Wn -> 5-bit number 0..30 (XZR=31/WZR=31 handled by
+// the caller or by pass-through of 31). We encode registers as their raw
+// 0..31 number; the caller maps logical names.
+//
+// Base AArch64 instruction classes:
+//   MOV (wide immediate):        sf:opc:100101:hhhh:hhhh:iiii:iiii:iiii:iiii
+//   MOVZ = 1101 0010 1 hw imm16 Rd ; MOVK = 1111 0010 1 hw imm16 Rd
+//   MOVN = 1001 0010 1 hw imm16 Rd
+//   ADD/SUB (immediate):          sf:0010001:shift:imm12:Rn:Rd  (ADD)
+//                                 sf:0110001:shift:imm12:Rn:Rd  (SUB)
+//   LDR/STR (unsigned imm):       1111100001:imm12:Rn:Rt          (64-bit LDR)
+//                                 1111100100:imm12:Rn:Rt          (64-bit STR)
+//   LDP/STP (pre/post/index):     1010 1001 0 imm7 Rt2 Rn Rt      (STP 64, pre-index)
+//                                 1010 1010 1 imm7 Rt2 Rn Rt      (LDP 64, post-index?) 
+//   B/BL (uncond branch):         000101 imm26  / 100101 imm26
+//   B.cond:                       01010100 imm19 0 cond
+//   CBZ/CBNZ:                     sf:0110100:imm19:Rt / sf:0110101:imm19:Rt
+//   RET:                          d65f03c0
+//   ADRP:                         10010000 immhi:imm lo: 10000 Rd  (page rel)
+//   CMP = SUBS xzr; CSET = CSINC rd, xzr, xzr, inv(cond)
+//   AND/ORR/EOR (shifted reg):    0101 0100 shift Rm imm6 Rn Rd (AND)
+//   MUL = MADD Rd,Rn,Rm,xzr; SDIV: 10011010110 Rm 000011 Rn Rd
+//   NEG = SUB Rd, xzr, Rm; LSL/ASR = shifted reg with imm6
+
+// ---------------- immediate encoders ----------------
+
+// movz: sf=1, movz opc=10, hw selects which 16-bit field.
+// imm16 in bits [20:5], hw*16 in bits [22:21], Rd in [4:0].
+fn enc_movz(sf: int, hw: int, imm16: int, rd: int) -> int {
+    var w = 0xD2800000;
+    if (sf == 1) { w = 0xD2800000; } else { w = 0x52800000; }
+    w = w + ((hw & 3) << 21);
+    w = w + ((imm16 & 0xFFFF) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// movk: sf=1, movk opc=11.
+fn enc_movk(sf: int, hw: int, imm16: int, rd: int) -> int {
+    var w = 0xF2800000;
+    if (sf == 0) { w = 0x72800000; }
+    w = w + ((hw & 3) << 21);
+    w = w + ((imm16 & 0xFFFF) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// movn: sf=1, movn opc=00.
+fn enc_movn(sf: int, hw: int, imm16: int, rd: int) -> int {
+    var w = 0x92800000;
+    if (sf == 0) { w = 0x12800000; }
+    w = w + ((hw & 3) << 21);
+    w = w + ((imm16 & 0xFFFF) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// add immediate: sf=1, shift=0, imm12, rn, rd.
+fn enc_add_imm(sf: int, rn: int, rd: int, imm12: int) -> int {
+    var w = 0x91000000;
+    if (sf == 0) { w = 0x11000000; }
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// add (shifted register): ADD Xd, Xn, Xm -> 10001011 00 shift Rm 000000 Rn Rd.
+fn enc_add_reg(rd: int, rn: int, rm: int) -> int {
+    var w = 0x8B000000;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// sub (shifted register): SUB Xd, Xn, Xm -> 11001011 00 shift Rm 000000 Rn Rd.
+fn enc_sub_reg(rd: int, rn: int, rm: int) -> int {
+    var w = 0xCB000000;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// sub immediate.
+fn enc_sub_imm(sf: int, rn: int, rd: int, imm12: int) -> int {
+    var w = 0xD1000000;
+    if (sf == 0) { w = 0x51000000; }
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// ldr unsigned immediate (64-bit): 1111100001 imm12 Rn Rt.
+fn enc_ldr_imm(rt: int, rn: int, imm12: int) -> int {
+    var w = 0xF9400000;
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// str unsigned immediate (64-bit): 1111100100 imm12 Rn Rt.
+fn enc_str_imm(rt: int, rn: int, imm12: int) -> int {
+    var w = 0xF9000000;
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// ldrb unsigned immediate (8-bit): 00111001 01 imm12 Rn Rt.
+fn enc_ldrb_imm(rt: int, rn: int, imm12: int) -> int {
+    var w = 0x39400000;
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// strb unsigned immediate (8-bit): 00111001 00 imm12 Rn Rt.
+fn enc_strb_imm(rt: int, rn: int, imm12: int) -> int {
+    var w = 0x39000000;
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// b (unconditional): 000101 imm26 (offset in words).
+fn enc_b(off26: int) -> int {
+    var w = 0x14000000;
+    w = w + (off26 & 0x3FFFFFF);
+    return w;
+}
+
+// bl: 100101 imm26.
+fn enc_bl(off26: int) -> int {
+    var w = 0x94000000;
+    w = w + (off26 & 0x3FFFFFF);
+    return w;
+}
+
+// b.cond: 01010100 imm19 0 cond (offset in words).
+fn enc_bcond(cond: int, off19: int) -> int {
+    var w = 0x54000000;
+    w = w + ((off19 & 0x7FFFF) << 5);
+    w = w + (cond & 0xF);
+    return w;
+}
+
+// cbnz: sf=1, 0110101 imm19 Rt.
+fn enc_cbnz(rt: int, off19: int) -> int {
+    var w = 0xB5000000;
+    w = w + ((off19 & 0x7FFFF) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// cbz: sf=1, 0110100 imm19 Rt.
+fn enc_cbz(rt: int, off19: int) -> int {
+    var w = 0xB4000000;
+    w = w + ((off19 & 0x7FFFF) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// ret: d65f03c0.
+fn enc_ret() -> int { return 0xD65F03C0; }
+
+// cmp (immediate) = SUBS xzr: 11110001 1 shift imm12 Rn 11111.
+fn enc_cmp_imm(rn: int, imm12: int) -> int {
+    var w = 0xF1000000;
+    w = w + ((imm12 & 0xFFF) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + 31;
+    return w;
+}
+
+// cset rd, cond: CSINC rd, xzr, xzr, invert(cond).
+// Encoding: 11011010 100 Rm(11111) 011 Ra(11111) Rn(11111) Rd
+// cond field = bits [15:12]; base 0x9A9F07E0 has that field = 0 and the
+// rest of CSINC(64-bit, Rm=Ra=Rn=xzr) set. cset needs invert(cond).
+fn enc_cset(rd: int, cond: int) -> int {
+    var inv = cond ^ 1;
+    var w = 0x9A9F07E0;
+    w = w + ((inv & 0xF) << 12);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// and (shifted register): 01010100 shift Rm imm6 Rn Rd.
+fn enc_and(rd: int, rn: int, rm: int) -> int {
+    var w = 0x8A000000;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// orr (shifted register): 10101010 shift Rm imm6 Rn Rd.
+fn enc_orr(rd: int, rn: int, rm: int) -> int {
+    var w = 0xAA000000;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// eor (shifted register): 11001010 shift Rm imm6 Rn Rd.
+fn enc_eor(rd: int, rn: int, rm: int) -> int {
+    var w = 0xCA000000;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// sdiv: 10011010110 Rm 000011 Rn Rd. 64-bit base = 0x9AC00C00.
+fn enc_sdiv(rd: int, rn: int, rm: int) -> int {
+    var w = 0x9AC00C00;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// mul = madd rd, rn, rm, xzr: 10011011000 Rm 0 Ra Rn Rd.
+fn enc_mul(rd: int, rn: int, rm: int) -> int {
+    var w = 0x9B007C00;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// neg = sub rd, xzr, rm: 11010001011 Rm 000000 11111 Rd.
+fn enc_neg(rd: int, rm: int) -> int {
+    var w = 0xCB0003E0;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// lsl (register-imm) = UBFM with immr = (64 - shift) & 63, imms = 63 - shift.
+fn enc_lsl_imm(rd: int, rn: int, shift: int) -> int {
+    var immr = 0;
+    var imms = 0;
+    if (shift == 0) { immr = 0; imms = 63; }
+    else { immr = (64 - shift) & 63; imms = 63 - shift; }
+    var w = 0xD3400000;
+    w = w + ((imms & 0x3F) << 10);
+    w = w + ((immr & 0x3F) << 16);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// asr (register-imm) = SBFM: 1001001101 immr imms Rn Rd.
+// SBFM Xd, Xn, #immr, #imms with immr=shift, imms=63 (64-bit asr).
+fn enc_asr_imm(rd: int, rn: int, shift: int) -> int {
+    var w = 0x93400000;
+    w = w + (((shift & 0x3F) << 16));
+    w = w + ((63 & 0x3F) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// adrp: 10010000 immhi:immlo 10000 Rd. Page-relative (imm_page pages, signed
+// 21-bit; imm_page is the signed page delta: +1 = 0x1000 bytes ahead).
+// FZ-ASM-006: immlo must be imm_page[1:0] (bits 30:29), immhi must be
+// imm_page[20:2] (bits 23:5). A page-0-only test cannot catch a 2-bit shift
+// error; tests/encoder_test.py exercises +1, -1, +/-0x3FF000 and 0.
+fn enc_adrp(rd: int, imm_page: int) -> int {
+    var w = 0x90000000;
+    var imm21 = imm_page & 0x1FFFFF;
+    var lo = imm21 & 0x3;
+    var hi = (imm21 >> 2) & 0x7FFFF;
+    w = w + (hi << 5);
+    w = w + (lo << 29);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// stp 64-bit, pre-index: 1010100101 imm7 Rt2 Rn Rt (base 0xA9800000).
+fn enc_stp_pre(rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA9800000;
+    w = w + ((off & 0x7F) << 15);
+    w = w + ((rt2 & 0x1F) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// ldp 64-bit, signed-offset: 1010100101 imm7 Rt2 Rn Rt (base 0xA9400000).
+fn enc_ldp_off(rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA9400000;
+    w = w + ((off & 0x7F) << 15);
+    w = w + ((rt2 & 0x1F) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// ldp 64-bit, post-index: 1010100011 imm7 Rt2 Rn Rt (base 0xA8C00000).
+fn enc_ldp_post(rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA8C00000;
+    w = w + ((off & 0x7F) << 15);
+    w = w + ((rt2 & 0x1F) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rt & 0x1F);
+    return w;
+}
+
+// msub rd, rn, rm, ra: 10011011000 Rm 1 Ra Rn Rd.
+fn enc_msub(rd: int, rn: int, rm: int, ra: int) -> int {
+    var w = 0x9B008000;
+    w = w + ((rm & 0x1F) << 16);
+    w = w + ((ra & 0x1F) << 10);
+    w = w + ((rn & 0x1F) << 5);
+    w = w + (rd & 0x1F);
+    return w;
+}
+
+// ---------------- programmatic mov imm64 (up to 64-bit) ----------------
+// emits movz + movk for the 64-bit immediate; returns a str of 4-byte words
+// as ints packed (not used directly here — the emitter writes words).
+// Returns the number of words emitted.
+fn enc_mov_imm(rd: int, v: int) -> int {
+    var n = 1;
+    var lo = v & 0xFFFF;
+    enc_movz(1, 0, lo, rd);
+    var shift = 16;
+    while (shift < 64) {
+        var f = (v >> shift) & 0xFFFF;
+        if (f != 0) {
+            enc_movk(1, shift / 16, f, rd);
+            n = n + 1;
+        }
+        shift = shift + 16;
+    }
+    return n;
+}

@@ -1,0 +1,5 @@
+fn main() -> int {
+    let x = 10;
+    let f = fn() -> int { x = 5; return x; };
+    return 0;
+}

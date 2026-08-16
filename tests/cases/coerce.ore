@@ -1,0 +1,19 @@
+fn half(x: float) -> float {
+    return x / 2.0;
+}
+fn scale(x: float, y: int) -> float {
+    return x * float(y);
+}
+fn main() -> int {
+    print(half(7));
+    print(5 + 2.5);
+    print(10.0 / 4);
+    print(3 * 1.5);
+    print(scale(0.5, 4));
+    print(float(2) + float(3));
+    var f = 0.0;
+    var i = 3;
+    f = f + float(i);
+    print(f);
+    return 0;
+}

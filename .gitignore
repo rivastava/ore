@@ -1,0 +1,38 @@
+# macOS metadata
+.DS_Store
+
+# compiled binaries and objects
+*.o
+bin/
+
+# Rust build output
+target/
+
+# ORE compiler-generated assembly: the seed and the differential gates emit
+# per-case .s into tests/cases/ and bench/ at test time. These are build
+# products, not sources. (Intentional checked-in assembly — the kernel test
+# sources tests/kernel*.s, the runtime tests/ore_rt*.s, the stack tests, and
+# tools/ore_boot_loader.s — is tracked and unaffected by these rules.)
+tests/cases/*.s
+tests/cases/*.s.bin
+bench/*.s
+bench/*.s.bin
+
+# benchmark generated material
+bench_gen/
+
+# seed/ is INTENTIONALLY committed: seed/obecir is the self-hosted seed
+# compiler (a Mach-O binary) that rebuilds itself and is the no-Rust bootstrap
+# entry point. Keep .s/.o build products out of seed/ — the SHA256SUMS file
+# records the binary + stdlib source hashes it was built from.
+!seed/
+!seed/obecir
+!seed/SHA256SUMS
+
+# python caches
+__pycache__/
+*.pyc
+*.py[cod]
+
+# fuzzer failure archives
+fuzz/failures/

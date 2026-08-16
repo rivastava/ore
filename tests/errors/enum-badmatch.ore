@@ -1,0 +1,10 @@
+enum Color { Red, Green, Blue }
+enum Shape { Circle(r: int), Rect(w: int, h: int) }
+fn main() -> int {
+    var c = Red;
+    match (c) {
+        Red => { print(1); }
+        Circle(r) => { print(r); }
+    }
+    return 0;
+}

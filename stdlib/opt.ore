@@ -1,0 +1,1984 @@
+// opt.ore — the ORE-written OPTIMIZER PASSES over the ORE-owned typed IR.
+// Include AFTER ir.ore (Inst/IBlock/IFn/IProg + queries + verify_prog) and
+// front.ore (FnSig); the only include is loops.ore (dominators + natural
+// loop detection, which itself uses only ir.ore types — tree preserved).
+#include "loops.ore"
+//
+// Passes (ported from the Rust reference src/opt.rs, SIMPLIFIED for this IR):
+//  - vregs are SINGLE-DEF by builder invariant (Rule S in lower.ore), so the
+//    block-local Known table (Const / Copy) is sound without Rust's
+//    kill-on-redefinition machinery (record_defs is dropped entirely).
+//  - opt_fn (o_*): folds ONLY whole instructions into IConst and resolves
+//    IMov copies to canonical vregs; it does NOT rewrite operand slots of
+//    un-foldable insts (e.g. a store whose base is a known copy) — unlike
+//    Rust's generic rewrite_inst. fold_int: wrapping 64-bit add/sub/mul;
+//    div/mod folded ONLY when the divisor != 0; mod uses the codegen's exact
+//    truncation identity a - (a/b)*b; shifts mask the count &63 like the
+//    AArch64 register shift forms; logic 20/21 use bitwise and/orr.
+//    DCE drops pure insts (IConst/IStrC/IBin/ICmp/IUn/IMov) whose def has 0
+//    uses across the whole function, replacing them with INop; the
+//    Nop-sweep in simplify_cfg removes them.
+//  - simplify_cfg (s_*): (a) Nop sweep; (b) bridge merge (a block B ending in
+//    IBr(-1, T, T) absorbs T iff no other block branches to T); branch
+//    targets are POINTERS so no index remapping; (c) unreachable-block
+//    removal: BFS reachability from the entry (fallthrough modeled
+//    defensively via list-next).
+//  - inline (i_*): a callee is inlined when its FIRST block is straight-line
+//    (<= 16 insts, ends in IRet, no IBr), it is not recursive, not `main`,
+//    and the body contains no IBr/IAlloc/ICall/IPrint (opt.rs:1293-1311
+//    restrictions adapted to this IR: loads/stores ARE allowed because
+//    heap accesses are pointer-renamed and frame-slot accesses are remapped
+//    onto fresh caller slots — ORE's Rule S puts every mutated variable in
+//    a slot, so excluding ILoad/IStore would leave nothing to inline).
+//    Every lowered function carries a dead trailing "b1: ret" block, so
+//    only the first block is checked.
+//    The caller must stay <= 600 insts and not BE the callee. "Only when it
+//    helps": the stack codegen has no copy coalescing, so a multi-site
+//    callee would duplicate its body everywhere — only callees called from
+//    a single site (the callee is then dropped: guaranteed net win) or
+//    tiny callees (<= 4 insts) are spliced; dropping the <= 4 clause is
+//    exactly Rust's v1 always-inline policy. The callee
+//    body is spliced at the call site with vreg
+//    remapping: params bind DIRECTLY to the call's arg vregs, internal
+//    vregs get fresh caller vregs (caller vty/velem grow, nvregs grows),
+//    IRet(v) becomes IMov(dst, renamed_v) (void calls drop the value). Args
+//    whose vty differs from the param's declared type (struct refs passed
+//    to ptr params) get a fresh param-view vreg via an IMov so renamed
+//    body insts keep their exact verified operand types; a call site is
+//    only rewritten when every arg/result type check passes (otherwise the
+//    call is kept).
+//    Afterwards all functions not reachable from main via ICall names are
+//    dropped (opt.rs:1357-1371; main is always kept).
+//
+// Pipeline (opt_prog): verify -> inline -> verify -> (opt_fn -> verify ->
+// simplify_cfg -> verify)*3 -> (licm -> verify -> simplify_cfg -> verify)
+// -> (licm -> verify -> simplify_cfg -> verify, only if round 1 hoisted)
+// -> iv_pass -> verify -> lsr -> verify -> simplify_cfg -> verify
+// -> opt_fn -> verify -> simplify_cfg -> verify. ANY violation prints and
+// aborts optimization; the driver's final verify then fails the compile.
+//
+// Coding-style note: the stage0 (Rust) backend miscompiles some deep if
+// nests (SIf branch-local scratch-slot collisions), so
+// this file is written as many SMALL functions with shallow nesting and no
+// && / || operators. Branch-local `var` names must be UNIQUE within each
+// function: the stage0 loop passes miscompile sibling-shadowed locals.
+
+struct KVal {
+    kind: int,  // 1 = const, 2 = copy, 0 = no info
+    v: int,     // const value, or canonical copy-source vreg
+}
+
+// resolve v through the Known table, chasing copy chains with a 64-step
+// bound. Single-def vregs cannot form cycles; the bound is pure paranoia
+// (mirrors opt.rs resolve's visited/step logic).
+fn o_lookup(state: ptr, val: ptr, src: ptr, v: int) -> KVal {
+    var cur = v;
+    var steps = 0;
+    while (steps <= 64) {
+        if (state[cur] == 1) { return KVal(1, val[cur]); }
+        if (state[cur] == 2) {
+            cur = src[cur];
+            steps = steps + 1;
+        } else {
+            return KVal(2, cur);
+        }
+    }
+    return KVal(2, cur);
+}
+
+fn o_record(state: ptr, val: ptr, src: ptr, d: int, k: KVal) {
+    state[d] = k.kind;
+    val[d] = k.v;
+    src[d] = k.v;
+}
+
+// fold a binop on two known consts; KVal(0, _) = do not fold
+fn o_fold_bin(op: int, a: int, b: int) -> KVal {
+    if (op == 0) { return KVal(1, a + b); }
+    if (op == 1) { return KVal(1, a - b); }
+    if (op == 2) { return KVal(1, a * b); }
+    if (op == 3) {
+        if (b != 0) { return KVal(1, a / b); }
+        return KVal(0, 0);
+    }
+    if (op == 27) {
+        if (b != 0) { return KVal(1, a - (a / b) * b); }
+        return KVal(0, 0);
+    }
+    if (op == 20) { return KVal(1, a & b); }
+    if (op == 21) { return KVal(1, a | b); }
+    if (op == 22) { return KVal(1, a & b); }
+    if (op == 23) { return KVal(1, a | b); }
+    if (op == 24) { return KVal(1, a ^ b); }
+    if (op == 25) { return KVal(1, a << (b & 63)); }
+    if (op == 26) { return KVal(1, a >> (b & 63)); }
+    return KVal(0, 0);
+}
+
+fn o_fold_cmp(op: int, a: int, b: int) -> int {
+    if (op == 10) { if (a < b) { return 1; } }
+    if (op == 11) { if (a > b) { return 1; } }
+    if (op == 12) { if (a == b) { return 1; } }
+    if (op == 13) { if (a != b) { return 1; } }
+    if (op == 14) { if (a <= b) { return 1; } }
+    if (op == 15) { if (a >= b) { return 1; } }
+    return 0;
+}
+
+fn o_fold_un(op: int, s: int) -> KVal {
+    if (op == 6) { return KVal(1, 0 - s); }
+    if (op == 7) {
+        var r = 0;
+        if (s == 0) { r = 1; }
+        return KVal(1, r);
+    }
+    if (op == 28) { return KVal(1, ~s); }
+    return KVal(0, 0);
+}
+
+// one block's forward walk: constant fold whole insts into IConst (same dst
+// vreg — single-def allows in-place rewriting) and propagate copies.
+fn o_block(f: ptr<IFn>, blk: ptr<IBlock>) -> int {
+    var state = new Arr(f.nvregs);
+    var val = new Arr(f.nvregs);
+    var src = new Arr(f.nvregs);
+    var i = 0;
+    while (i < f.nvregs) {
+        state[i] = 0;
+        val[i] = 0;
+        src[i] = 0;
+        i = i + 1;
+    }
+    var changed = 0;
+    var n = blk.insts;
+    while (n != null) {
+        var tag = -1;
+        match (n.i) {
+            IConst(_, _, _) => { tag = 0; }
+            IBin(_, _, _, _) => { tag = 2; }
+            ICmp(_, _, _, _) => { tag = 3; }
+            IUn(_, _, _) => { tag = 4; }
+            IMov(_, _) => { tag = 5; }
+            _ => { tag = 99; }
+        }
+        if (tag == 0) {
+            var d = 0; var t = 0; var v = 0;
+            match (n.i) { IConst(dd, tt, vv) => { d = dd; t = tt; v = vv; } _ => {} }
+            if (t == 0 || t == 2) {
+                o_record(state, val, src, d, KVal(1, v));
+            }
+        }
+        if (tag == 2) {
+            var op = 0; var d = 0; var a = 0; var b = 0;
+            match (n.i) { IBin(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+            var ka = o_lookup(state, val, src, a);
+            var kb = o_lookup(state, val, src, b);
+            if (ka.kind == 1) {
+                if (kb.kind == 1) {
+                    var r = o_fold_bin(op, ka.v, kb.v);
+                    if (r.kind == 1) {
+                        n.i = IConst(d, f.vty[d], r.v);
+                        o_record(state, val, src, d, KVal(1, r.v));
+                        changed = changed + 1;
+                    }
+                }
+            }
+        }
+        if (tag == 3) {
+            var op = 0; var d = 0; var a = 0; var b = 0;
+            match (n.i) { ICmp(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+            var ka = o_lookup(state, val, src, a);
+            var kb = o_lookup(state, val, src, b);
+            if (ka.kind == 1) {
+                if (kb.kind == 1) {
+                    var r = o_fold_cmp(op, ka.v, kb.v);
+                    n.i = IConst(d, f.vty[d], r);
+                    o_record(state, val, src, d, KVal(1, r));
+                    changed = changed + 1;
+                }
+            }
+        }
+        if (tag == 4) {
+            var op = 0; var d = 0; var s = 0;
+            match (n.i) { IUn(o, dd, ss) => { op = o; d = dd; s = ss; } _ => {} }
+            var ks = o_lookup(state, val, src, s);
+            if (ks.kind == 1) {
+                var r = o_fold_un(op, ks.v);
+                if (r.kind == 1) {
+                    n.i = IConst(d, f.vty[d], r.v);
+                    o_record(state, val, src, d, KVal(1, r.v));
+                    changed = changed + 1;
+                }
+            }
+        }
+        if (tag == 5) {
+            var d = 0; var s = 0;
+            match (n.i) { IMov(dd, ss) => { d = dd; s = ss; } _ => {} }
+            var k = o_lookup(state, val, src, s);
+            if (k.kind == 1) {
+                n.i = IConst(d, f.vty[d], k.v);
+                o_record(state, val, src, d, KVal(1, k.v));
+                changed = changed + 1;
+            } else {
+                if (k.v != s) {
+                    // type_compatible is not transitive (ptr 4 ~ struct 5 ~
+                    // 4 but 5 !~ 6): only canonicalize when the result mov
+                    // still passes the verifier's pairwise type check
+                    var ktc = type_compatible(f.vty[d], f.vty[k.v]);
+                    if (ktc) {
+                        n.i = IMov(d, k.v);
+                        changed = changed + 1;
+                    }
+                }
+                o_record(state, val, src, d, KVal(2, k.v));
+            }
+        }
+        n = n.next;
+    }
+    return changed;
+}
+
+// is inst pure (DCE-able when its def is dead)?
+fn o_pure(i: Inst) -> int {
+    match (i) {
+        IConst(_, _, _) => { return 1; }
+        IStrC(_, _) => { return 1; }
+        IBin(_, _, _, _) => { return 1; }
+        ICmp(_, _, _, _) => { return 1; }
+        IUn(_, _, _) => { return 1; }
+        IMov(_, _) => { return 1; }
+        _ => {}
+    }
+    return 0;
+}
+
+// count uses of every vreg across the whole function into uses[]
+fn o_count_uses(f: ptr<IFn>, uses: ptr) {
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var nu = inst_nuses(n.i);
+            var k = 0;
+            while (k < nu) {
+                var u = inst_use(n.i, k);
+                if (u >= 0) { uses[u] = uses[u] + 1; }
+                k = k + 1;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+}
+
+// opt_fn: o_block over every block, then dead-pure-instruction elimination
+// (def has 0 uses anywhere in the function -> INop).
+fn o_fn(f: ptr<IFn>) -> int {
+    var changed = 0;
+    var b = f.blocks;
+    while (b != null) {
+        changed = changed + o_block(f, b);
+        b = b.next;
+    }
+    var uses = new Arr(f.nvregs);
+    var i = 0;
+    while (i < f.nvregs) { uses[i] = 0; i = i + 1; }
+    o_count_uses(f, uses);
+    b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var d = inst_def(n.i);
+            if (d >= 0) {
+                if (uses[d] == 0) {
+                    if (o_pure(n.i) == 1) {
+                        n.i = INop;
+                        changed = changed + 1;
+                    }
+                }
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return changed;
+}
+
+// ---------------- simplify_cfg ----------------
+
+// remove every INop from every block (relink through pointers)
+fn s_nops(f: ptr<IFn>) -> int {
+    var changed = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var head = b.insts;
+        var n = head;
+        var first = 1;
+        var prev = n;
+        while (n != null) {
+            var isnop = 0;
+            match (n.i) { INop => { isnop = 1; } _ => {} }
+            if (isnop == 1) {
+                if (first == 1) {
+                    head = n.next;
+                } else {
+                    prev.next = n.next;
+                }
+                changed = changed + 1;
+            } else {
+                prev = n;
+                first = 0;
+            }
+            n = n.next;
+        }
+        b.insts = head;
+        b = b.next;
+    }
+    return changed;
+}
+
+// unlink the last node of blk (its terminator)
+fn s_drop_last(blk: ptr<IBlock>) {
+    var n = blk.insts;
+    var first = 1;
+    var prev = n;
+    while (n.next != null) {
+        prev = n;
+        first = 0;
+        n = n.next;
+    }
+    if (first == 1) {
+        blk.insts = null;
+    } else {
+        prev.next = null;
+    }
+}
+
+// splice src's inst nodes onto the end of dst
+fn s_splice(dst: ptr<IBlock>, src: ptr<IBlock>) {
+    if (dst.insts == null) {
+        dst.insts = src.insts;
+        return;
+    }
+    var tail = dst.insts;
+    while (tail.next != null) { tail = tail.next; }
+    tail.next = src.insts;
+}
+
+// does any block other than `skip` branch to `tgt`?
+fn s_any_edge(f: ptr<IFn>, skip: ptr<IBlock>, tgt: ptr<IBlock>) -> int {
+    var c = f.blocks;
+    while (c != null) {
+        if (c != skip) {
+            var hit = 0;
+            var t = blk_last(c);
+            match (t) {
+                IBr(cc, tt, ee) => {
+                    if (tt == tgt) { hit = 1; }
+                    if (cc >= 0) {
+                        if (ee == tgt) { hit = 1; }
+                    }
+                }
+                _ => {}
+            }
+            if (hit == 1) { return 1; }
+        }
+        c = c.next;
+    }
+    return 0;
+}
+
+// defensive retarget of any branch still pointing at `old` (a no-op when the
+// sole-predecessor condition holds)
+fn s_retarget(f: ptr<IFn>, old: ptr<IBlock>, neu: ptr<IBlock>) {
+    var c = f.blocks;
+    while (c != null) {
+        var n = c.insts;
+        while (n != null) {
+            match (n.i) {
+                IBr(cc, tt, ee) => {
+                    // FZ-OPT (sibling): the historical code
+                    // rewrote tt (for unconditional IBr(-1, old, old) only the
+                    // else slot dangled at a removed block) and then reused the
+                    // STALE `tt`/`ee` locals, resurrecting the old target.
+                    // Compute both new targets from the ORIGINAL values, then
+                    // write once.
+                    var nt = tt;
+                    var ne = ee;
+                    if (nt == old) { nt = neu; }
+                    if (ne == old) { ne = neu; }
+                    n.i = IBr(cc, nt, ne);
+                }
+                _ => {}
+            }
+            n = n.next;
+        }
+        c = c.next;
+    }
+}
+
+// unlink blk from the block list (must be present)
+fn s_unlink(f: ptr<IFn>, blk: ptr<IBlock>) {
+    var b = f.blocks;
+    var first = 1;
+    var prev = b;
+    while (b != null) {
+        if (b == blk) { break; }
+        prev = b;
+        first = 0;
+        b = b.next;
+    }
+    if (b == blk) {
+        if (first == 1) {
+            f.blocks = blk.next;
+        } else {
+            prev.next = blk.next;
+        }
+        f.nblocks = f.nblocks - 1;
+    }
+}
+
+// the last inst of blk is an unconditional jump; return its target (or null)
+fn s_jump_target(blk: ptr<IBlock>) -> ptr<IBlock> {
+    var t = blk_last(blk);
+    var tgt = null;
+    match (t) {
+        IBr(c, tt, ee) => {
+            if (c < 0) { tgt = tt; }
+        }
+        _ => {}
+    }
+    return tgt;
+}
+
+// merge a trivial bridge T into its sole predecessor B (B's last inst is
+// IBr(-1, T, T) and no other block branches to T). Returns 1 if a merge
+// happened.
+fn s_merge(f: ptr<IFn>) -> int {
+    var b = f.blocks;
+    while (b != null) {
+        var tgt = s_jump_target(b);
+        if (tgt != null) {
+            if (tgt != b) {
+                if (tgt != f.blocks) {
+                    if (s_any_edge(f, b, tgt) == 0) {
+                        s_drop_last(b);
+                        s_splice(b, tgt);
+                        s_retarget(f, tgt, b);
+                        s_unlink(f, tgt);
+                        return 1;
+                    }
+                }
+            }
+        }
+        b = b.next;
+    }
+    return 0;
+}
+
+struct PList {
+    b: ptr<IBlock>,
+    next: ptr<PList>,
+}
+
+fn s_seen(s: ptr<PList>, b: ptr<IBlock>) -> int {
+    var p = s;
+    while (p != null) {
+        if (p.b == b) { return 1; }
+        p = p.next;
+    }
+    return 0;
+}
+
+struct KVal2 {
+    seen: ptr<PList>,
+    work: ptr<PList>,
+}
+
+// record one successor block unless already seen
+fn s_edge(seen: ptr<PList>, work: ptr<PList>, t: ptr<IBlock>) -> KVal2 {
+    if (t == null) { return KVal2(seen, work); }
+    if (s_seen(seen, t) == 1) { return KVal2(seen, work); }
+    return KVal2(PList(t, seen), PList(t, work));
+}
+
+// BFS reachability from the entry block over blk_succ; a block ending in a
+// non-terminator falls through to its list successor (defensive: all lowered
+// blocks are closed, but the interp models fallthrough so we must too).
+fn s_reachmark(f: ptr<IFn>) -> ptr<PList> {
+    var e = f.blocks;
+    var seen = PList(e, null);
+    var work = seen;
+    if (e == null) { return seen; }
+    while (work != null) {
+        var blk = work.b;
+        work = work.next;
+        var t = blk_last(blk);
+        var tag = -1;
+        match (t) {
+            IBr(_, _, _) => { tag = 0; }
+            IRet(_) => { tag = 1; }
+            _ => { tag = 99; }
+        }
+        if (tag == 0) {
+            var c = 0; var t1 = null; var t2 = null;
+            match (t) { IBr(cc, tt, ee) => { c = cc; t1 = tt; t2 = ee; } _ => {} }
+            if (c < 0) {
+                var r1 = s_edge(seen, work, t1);
+                seen = r1.seen;
+                work = r1.work;
+            } else {
+                var r2 = s_edge(seen, work, t1);
+                seen = r2.seen;
+                work = r2.work;
+                var r3 = s_edge(seen, work, t2);
+                seen = r3.seen;
+                work = r3.work;
+            }
+        }
+        if (tag == 99) {
+            var r4 = s_edge(seen, work, blk.next);
+            seen = r4.seen;
+            work = r4.work;
+        }
+    }
+    return seen;
+}
+
+// unlink every block unreachable from the entry; returns removed count
+fn s_unreach(f: ptr<IFn>) -> int {
+    var seen = s_reachmark(f);
+    var removed = 0;
+    var b = f.blocks;
+    var first = 1;
+    var prev = b;
+    while (b != null) {
+        if (s_seen(seen, b) == 0) {
+            if (first == 1) {
+                f.blocks = b.next;
+            } else {
+                prev.next = b.next;
+            }
+            f.nblocks = f.nblocks - 1;
+            removed = removed + 1;
+        } else {
+            prev = b;
+            first = 0;
+        }
+        b = b.next;
+    }
+    return removed;
+}
+
+// collapse branch-to-branch blocks: when tgt is a PURE bridge (its only
+// inst is an unconditional jump to t2), every branch to tgt is retargeted
+// directly at t2 and tgt is unlinked. Repeated loop analyses each create a
+// fresh preheader, which leaves jump-to-jump chains that s_merge cannot
+// absorb (multi-predecessor headers); this folds them away.
+fn s_bridge_one(f: ptr<IFn>, tgt: ptr<IBlock>) -> int {
+    if (tgt == f.blocks) { return 0; }
+    var tn = tgt.insts;
+    if (tn == null) { return 0; }
+    if (tn.next != null) { return 0; }
+    var t2 = null;
+    match (tn.i) {
+        IBr(c2, x2, y2) => {
+            if (c2 < 0) { t2 = x2; }
+        }
+        _ => {}
+    }
+    if (t2 == null) { return 0; }
+    if (t2 == tgt) { return 0; }
+    s_retarget(f, tgt, t2);
+    s_unlink(f, tgt);
+    return 1;
+}
+
+// one scan for bridge blocks; returns the number collapsed
+fn s_bridges_scan(f: ptr<IFn>) -> int {
+    var changed = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var nxt = b.next;
+        var t = blk_last(b);
+        var tgt = null;
+        match (t) {
+            IBr(c, tt, ee) => {
+                if (c < 0) { tgt = tt; }
+            }
+            _ => {}
+        }
+        if (tgt != null) {
+            if (tgt != b) {
+                if (s_bridge_one(f, tgt) == 1) {
+                    changed = changed + 1;
+                    b = f.blocks;
+                } else {
+                    b = nxt;
+                }
+            } else {
+                b = nxt;
+            }
+        } else {
+            b = nxt;
+        }
+    }
+    return changed;
+}
+
+// collapse bridge blocks to a fixpoint (bounded rounds; s_bridge_one may
+// expose new chains, and a fresh restart after every collapse)
+fn s_bridges(f: ptr<IFn>) -> int {
+    var changed = 0;
+    var rounds = 0;
+    while (rounds < 1024) {
+        var ch = s_bridges_scan(f);
+        if (ch == 0) { break; }
+        changed = changed + ch;
+        rounds = rounds + 1;
+    }
+    return changed;
+}
+
+// ---------------- inlining (opt.rs inline_functions) ----------------
+
+struct SList {
+    s: str,
+    next: ptr<SList>,
+}
+
+struct IBRes {
+    head: ptr<INode>,
+    ok: int,
+}
+
+fn sl_has(l: ptr<SList>, s: str) -> int {
+    var p = l;
+    while (p != null) {
+        if (strcmp(p.s, s) == 0) { return 1; }
+        p = p.next;
+    }
+    return 0;
+}
+
+fn sl_add(l: ptr<SList>, s: str) -> ptr<SList> {
+    if (sl_has(l, s) == 1) { return l; }
+    return SList(s, l);
+}
+
+// a typed empty SList (var x = null would lose the element type)
+fn i_sl_empty() -> ptr<SList> {
+    var d = SList("", null);
+    return d.next;
+}
+
+// unique ICall target names in f
+fn i_called(f: ptr<IFn>) -> ptr<SList> {
+    var out = null;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var nm = "";
+            var hit = 0;
+            match (n.i) { ICall(_, name, _) => { nm = name; hit = 1; } _ => {} }
+            if (hit == 1) { out = sl_add(out, nm); }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return out;
+}
+
+fn i_find(p: ptr<IProg>, name: str) -> ptr<IFn> {
+    var f = p.fns;
+    while (f != null) {
+        if (strcmp(f.name, name) == 0) { return f; }
+        f = f.next;
+    }
+    return null;
+}
+
+// can `start` reach `target` transitively through ICall targets?
+fn i_reaches(p: ptr<IProg>, start: str, target: str) -> int {
+    var seen = SList(start, null);
+    var work = SList(start, null);
+    while (work != null) {
+        var nm = work.s;
+        work = work.next;
+        var f = i_find(p, nm);
+        if (f != null) {
+            var cs = i_called(f);
+            while (cs != null) {
+                if (strcmp(cs.s, target) == 0) { return 1; }
+                if (sl_has(seen, cs.s) == 0) {
+                    seen = SList(cs.s, seen);
+                    work = SList(cs.s, work);
+                }
+                cs = cs.next;
+            }
+        }
+    }
+    return 0;
+}
+
+// total instruction count across all blocks
+fn i_count(f: ptr<IFn>) -> int {
+    var n = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var m = b.insts;
+        while (m != null) { n = n + 1; m = m.next; }
+        b = b.next;
+    }
+    return n;
+}
+
+// inlineable? first block <= 16 insts, non-recursive, pure-leaf body
+// (no IBr/ILoad/IStore/IPrint/ICall/IAlloc), last inst IRet. Every lowered
+// function carries a dead trailing "b1: ret" block (lower.ore appends one
+// after a terminated body), so only the FIRST block is checked: once it
+// ends in IRet with no IBr, all later blocks are unreachable.
+fn i_candidate(p: ptr<IProg>, f: ptr<IFn>) -> int {
+    if (strcmp(f.name, "main") == 0) { return 0; }
+    if (f.blocks == null) { return 0; }
+    var n = f.blocks.insts;
+    var cnt = 0;
+    var bad = 0;
+    var last_tag = -1;
+    while (n != null) {
+        var tag = -1;
+        match (n.i) {
+            IAlloc(_, _) => { tag = 9; }
+            ICall(_, _, _) => { tag = 8; }
+            IPrint(_, _) => { tag = 7; }
+            IBr(_, _, _) => { tag = 4; }
+            IRet(_) => { tag = 3; }
+            _ => { tag = 0; }
+        }
+        if (tag == 4) { bad = 1; }
+        if (tag == 7) { bad = 1; }
+        if (tag == 8) { bad = 1; }
+        if (tag == 9) { bad = 1; }
+        last_tag = tag;
+        cnt = cnt + 1;
+        n = n.next;
+    }
+    if (bad == 1) { return 0; }
+    if (last_tag != 3) { return 0; }
+    if (cnt > 16) { return 0; }
+    if (i_reaches(p, f.name, f.name) == 1) { return 0; }
+    return 1;
+}
+
+// grow the caller's vty/velem for cal's internal vregs; returns the offset
+fn i_grow(f: ptr<IFn>, cal: ptr<IFn>) -> int {
+    var need = cal.nvregs - cal.nparams;
+    var off = f.nvregs;
+    if (need <= 0) { return off; }
+    f.vty = arr_grow(f.vty, f.nvregs, f.nvregs + need);
+    f.velem = arr_grow(f.velem, f.nvregs, f.nvregs + need);
+    var v = cal.nparams;
+    while (v < cal.nvregs) {
+        var idx = off + (v - cal.nparams);
+        f.vty[idx] = cal.vty[v];
+        f.velem[idx] = cal.velem[v];
+        v = v + 1;
+    }
+    f.nvregs = off + need;
+    return off;
+}
+
+// rename one callee inst through the vreg map (only pure-leaf insts occur).
+// Branch locals are uniquely named (stage0 miscompiles sibling-shadowed vars).
+fn i_remap(i: Inst, rmap: ptr, soff: int) -> Inst {
+    var tag = -1;
+    match (i) {
+        IConst(_, _, _) => { tag = 0; }
+        IStrC(_, _) => { tag = 1; }
+        IBin(_, _, _, _) => { tag = 2; }
+        ICmp(_, _, _, _) => { tag = 3; }
+        IUn(_, _, _) => { tag = 4; }
+        IMov(_, _) => { tag = 5; }
+        ILoad(_, _, _) => { tag = 6; }
+        IStore(_, _, _) => { tag = 7; }
+        _ => { tag = 99; }
+    }
+    if (tag == 0) {
+        var c1d = 0; var c1t = 0; var c1v = 0;
+        match (i) { IConst(dd, tt, vv) => { c1d = dd; c1t = tt; c1v = vv; } _ => {} }
+        return IConst(rmap[c1d], c1t, c1v);
+    }
+    if (tag == 1) {
+        var s1d = 0; var s1s = "";
+        match (i) { IStrC(dd, ss) => { s1d = dd; s1s = ss; } _ => {} }
+        return IStrC(rmap[s1d], s1s);
+    }
+    if (tag == 2) {
+        var b1o = 0; var b1d = 0; var b1a = 0; var b1b = 0;
+        match (i) { IBin(o, dd, aa, bb) => { b1o = o; b1d = dd; b1a = aa; b1b = bb; } _ => {} }
+        return IBin(b1o, rmap[b1d], rmap[b1a], rmap[b1b]);
+    }
+    if (tag == 3) {
+        var k1o = 0; var k1d = 0; var k1a = 0; var k1b = 0;
+        match (i) { ICmp(o, dd, aa, bb) => { k1o = o; k1d = dd; k1a = aa; k1b = bb; } _ => {} }
+        return ICmp(k1o, rmap[k1d], rmap[k1a], rmap[k1b]);
+    }
+    if (tag == 4) {
+        var u1o = 0; var u1d = 0; var u1s = 0;
+        match (i) { IUn(o, dd, ss) => { u1o = o; u1d = dd; u1s = ss; } _ => {} }
+        return IUn(u1o, rmap[u1d], rmap[u1s]);
+    }
+    if (tag == 5) {
+        var m1d = 0; var m1s = 0;
+        match (i) { IMov(dd, ss) => { m1d = dd; m1s = ss; } _ => {} }
+        return IMov(rmap[m1d], rmap[m1s]);
+    }
+    if (tag == 6) {
+        var l1d = 0; var l1b = 0; var l1i = 0;
+        match (i) { ILoad(dd, bb, ii) => { l1d = dd; l1b = bb; l1i = ii; } _ => {} }
+        if (l1b < 0) { return ILoad(rmap[l1d], -1, l1i + soff); }
+        return ILoad(rmap[l1d], rmap[l1b], rmap[l1i]);
+    }
+    if (tag == 7) {
+        var t1b = 0; var t1i = 0; var t1v = 0;
+        match (i) { IStore(bb, ii, vv) => { t1b = bb; t1i = ii; t1v = vv; } _ => {} }
+        if (t1b < 0) { return IStore(-1, t1i + soff, rmap[t1v]); }
+        return IStore(rmap[t1b], rmap[t1i], rmap[t1v]);
+    }
+    return INop;
+}
+
+// one fresh caller vreg of the given type (grows vty/velem, bumps nvregs)
+fn i_fresh(f: ptr<IFn>, ty: int, elem: int) -> int {
+    f.vty = arr_grow(f.vty, f.nvregs, f.nvregs + 1);
+    f.velem = arr_grow(f.velem, f.nvregs, f.nvregs + 1);
+    f.vty[f.nvregs] = ty;
+    f.velem[f.nvregs] = elem;
+    var r = f.nvregs;
+    f.nvregs = f.nvregs + 1;
+    return r;
+}
+
+// build the spliced body for one call site: ok=0 aborts (call is kept).
+// Args are type-compatible with their params (frontend call check), but a
+// struct ref passed to a ptr param differs in vty: such args get a fresh
+// param-view vreg (typed exactly like the param) via an IMov, so every
+// renamed body inst keeps the exact operand types the callee was verified
+// with. The callee's frame slots are remapped onto fresh caller slots
+// (caller nslots grows): mutable locals must stay private to each inline.
+fn i_build(f: ptr<IFn>, cal: ptr<IFn>, dst: int, args: ptr<IArg>) -> IBRes {
+    var off = i_grow(f, cal);
+    var soff = f.nslots;
+    if (cal.nslots > 0) {
+        f.slty = arr_grow(f.slty, f.nslots, f.nslots + cal.nslots);
+        var sv = 0;
+        while (sv < cal.nslots) {
+            f.slty[soff + sv] = cal.slty[sv];
+            sv = sv + 1;
+        }
+        f.nslots = f.nslots + cal.nslots;
+    }
+    var rmap = new Arr(cal.nvregs);
+    var dummy = INode(INop, null);
+    var tail = dummy;
+    var v = 0;
+    var a = args;
+    while (v < cal.nparams) {
+        var av = a.v;
+        if (f.vty[av] == cal.vty[v]) {
+            rmap[v] = av;
+        } else {
+            var ptc = type_compatible(cal.vty[v], f.vty[av]);
+            if (!ptc) {
+                return IBRes(null, 0);
+            }
+            var nv = i_fresh(f, cal.vty[v], cal.velem[v]);
+            var vnode = INode(IMov(nv, av), null);
+            tail.next = vnode;
+            tail = vnode;
+            rmap[v] = nv;
+        }
+        a = a.next;
+        v = v + 1;
+    }
+    while (v < cal.nvregs) {
+        rmap[v] = off + (v - cal.nparams);
+        v = v + 1;
+    }
+    var m = cal.blocks.insts;
+    while (m != null) {
+        var isret = 0;
+        match (m.i) { IRet(_) => { isret = 1; } _ => {} }
+        if (isret == 1) {
+            var vv = 0;
+            match (m.i) { IRet(x) => { vv = x; } _ => {} }
+            if (vv >= 0) {
+                if (dst >= 0) {
+                    var rtc = type_compatible(f.vty[dst], cal.vty[vv]);
+                    if (!rtc) {
+                        return IBRes(null, 0);
+                    }
+                    var rnode = INode(IMov(dst, rmap[vv]), null);
+                    tail.next = rnode;
+                    tail = rnode;
+                }
+            }
+            break;
+        }
+        var ni = i_remap(m.i, rmap, soff);
+        var bnode = INode(ni, null);
+        tail.next = bnode;
+        tail = bnode;
+        m = m.next;
+    }
+    return IBRes(dummy.next, 1);
+}
+
+// try to inline the call (nm, d, args); ok=0 means keep the call
+fn i_try(f: ptr<IFn>, p: ptr<IProg>, cands: ptr<SList>, once: ptr<SList>, total: ptr, nm: str, d: int, args: ptr<IArg>) -> IBRes {
+    if (sl_has(cands, nm) == 0) { return IBRes(null, 0); }
+    if (strcmp(nm, f.name) == 0) { return IBRes(null, 0); }
+    if (total[0] > 600) { return IBRes(null, 0); }
+    var cal = i_find(p, nm);
+    if (cal == null) { return IBRes(null, 0); }
+    if (iarg_count(args) != cal.nparams) { return IBRes(null, 0); }
+    // "only when it helps": a multi-site callee duplicates its body into
+    // every caller (the stack codegen has no copy coalescing), so only
+    // tiny callees (<= 4 insts) or single-site callees are spliced.
+    if (i_count(cal) > 4) {
+        if (sl_has(once, nm) == 0) { return IBRes(null, 0); }
+    }
+    return i_build(f, cal, d, args);
+}
+
+// rewrite one caller block, splicing inlined bodies at call sites
+fn i_block(f: ptr<IFn>, blk: ptr<IBlock>, p: ptr<IProg>, cands: ptr<SList>, once: ptr<SList>, total: ptr) -> int {
+    var changed = 0;
+    var dummy = INode(INop, null);
+    var newtail = dummy;
+    var n = blk.insts;
+    while (n != null) {
+        var done = 0;
+        var iscall = 0;
+        var nm = "";
+        var d = -1;
+        var args = null;
+        match (n.i) { ICall(dd, name, aa) => { iscall = 1; nm = name; d = dd; args = aa; } _ => {} }
+        if (iscall == 1) {
+            var br = i_try(f, p, cands, once, total, nm, d, args);
+            if (br.ok == 1) {
+                total[0] = total[0] + i_count(i_find(p, nm));
+                if (br.head != null) {
+                    newtail.next = br.head;
+                    var t = br.head;
+                    while (t.next != null) { t = t.next; }
+                    newtail = t;
+                }
+                changed = changed + 1;
+                done = 1;
+            }
+        }
+        if (done == 0) {
+            newtail.next = n;
+            newtail = n;
+        }
+        n = n.next;
+    }
+    blk.insts = dummy.next;
+    return changed;
+}
+
+// drop functions unreachable from main via the ICall graph
+fn i_drop(p: ptr<IProg>) -> int {
+    if (i_find(p, "main") == null) { return 0; }
+    var seen = SList("main", null);
+    var work = SList("main", null);
+    while (work != null) {
+        var nm = work.s;
+        work = work.next;
+        var f = i_find(p, nm);
+        if (f != null) {
+            var cs = i_called(f);
+            while (cs != null) {
+                if (sl_has(seen, cs.s) == 0) {
+                    seen = SList(cs.s, seen);
+                    work = SList(cs.s, work);
+                }
+                cs = cs.next;
+            }
+        }
+    }
+    var removed = 0;
+    var f2 = p.fns;
+    var first = 1;
+    var prev = f2;
+    while (f2 != null) {
+        if (sl_has(seen, f2.name) == 0) {
+            if (first == 1) {
+                p.fns = f2.next;
+            } else {
+                prev.next = f2.next;
+            }
+            removed = removed + 1;
+        } else {
+            prev = f2;
+            first = 0;
+        }
+        f2 = f2.next;
+    }
+    return removed;
+}
+
+// inline pass: collect candidates, splice into callers, then drop dead fns.
+// once[] holds the candidates called from exactly ONE site in the whole
+// program: inlining those can never grow the total code (the callee is
+// then dropped). Multi-site callees would duplicate their bodies.
+fn i_inline_all(p: ptr<IProg>) -> int {
+    var cands = null;
+    var f = p.fns;
+    while (f != null) {
+        if (i_candidate(p, f) == 1) {
+            cands = sl_add(cands, f.name);
+        }
+        f = f.next;
+    }
+    if (cands == null) { return 0; }
+    var once = i_sl_empty();
+    f = p.fns;
+    while (f != null) {
+        var b = f.blocks;
+        while (b != null) {
+            var n = b.insts;
+            while (n != null) {
+                var nm = "";
+                var hit = 0;
+                match (n.i) { ICall(_, name, _) => { nm = name; hit = 1; } _ => {} }
+                if (hit == 1) {
+                    if (sl_has(cands, nm) == 1) {
+                        if (sl_has(once, nm) == 1) {
+                            // second site: no longer once
+                            var dummy2 = SList("", null);
+                            var qtail = dummy2;
+                            var p2 = once;
+                            while (p2 != null) {
+                                if (strcmp(p2.s, nm) != 0) {
+                                    qtail.next = SList(p2.s, null);
+                                    qtail = qtail.next;
+                                }
+                                p2 = p2.next;
+                            }
+                            once = dummy2.next;
+                        } else {
+                            once = SList(nm, once);
+                        }
+                    }
+                }
+                n = n.next;
+            }
+            b = b.next;
+        }
+        f = f.next;
+    }
+    var changed = 0;
+    f = p.fns;
+    while (f != null) {
+        var total = new Arr(1);
+        total[0] = i_count(f);
+        var b = f.blocks;
+        while (b != null) {
+            changed = changed + i_block(f, b, p, cands, once, total);
+            b = b.next;
+        }
+        f = f.next;
+    }
+    i_drop(p);
+    return changed;
+}
+
+
+// ---------------- LICM (opt.rs licm, src/opt.rs:534-705) ----------------
+//
+// Hoist loop-invariant pure instructions into the loop preheader. vregs are
+// SINGLE-DEF by builder invariant (Rule S in lower.ore), so the Rust
+// reference's whole-function def-count and in-loop redefinition guards are
+// structurally satisfied; the loop-licm-cond regression (a def of a mutable
+// variable hoisted past its entry assignment) cannot arise because mutable
+// variables live in frame slots (ILoad/IStore, never hoisted).
+//
+// Hoistable: IConst, IBin (except div 3 / mod 27 — may trap), ICmp, IUn,
+// IMov. Never hoisted: IStrC (codegen-side cost, value-neutral),
+// ILoad/IStore/IAlloc/ICall/IPrint/IRet/IBr. A candidate's operand vregs
+// must all be invariant: no def in any loop block (params have no def, so
+// they are invariant). Hoists chain within one pass (an inst whose operands
+// were hoisted earlier in the same scan becomes hoistable); the scan
+// repeats to a fixpoint (bounded at 128 rounds). Hoisted insts keep their
+// vreg ids and are appended to the preheader before its trailing
+// IBr(-1, header, header): the unique def executes once, and every in-loop
+// use still reads the same frame slot (ircodegen maps each vreg to its own
+// stack slot).
+
+fn licm_pure(i: Inst) -> int {
+    var tag = -1;
+    match (i) {
+        IConst(_, _, _) => { tag = 1; }
+        IBin(_, _, _, _) => { tag = 2; }
+        ICmp(_, _, _, _) => { tag = 3; }
+        IUn(_, _, _) => { tag = 4; }
+        IMov(_, _) => { tag = 5; }
+        _ => { tag = 0; }
+    }
+    if (tag == 2) {
+        var op = 0;
+        match (i) { IBin(o, _, _, _) => { op = o; } _ => {} }
+        if (op == 3) { return 0; }
+        if (op == 27) { return 0; }
+    }
+    if (tag == 0) { return 0; }
+    return 1;
+}
+
+// inv[v] == 1 iff vreg v has no def inside any of the loop's blocks
+fn licm_inv(f: ptr<IFn>, lp: ptr<Loop>) -> ptr {
+    var inv = new Arr(f.nvregs);
+    var i = 0;
+    while (i < f.nvregs) { inv[i] = 1; i = i + 1; }
+    var b = f.blocks;
+    while (b != null) {
+        if (is_block_in_loop(lp, b.id) == 1) {
+            var n = b.insts;
+            while (n != null) {
+                var d = inst_def(n.i);
+                if (d >= 0) { inv[d] = 0; }
+                n = n.next;
+            }
+        }
+        b = b.next;
+    }
+    return inv;
+}
+
+// append inst i to the preheader, just before its trailing terminator
+fn licm_prepend(pre: ptr<IBlock>, i: Inst) {
+    var node = INode(i, null);
+    var n = pre.insts;
+    if (n == null) {
+        pre.insts = node;
+        return;
+    }
+    var first = 1;
+    var prev = n;
+    while (n.next != null) {
+        prev = n;
+        first = 0;
+        n = n.next;
+    }
+    if (first == 1) {
+        node.next = n;
+        pre.insts = node;
+    } else {
+        node.next = prev.next;
+        prev.next = node;
+    }
+}
+
+// one scan over the loop's blocks (list order = program order, so a hoisted
+// operand def is already in the preheader when its user is moved); returns
+// the number of insts hoisted this round
+fn licm_scan(f: ptr<IFn>, lp: ptr<Loop>, inv: ptr) -> int {
+    var hoisted = 0;
+    var b = f.blocks;
+    while (b != null) {
+        if (is_block_in_loop(lp, b.id) == 1) {
+            var n = b.insts;
+            var first = 1;
+            var prev = n;
+            while (n != null) {
+                var nxt = n.next;
+                var d = inst_def(n.i);
+                var hoist = 0;
+                if (d >= 0) {
+                    if (inv[d] == 0) {
+                        if (licm_pure(n.i) == 1) {
+                            hoist = 1;
+                            var nu = inst_nuses(n.i);
+                            var k = 0;
+                            while (k < nu) {
+                                var u = inst_use(n.i, k);
+                                if (u >= 0) {
+                                    if (inv[u] == 0) { hoist = 0; }
+                                }
+                                k = k + 1;
+                            }
+                        }
+                    }
+                }
+                if (hoist == 1) {
+                    if (first == 1) {
+                        b.insts = nxt;
+                    } else {
+                        prev.next = nxt;
+                    }
+                    licm_prepend(lp.preheader, n.i);
+                    inv[d] = 1;
+                    hoisted = hoisted + 1;
+                } else {
+                    prev = n;
+                    first = 0;
+                }
+                n = nxt;
+            }
+        }
+        b = b.next;
+    }
+    return hoisted;
+}
+
+fn licm_loop(f: ptr<IFn>, lp: ptr<Loop>) -> int {
+    var inv = licm_inv(f, lp);
+    var total = 0;
+    var rounds = 0;
+    var r = 1;
+    while (r > 0) {
+        r = licm_scan(f, lp, inv);
+        total = total + r;
+        rounds = rounds + 1;
+        if (rounds > 128) { r = 0; }
+    }
+    return total;
+}
+
+fn licm_fn(f: ptr<IFn>) -> int {
+    var loops = nl_analyze(f);
+    if (loops == null) { return 0; }
+    var changed = 0;
+    var lp = loops;
+    while (lp != null) {
+        if (lp.preheader != null) {
+            changed = changed + licm_loop(f, lp);
+        }
+        lp = lp.next;
+    }
+    return changed;
+}
+
+fn l_licm_all(p: ptr<IProg>) -> int {
+    var changed = 0;
+    var f = p.fns;
+    while (f != null) {
+        changed = changed + licm_fn(f);
+        f = f.next;
+    }
+    return changed;
+}
+
+// ---------------- IV elimination + strength reduction ----------------
+//
+// Port of src/opt.rs:710-1032 (lsr, iv_pass, const_of, iv_dead) adapted to
+// Rule S: mutated loop variables live in FRAME SLOTS (ILoad/IStore with
+// base -1), so a loop-carried IV is a slot stored once per iteration
+// through the canonical builder chain
+//   t1 = ILoad(-1, s); t2 = IBin(0|1, t1, k); IStore(-1, s, t2)
+// (lower.ore emits exactly this for `s = s ± k`). The Rust reference's
+// vreg latch `v = v ± k` maps to this slot form.
+//
+// Scope v1: only 1-block loops (header == latch, self-loop) and 2-block
+// loops (condition header + body latch); the IV store must sit in the body
+// block. Anything else bails. iv_pass removes a DEAD counter (its only
+// in-loop reader is its own update; never read outside the loop); lsr
+// replaces in-loop `x = s * C` (C a real compile-time constant — the
+// lsr-var-multiplier regression) with an additive companion slot s2
+// initialized to s*C in the preheader and updated by k*C right after the
+// IV store. k*C uses plain 64-bit wrapping mul (iv-intmin-lsr).
+
+struct IVHit {
+    slot: int,        // -1 = no IV found
+    k: int,           // the update constant
+    is_sub: int,      // 1 = s = s - k
+    lv: int,          // vreg of the ILoad feeding the update
+    ldnode: ptr<INode>,
+    binnode: ptr<INode>,
+    stnode: ptr<INode>,
+    body: ptr<IBlock>,
+}
+
+struct MulUse {
+    node: ptr<INode>,
+    c: int,
+    next: ptr<MulUse>,
+}
+
+struct CSlot {
+    c: int,
+    nodes: ptr<MulUse>,
+    next: ptr<CSlot>,
+}
+
+// typed empty lists (var x = null would lose the element type)
+fn mu_empty() -> ptr<MulUse> {
+    var d = MulUse(null, 0, null);
+    return d.next;
+}
+
+fn cs_empty() -> ptr<CSlot> {
+    var d = CSlot(0, null, null);
+    return d.next;
+}
+
+// find the unique def node of vreg v (single-def IR), or null
+fn iv_find_def(f: ptr<IFn>, v: int) -> ptr<INode> {
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) { return n; }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return null;
+}
+
+// list position of node in blk, or -1 when absent
+fn iv_node_pos(blk: ptr<IBlock>, node: ptr<INode>) -> int {
+    var n = blk.insts;
+    var i = 0;
+    while (n != null) {
+        if (n == node) { return i; }
+        n = n.next;
+        i = i + 1;
+    }
+    return -1;
+}
+
+// is vreg v defined inside one of the loop's blocks?
+fn iv_def_in_loop(f: ptr<IFn>, lp: ptr<Loop>, v: int) -> int {
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) {
+                if (is_block_in_loop(lp, b.id) == 1) { return 1; }
+                return 0;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return 0;
+}
+
+// whole-function scan: vreg v's value when its unique def is an IConst;
+// found[0] = 1 on success (const_of port; the found flag keeps the unknown
+// sentinel out of the 64-bit value space, so NO constant value is special)
+fn iv_const_of(f: ptr<IFn>, v: int, found: ptr) -> int {
+    found[0] = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) {
+                match (n.i) {
+                    IConst(_, t, val) => {
+                        if (t == 0) {
+                            found[0] = 1;
+                            return val;
+                        }
+                        if (t == 2) {
+                            found[0] = 1;
+                            return val;
+                        }
+                    }
+                    _ => {}
+                }
+                return 0;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return 0;
+}
+
+// number of IStore(-1, s) nodes across all loop blocks
+fn iv_store_count(f: ptr<IFn>, lp: ptr<Loop>, s: int) -> int {
+    var cnt = 0;
+    var b = f.blocks;
+    while (b != null) {
+        if (is_block_in_loop(lp, b.id) == 1) {
+            var n = b.insts;
+            while (n != null) {
+                match (n.i) {
+                    IStore(bx, sx, _) => {
+                        if (bx < 0) {
+                            if (sx == s) { cnt = cnt + 1; }
+                        }
+                    }
+                    _ => {}
+                }
+                n = n.next;
+            }
+        }
+        b = b.next;
+    }
+    return cnt;
+}
+
+// bin operand check: vreg's def must be ILoad(-1, s) sitting in blk before
+// the bin (both execute every iteration)
+fn iv_load_operand(f: ptr<IFn>, blk: ptr<IBlock>, bin: ptr<INode>, vreg: int, s: int) -> int {
+    var dn = iv_find_def(f, vreg);
+    if (dn == null) { return 0; }
+    var isload = 0;
+    match (dn.i) {
+        ILoad(_, bx, sx) => {
+            if (bx < 0) {
+                if (sx == s) { isload = 1; }
+            }
+        }
+        _ => {}
+    }
+    if (isload == 0) { return 0; }
+    var dpos = iv_node_pos(blk, dn);
+    var bpos = iv_node_pos(blk, bin);
+    if (dpos < 0) { return 0; }
+    if (bpos < 0) { return 0; }
+    if (dpos >= bpos) { return 0; }
+    return 1;
+}
+
+// validate the canonical self-update chain behind IStore(-1, sx, vx):
+//   t1 = ILoad(-1, sx); t2 = IBin(0|1, t1, k) or IBin(0|1, k, t1); store
+// load+bin must sit in body before the store; k must be an IConst defined
+// outside the loop. Fills hit through the pointer.
+fn iv_chain(f: ptr<IFn>, lp: ptr<Loop>, body: ptr<IBlock>, stnode: ptr<INode>, sx: int, vx: int, hit: ptr<IVHit>) -> int {
+    var bn = iv_find_def(f, vx);
+    if (bn == null) { return 0; }
+    var binop = -1;
+    var ba = 0;
+    var bb = 0;
+    match (bn.i) {
+        IBin(o, _, a, b) => {
+            binop = o;
+            ba = a;
+            bb = b;
+        }
+        _ => {}
+    }
+    if (binop != 0) {
+        if (binop != 1) { return 0; }
+    }
+    var bpos = iv_node_pos(body, bn);
+    var spos = iv_node_pos(body, stnode);
+    if (bpos < 0) { return 0; }
+    if (spos < 0) { return 0; }
+    if (bpos >= spos) { return 0; }
+    var lv = -1;
+    var cv = -1;
+    var aisl = iv_load_operand(f, body, bn, ba, sx);
+    if (aisl == 1) {
+        lv = ba;
+        cv = bb;
+    }
+    if (lv < 0) {
+        var bisl = iv_load_operand(f, body, bn, bb, sx);
+        if (bisl == 1) {
+            lv = bb;
+            cv = ba;
+        }
+    }
+    if (lv < 0) { return 0; }
+    var found = new Arr(1);
+    var kval = iv_const_of(f, cv, found);
+    if (found[0] == 0) { return 0; }
+    if (iv_def_in_loop(f, lp, cv) == 1) { return 0; }
+    hit.slot = sx;
+    hit.k = kval;
+    hit.is_sub = 0;
+    if (binop == 1) { hit.is_sub = 1; }
+    hit.lv = lv;
+    hit.ldnode = iv_find_def(f, lv);
+    hit.binnode = bn;
+    hit.stnode = stnode;
+    hit.body = body;
+    return 1;
+}
+
+// the loop's body block for the supported shapes (1-block self-loop or
+// 2-block header+body), or null when the shape is not supported
+fn iv_body(f: ptr<IFn>, lp: ptr<Loop>) -> ptr<IBlock> {
+    var nb = nl_blk_count(lp.blocks);
+    if (nb == 1) { return lp.header; }
+    if (nb != 2) { return null; }
+    var ids = lp.blocks;
+    while (ids != null) {
+        var b = blk_by_id(f, ids.v);
+        if (b != lp.header) {
+            if (nl_has_edge(b, lp.header) == 1) { return b; }
+        }
+        ids = ids.next;
+    }
+    return null;
+}
+
+// detect the loop's canonical slot-IV (see the section comment for shapes)
+fn iv_detect(f: ptr<IFn>, lp: ptr<Loop>) -> IVHit {
+    var none = IVHit(-1, 0, 0, -1, null, null, null, null);
+    var body = iv_body(f, lp);
+    if (body == null) { return none; }
+    var n = body.insts;
+    while (n != null) {
+        var isst = 0;
+        var sx = 0;
+        var vx = 0;
+        match (n.i) {
+            IStore(bx, ss, vv) => {
+                if (bx < 0) {
+                    isst = 1;
+                    sx = ss;
+                    vx = vv;
+                }
+            }
+            _ => {}
+        }
+        if (isst == 1) {
+            if (iv_store_count(f, lp, sx) == 1) {
+                var hit = IVHit(-1, 0, 0, -1, null, null, null, null);
+                if (iv_chain(f, lp, body, n, sx, vx, hit) == 1) { return hit; }
+            }
+        }
+        n = n.next;
+    }
+    return none;
+}
+
+// dead-counter check: every in-loop load of the slot feeds only the update
+// chain, and the slot is never loaded outside the loop
+fn iv_dead_check(f: ptr<IFn>, lp: ptr<Loop>, hit: ptr<IVHit>, uses: ptr) -> int {
+    var b = f.blocks;
+    while (b != null) {
+        var inlp = is_block_in_loop(lp, b.id);
+        var n = b.insts;
+        while (n != null) {
+            match (n.i) {
+                ILoad(d, bx, sx) => {
+                    if (bx < 0) {
+                        if (sx == hit.slot) {
+                            if (inlp == 1) {
+                                if (d == hit.lv) {
+                                    if (uses[d] > 1) { return 0; }
+                                } else {
+                                    if (uses[d] > 0) { return 0; }
+                                }
+                            } else {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return 1;
+}
+
+// iv_pass: eliminate dead counters (the update chain becomes INops)
+fn iv_fn(f: ptr<IFn>) -> int {
+    var loops = nl_analyze(f);
+    if (loops == null) { return 0; }
+    var changed = 0;
+    var lp = loops;
+    while (lp != null) {
+        var hit = iv_detect(f, lp);
+        if (hit.slot >= 0) {
+            var uses = new Arr(f.nvregs);
+            var i = 0;
+            while (i < f.nvregs) { uses[i] = 0; i = i + 1; }
+            o_count_uses(f, uses);
+            if (iv_dead_check(f, lp, hit, uses) == 1) {
+                hit.ldnode.i = INop;
+                hit.binnode.i = INop;
+                hit.stnode.i = INop;
+                changed = changed + 1;
+            }
+        }
+        lp = lp.next;
+    }
+    return changed;
+}
+
+fn iv_all(p: ptr<IProg>) -> int {
+    var changed = 0;
+    var f = p.fns;
+    while (f != null) {
+        changed = changed + iv_fn(f);
+        f = f.next;
+    }
+    return changed;
+}
+
+// classify an IBin(2) as an IV multiply: one operand is an ILoad of the IV
+// slot (same block, before the mul) and the other an IConst defined outside
+// the loop. Fills cv[0] with the constant; unknown constants (variables)
+// are rejected — lsr-var-multiplier regression.
+fn lsr_classify(f: ptr<IFn>, lp: ptr<Loop>, blk: ptr<IBlock>, node: ptr<INode>, a: int, b: int, slot: int, cv: ptr) -> int {
+    var la = iv_load_operand(f, blk, node, a, slot);
+    if (la == 1) {
+        var found = new Arr(1);
+        var cval = iv_const_of(f, b, found);
+        if (found[0] == 1) {
+            if (iv_def_in_loop(f, lp, b) == 0) {
+                cv[0] = cval;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    var lb = iv_load_operand(f, blk, node, b, slot);
+    if (lb == 1) {
+        var found2 = new Arr(1);
+        var cval2 = iv_const_of(f, a, found2);
+        if (found2[0] == 1) {
+            if (iv_def_in_loop(f, lp, a) == 0) {
+                cv[0] = cval2;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// a mul at node in blk: in the update's own block it must sit before the
+// store (after the store the slot has moved but s2 has not yet); anywhere
+// else the invariant s2 == s*C holds
+fn lsr_order_ok(hit: ptr<IVHit>, blk: ptr<IBlock>, node: ptr<INode>) -> int {
+    if (blk != hit.body) { return 1; }
+    var npos = iv_node_pos(blk, node);
+    var spos = iv_node_pos(blk, hit.stnode);
+    if (npos < 0) { return 0; }
+    if (spos < 0) { return 0; }
+    if (npos >= spos) { return 0; }
+    return 1;
+}
+
+// fresh frame slot (mirrors lower.ore b_slot growth)
+fn iv_new_slot(f: ptr<IFn>, ty: int) -> int {
+    f.slty = arr_grow(f.slty, f.nslots, f.nslots + 1);
+    f.slty[f.nslots] = ty;
+    var r = f.nslots;
+    f.nslots = f.nslots + 1;
+    return r;
+}
+
+// lsr: one loop — replace s*C multiplies with a companion additive slot
+fn lsr_loop(f: ptr<IFn>, lp: ptr<Loop>) -> int {
+    if (lp.preheader == null) { return 0; }
+    var hit = iv_detect(f, lp);
+    if (hit.slot < 0) { return 0; }
+    // int-only: the IV slot must carry an int (Rust checks vreg_ty == Int at
+    // opt.rs:826); a pointer-typed slot IV must not be strength-reduced
+    if (!is_int_like(f.slty[hit.slot])) { return 0; }
+    var uses = mu_empty();
+    var b = f.blocks;
+    while (b != null) {
+        if (is_block_in_loop(lp, b.id) == 1) {
+            var n = b.insts;
+            while (n != null) {
+                var ismul = 0;
+                var ma = 0;
+                var mb = 0;
+                var mdd = 0;
+                match (n.i) {
+                    IBin(op, dd, a, bb) => {
+                        if (op == 2) {
+                            ismul = 1;
+                            ma = a;
+                            mb = bb;
+                            mdd = dd;
+                        }
+                    }
+                    _ => {}
+                }
+                if (ismul == 1) {
+                    var cv = new Arr(1);
+                    cv[0] = 0;
+                    if (lsr_classify(f, lp, b, n, ma, mb, hit.slot, cv) == 1) {
+                        if (is_int_like(f.vty[mdd])) {
+                            if (lsr_order_ok(hit, b, n) == 1) {
+                                uses = MulUse(n, cv[0], uses);
+                            }
+                        }
+                    }
+                }
+                n = n.next;
+            }
+        }
+        b = b.next;
+    }
+    if (uses == null) { return 0; }
+    // dedupe by constant
+    var groups = cs_empty();
+    var u = uses;
+    while (u != null) {
+        var g = groups;
+        var matched = 0;
+        while (g != null) {
+            if (g.c == u.c) {
+                g.nodes = MulUse(u.node, u.c, g.nodes);
+                matched = 1;
+            }
+            g = g.next;
+        }
+        if (matched == 0) {
+            groups = CSlot(u.c, MulUse(u.node, u.c, null), groups);
+        }
+        u = u.next;
+    }
+    var changed = 0;
+    var g2 = groups;
+    while (g2 != null) {
+        var s2 = iv_new_slot(f, 0);
+        // preheader init: s2 = s * C (the loop-entry value of s)
+        var pld = i_fresh(f, 0, 0);
+        var pcv = i_fresh(f, 0, 0);
+        var pmv = i_fresh(f, 0, 0);
+        licm_prepend(lp.preheader, ILoad(pld, -1, hit.slot));
+        licm_prepend(lp.preheader, IConst(pcv, 0, g2.c));
+        licm_prepend(lp.preheader, IBin(2, pmv, pld, pcv));
+        licm_prepend(lp.preheader, IStore(-1, s2, pmv));
+        // latch update right after the IV store: s2 = s2 +/- k*C
+        var uld = i_fresh(f, 0, 0);
+        var ukv = i_fresh(f, 0, 0);
+        var ubv = i_fresh(f, 0, 0);
+        var kc = hit.k * g2.c;
+        var upd = 0;
+        if (hit.is_sub == 1) { upd = 1; }
+        var c1 = INode(ILoad(uld, -1, s2), null);
+        var c2 = INode(IConst(ukv, 0, kc), null);
+        var c3 = INode(IBin(upd, ubv, uld, ukv), null);
+        var c4 = INode(IStore(-1, s2, ubv), null);
+        c1.next = c2;
+        c2.next = c3;
+        c3.next = c4;
+        c4.next = hit.stnode.next;
+        hit.stnode.next = c1;
+        // replace the multiplies with loads of the new IV
+        var m = g2.nodes;
+        while (m != null) {
+            var d = -1;
+            match (m.node.i) {
+                IBin(_, dd, _, _) => { d = dd; }
+                _ => {}
+            }
+            m.node.i = ILoad(d, -1, s2);
+            changed = changed + 1;
+            m = m.next;
+        }
+        g2 = g2.next;
+    }
+    return changed;
+}
+
+fn lsr_fn(f: ptr<IFn>) -> int {
+    var loops = nl_analyze(f);
+    if (loops == null) { return 0; }
+    var changed = 0;
+    var lp = loops;
+    while (lp != null) {
+        changed = changed + lsr_loop(f, lp);
+        lp = lp.next;
+    }
+    return changed;
+}
+
+fn lsr_all(p: ptr<IProg>) -> int {
+    var changed = 0;
+    var f = p.fns;
+    while (f != null) {
+        changed = changed + lsr_fn(f);
+        f = f.next;
+    }
+    return changed;
+}
+
+// ---------------- whole-program fixpoint ----------------
+
+fn o_all(p: ptr<IProg>) -> int {
+    var changed = 0;
+    var f = p.fns;
+    while (f != null) {
+        changed = changed + o_fn(f);
+        f = f.next;
+    }
+    return changed;
+}
+
+fn s_all(p: ptr<IProg>) -> int {
+    var changed = 0;
+    var f = p.fns;
+    while (f != null) {
+        changed = changed + s_nops(f);
+        f = f.next;
+    }
+    var rounds = 0;
+    while (rounds < 1024) {
+        var ch = 0;
+        f = p.fns;
+        while (f != null) {
+            ch = ch + s_merge(f);
+            f = f.next;
+        }
+        f = p.fns;
+        while (f != null) {
+            ch = ch + s_unreach(f);
+            f = f.next;
+        }
+        f = p.fns;
+        while (f != null) {
+            ch = ch + s_bridges(f);
+            f = f.next;
+        }
+        if (ch == 0) { break; }
+        changed = changed + ch;
+        rounds = rounds + 1;
+    }
+    return changed;
+}
+
+// the optimizer entry: inline -> (opt_fn, simplify_cfg)*3 ->
+// opt_fn -> simplify_cfg, with the IR verifier after every pass. On any
+// violation the verifier's VERIFY-FAIL lines are printed, optimization
+// stops, and the driver's final verify fails the compile.
+fn opt_prog(p: ptr<IProg>, fns: ptr<FnSig>) -> ptr<IProg> {
+    var e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort at entry (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    i_inline_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after inline (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    var it = 0;
+    while (it < 3) {
+        var c1 = o_all(p);
+        e = verify_prog(p, fns);
+        if (e > 0) {
+            print("OPT: abort after opt_fn (");
+            print(itoa(e));
+            print(" errors)\n");
+            return p;
+        }
+        var c2 = s_all(p);
+        e = verify_prog(p, fns);
+        if (e > 0) {
+            print("OPT: abort after simplify_cfg (");
+            print(itoa(e));
+            print(" errors)\n");
+            return p;
+        }
+        if (c1 == 0) {
+            if (c2 == 0) { break; }
+        }
+        it = it + 1;
+    }
+    // loop stage: simplify_cfg already stabilized the CFG (self-loop
+    // merging included); two LICM rounds with verification and CFG cleanup
+    // between and after them (Rust runs 8 rounds of licm/lsr/iv/trip; v1 is
+    // LICM only — the inner per-loop fixpoint already exhausts each loop,
+    // so round 2 only runs when round 1 actually hoisted something).
+    var c3 = l_licm_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after licm (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    s_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after licm cleanup (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    if (c3 > 0) {
+        l_licm_all(p);
+        e = verify_prog(p, fns);
+        if (e > 0) {
+            print("OPT: abort after licm2 (");
+            print(itoa(e));
+            print(" errors)\n");
+            return p;
+        }
+        s_all(p);
+        e = verify_prog(p, fns);
+        if (e > 0) {
+            print("OPT: abort after licm2 cleanup (");
+            print(itoa(e));
+            print(" errors)\n");
+            return p;
+        }
+    }
+    // IV stage: dead-counter elimination, then strength reduction, each
+    // verified, then a CFG cleanup (iv_pass/lsr leave INops + the lsr
+    // preheader insertions may expose bridge merges)
+    iv_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after iv_pass (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    lsr_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after lsr (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    s_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after iv/lsr cleanup (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after loop stage (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    o_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after opt_fn cleanup (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    s_all(p);
+    e = verify_prog(p, fns);
+    if (e > 0) {
+        print("OPT: abort after simplify_cfg cleanup (");
+        print(itoa(e));
+        print(" errors)\n");
+        return p;
+    }
+    return p;
+}

@@ -1,0 +1,18 @@
+fn main() -> int {
+    print(1.5 + 2.25);
+    print(3.0 * 0.5);
+    print(10.0 / 4.0);
+    print(2.5 - 0.25);
+    print(-3.5);
+    print(1.0 / 3.0);
+    print(float(7) / 2.0);
+    print(int(2.99));
+    print(0.1 + 0.2);
+    print(1e3);
+    print(2.5e-2);
+    var d = 1.0;
+    d = d * 2.0;
+    d = d * 2.0;
+    print(d);
+    return 0;
+}

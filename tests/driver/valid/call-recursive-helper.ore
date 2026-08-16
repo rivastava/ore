@@ -1,0 +1,7 @@
+fn fact(n: int) -> int { if (n <= 1) { return 1; } return n * fact(n - 1); }
+fn main() -> int {
+    var total = 0;
+    var i = 1;
+    while (i <= 6) { total = total + fact(i); i = i + 1; }
+    return total;
+}

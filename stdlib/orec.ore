@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// orec — the ore compiler driver, written in ore.
+// Runs the ore-written front-end (lexer -> parser -> AST -> type checker)
+// over a source file and reports OK or ERROR.
+//   usage: orec <file.ore>
+
+#include "front.ore"
+
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+extern fn ore_read_file(path: str) -> str;
+
+// Expand #include "path" lines by splicing the included file's text.
+// Recurses; returns the fully expanded source (no include lines remain).
+fn expand_includes(src: str, depth: int) -> str {
+    var out = "";
+    var i = 0;
+    var n = len(src);
+    var line_start = 0;
+    while (line_start < n) {
+        var line_end = line_start;
+        while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
+        // check for "#include \"" at line_start
+        var is_inc = 0;
+        if (line_start + 9 <= line_end) {
+            var s1 = slice(src, line_start, line_start + 9);
+            if (strcmp(s1, "#include ") == 0) {
+                var ci = line_start + 9;
+                if (ci < line_end && code(src, ci) == 34) {
+                    var ce = ci + 1;
+                    while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+                    var path = slice(src, ci + 1, ce);
+                    var inc = ore_read_file(path);
+                    if (depth < 8 && len(inc) > 0) {
+                        var exp = expand_includes(inc, depth + 1);
+                        if (len(out) > 0) { out = cat(out, "\n"); }
+                        out = cat(out, exp);
+                        is_inc = 1;
+                    }
+                }
+            }
+        }
+        if (is_inc == 0) {
+            var ln = slice(src, line_start, line_end);
+            if (len(out) > 0) { out = cat(out, "\n"); }
+            out = cat(out, ln);
+        }
+        line_start = line_end + 1;
+    }
+    return out;
+}
+
+fn main() -> int {
+    var argc = ore_argc();
+    if (argc < 2) {
+        print("usage: orec <file.ore>\n");
+        return 1;
+    }
+    var path = ore_arg(1);
+    var src = ore_read_file(path);
+    if (len(src) == 0) {
+        print("orec: cannot read '");
+        print(path);
+        print("'\n");
+        return 1;
+    }
+    var expanded = expand_includes(src, 0);
+    var rc = check_src(expanded, 0);
+    if (rc == 0) {
+        print("OK\n");
+        return 0;
+    }
+    print("ERROR\n");
+    return 1;
+}

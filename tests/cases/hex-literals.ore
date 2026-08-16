@@ -1,0 +1,12 @@
+fn main() -> int {
+    var a = 0x10;
+    var b = 0xff;
+    var c = 0xFFFFFFFFFFFFFFFF;
+    var d = 0X2a;
+    print(a);
+    print(b);
+    print(c);
+    print(d);
+    print(0xffffff);
+    return 0;
+}

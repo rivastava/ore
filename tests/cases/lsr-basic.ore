@@ -1,0 +1,12 @@
+// lsr-basic: `x = i * 7` inside the loop must be rewritten to an additive
+// companion IV (s2 = i*7, updated by +7 per iteration). Output unchanged.
+fn main() -> int {
+    var i = 0;
+    var sum = 0;
+    while (i < 20) {
+        sum = sum + i * 7;
+        i = i + 1;
+    }
+    print(sum);
+    return 0;
+}

@@ -1,0 +1,29 @@
+fn cse(x: int, y: int) -> int {
+    var x = x;
+    var a = (x + y) * (x + y);
+    var b = (x * y) + (x * y);
+    var c = (x - y) * (x - y);
+    var d = (x + y) + (x + y);
+    // reassignment must be visible: z2 is recomputed from the new x
+    var z = x + y;
+    x = 100;
+    var z2 = x + y;
+    print(a);
+    print(b);
+    print(c);
+    print(d);
+    print(z);
+    print(z2);
+    var ok1 = x > y;
+    var ok2 = x > y;
+    print(ok1);
+    print(ok2);
+    return 0;
+}
+
+fn main() -> int {
+    cse(7, 13);
+    cse(123456, -99);
+    cse(-1000000, 500000);
+    return 0;
+}

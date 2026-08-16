@@ -1,0 +1,6 @@
+fn main() -> int {
+    return 1;
+}
+fn f() {
+    return 3;
+}

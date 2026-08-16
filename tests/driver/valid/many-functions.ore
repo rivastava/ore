@@ -1,0 +1,7 @@
+fn a(x: int) -> int { return x; }
+fn b(x: int) -> int { return a(x) + 1; }
+fn c(x: int) -> int { return b(x) + 1; }
+fn d(x: int) -> int { return c(x) + 1; }
+fn e(x: int) -> int { return d(x) + 1; }
+fn f(x: int) -> int { return e(x) + 1; }
+fn main() -> int { return f(0); }

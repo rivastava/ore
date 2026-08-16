@@ -1,0 +1,12 @@
+struct L1 { a: int }
+struct L2 { l1: ptr, b: int }
+struct L3 { l2: ptr, c: int }
+fn main() -> int {
+    var x = L1(1);
+    var y = L2(x, 2);
+    var z = L3(y, 3);
+    print(x.a);
+    print(y.b);
+    print(z.c);
+    return 0;
+}

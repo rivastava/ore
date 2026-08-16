@@ -1,0 +1,8 @@
+struct Pt { x: int }
+fn main() -> int {
+    var a = Pt(1);
+    var b = Pt(2);
+    var c = Pt(3);
+    if (c.x > b.x && b.x > a.x) { print(1); } else { print(0); }
+    return 0;
+}

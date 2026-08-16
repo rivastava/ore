@@ -1,0 +1,4 @@
+fn main() -> int {
+    print(foo);
+    return 0;
+}

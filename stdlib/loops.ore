@@ -1,0 +1,452 @@
+// loops.ore — dominator computation + natural loop detection over the
+// ORE-owned typed IR. Include AFTER ir.ore (uses IBlock/IFn/blk_* queries).
+//
+// Ported from the Rust reference src/loops.rs, adapted to the linked-list
+// single-def IR:
+//  - blocks are ptr<IBlock> with unique ids; list position = analysis index
+//  - dominators: iterative fixpoint over a boolean matrix dom[i*n+j] where
+//    n = f.nblocks and dom[i*n+j] == 1 iff block j dominates block i (the
+//    same fixpoint as src/verify.rs:15-45 / src/loops.rs:48-75)
+//  - back edge: p -> h with h dominating p (the self-loop p == h case is
+//    covered because every block dominates itself; CFG simplification can
+//    merge a whole loop into a single self-branching block)
+//  - natural loop per back edge: blocks that can reach the latch without
+//    passing through the header (worklist over predecessors); loop blocks
+//    always contain the header (single-block loops are legal)
+//  - preheader: a FRESH block inserted before the header; every incoming
+//    edge to the header from OUTSIDE the loop is retargeted to it; it ends
+//    with IBr(-1, header, header). When the header is the function entry the
+//    preheader becomes the new list head (entry). A header with no outside
+//    predecessors (unreachable loop) gets no preheader.
+//  - the IR contract says list order never carries semantics (every block
+//    ends with an explicit branch), so no fallthrough edges are modeled.
+//    If a block is open (non-terminator tail), the whole analysis bails out
+//    for that function (conservative: the interp models fallthrough).
+//
+// Coding note: the stage0 (Rust) backend miscompiles binop indices inside
+// if-conditions (branch-local scratch-slot clobber):
+// every array index expression is computed into a plain local FIRST and the
+// comparison is done on the loaded value.
+
+struct IntNode {
+    v: int,
+    next: ptr<IntNode>,
+}
+
+struct Loop {
+    header: ptr<IBlock>,
+    blocks: ptr<IntNode>,   // block IDs, header included
+    preheader: ptr<IBlock>,
+    next: ptr<Loop>,
+}
+
+// block at list position idx, or null
+fn nl_blk_at(f: ptr<IFn>, idx: int) -> ptr<IBlock> {
+    var b = f.blocks;
+    var i = 0;
+    while (b != null) {
+        if (i == idx) { return b; }
+        b = b.next;
+        i = i + 1;
+    }
+    return null;
+}
+
+// list position of block b, or -1
+fn nl_idx(f: ptr<IFn>, b: ptr<IBlock>) -> int {
+    var i = 0;
+    var x = f.blocks;
+    while (x != null) {
+        if (x == b) { return i; }
+        x = x.next;
+        i = i + 1;
+    }
+    return -1;
+}
+
+// block with the given id, or null (walk the function's block list)
+fn blk_by_id(f: ptr<IFn>, bid: int) -> ptr<IBlock> {
+    var b = f.blocks;
+    while (b != null) {
+        if (b.id == bid) { return b; }
+        b = b.next;
+    }
+    return null;
+}
+
+// is bid one of the loop's blocks?
+fn is_block_in_loop(lp: ptr<Loop>, bid: int) -> int {
+    var b = lp.blocks;
+    while (b != null) {
+        if (b.v == bid) { return 1; }
+        b = b.next;
+    }
+    return 0;
+}
+
+// number of blocks in the loop (header included)
+fn nl_blk_count(l: ptr<IntNode>) -> int {
+    var n = 0;
+    var p = l;
+    while (p != null) { n = n + 1; p = p.next; }
+    return n;
+}
+
+// does block a branch to block b?
+fn nl_has_edge(a: ptr<IBlock>, b: ptr<IBlock>) -> int {
+    var ns = blk_nsucc(a);
+    var k = 0;
+    while (k < ns) {
+        if (blk_succ(a, k) == b) { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// list of indices of blocks branching to block index bi
+fn nl_preds(f: ptr<IFn>, bi: int) -> ptr<IntNode> {
+    var dummy = IntNode(0, null);
+    var out = dummy.next;
+    var tgt = nl_blk_at(f, bi);
+    var b = f.blocks;
+    var p = 0;
+    while (b != null) {
+        if (nl_has_edge(b, tgt) == 1) { out = IntNode(p, out); }
+        b = b.next;
+        p = p + 1;
+    }
+    return out;
+}
+
+// every block must end in an explicit branch for the analysis to be sound
+fn nl_closed(f: ptr<IFn>) -> int {
+    var b = f.blocks;
+    while (b != null) {
+        var t = blk_last(b);
+        var tag = -1;
+        match (t) {
+            IBr(_, _, _) => { tag = 0; }
+            IRet(_) => { tag = 1; }
+            _ => { tag = 99; }
+        }
+        if (tag == 99) { return 0; }
+        b = b.next;
+    }
+    return 1;
+}
+
+// dominator matrix: dom[i*n + j] == 1 iff block j dominates block i
+// (Rust dom[b] = dominator set of b). Iterative fixpoint: entry dominates
+// only itself; every other block initially dominated by everything; then
+// newdom[b] = intersect(pred dom sets) + {b} until stable.
+
+// AND of column j over the given predecessor indices
+fn nl_and_col(dom: ptr, pr: ptr<IntNode>, n: int, j: int) -> int {
+    var v = 1;
+    var q = pr;
+    while (q != null) {
+        var didx = q.v * n + j;
+        var dval = dom[didx];
+        if (dval == 0) { v = 0; }
+        q = q.next;
+    }
+    return v;
+}
+
+// one fixpoint row step for block i: tmp = intersect over preds; tmp[i] = 1;
+// copy into dom when changed. Returns 1 when the row changed.
+fn nl_row_step(f: ptr<IFn>, dom: ptr, tmp: ptr, n: int, i: int) -> int {
+    var pr = nl_preds(f, i);
+    if (pr == null) { return 0; }
+    var j = 0;
+    while (j < n) {
+        tmp[j] = nl_and_col(dom, pr, n, j);
+        j = j + 1;
+    }
+    tmp[i] = 1;
+    var changed = 0;
+    j = 0;
+    while (j < n) {
+        var didx = i * n + j;
+        var dval = dom[didx];
+        var tval = tmp[j];
+        if (tval != dval) { changed = 1; }
+        j = j + 1;
+    }
+    if (changed == 1) {
+        j = 0;
+        while (j < n) {
+            var didx2 = i * n + j;
+            dom[didx2] = tmp[j];
+            j = j + 1;
+        }
+    }
+    return changed;
+}
+
+fn nl_dom(f: ptr<IFn>) -> ptr {
+    var n = f.nblocks;
+    var dom = new Arr(n * n);
+    var i = 0;
+    var j = 0;
+    while (i < n) {
+        j = 0;
+        while (j < n) {
+            var didx = i * n + j;
+            dom[didx] = 0;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    dom[0] = 1;
+    i = 1;
+    while (i < n) {
+        j = 0;
+        while (j < n) {
+            var didx2 = i * n + j;
+            dom[didx2] = 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var tmp = new Arr(n);
+    var changed = 1;
+    var iters = 0;
+    while (changed == 1) {
+        changed = 0;
+        i = 1;
+        while (i < n) {
+            if (nl_row_step(f, dom, tmp, n, i) == 1) { changed = 1; }
+            i = i + 1;
+        }
+        iters = iters + 1;
+        // FZ-OPT-002: the iterative dominator fixpoint is guaranteed to
+        // converge (each pass strictly shrinks at least one dominator set;
+        // the Rust reference has no cap and always terminates). The 128
+        // bound is therefore a SAFETY NET, not a normal exit. If it is ever
+        // hit, `dom` is a PARTIAL result — closer to "everything dominates
+        // everything" — and using it would fabricate false back edges and
+        // false natural loops (wrong code in LICM/IV/LSR). Return null so
+        // nl_analyze abandons loop optimization for this function: the IR
+        // is left untouched (semantics preserved) and the diagnostic below
+        // makes the bail-out visible instead of silent.
+        if (iters > 128) {
+            print("OPT: dominator fixpoint did not converge in 128 iterations (fn ");
+            print(itoa(f.id));
+            print("); loop optimization abandoned for this function\n");
+            return null;
+        }
+    }
+    return dom;
+}
+
+// append the back edges of block b (list index p) into out; v = latch*n + header
+fn nl_block_edges(f: ptr<IFn>, dom: ptr, n: int, out: ptr<IntNode>, b: ptr<IBlock>, p: int) -> ptr<IntNode> {
+    var o = out;
+    var ns = blk_nsucc(b);
+    var k = 0;
+    while (k < ns) {
+        var s = blk_succ(b, k);
+        var si = nl_idx(f, s);
+        if (si >= 0) {
+            var didx = p * n + si;
+            var dval = dom[didx];
+            if (dval == 1) { o = IntNode(p * n + si, o); }
+        }
+        k = k + 1;
+    }
+    return o;
+}
+
+// back edges as IntNode entries encoding v = latch * n + header
+fn nl_back_edges(f: ptr<IFn>, dom: ptr, n: int) -> ptr<IntNode> {
+    var dummy = IntNode(0, null);
+    var out = dummy.next;
+    var b = f.blocks;
+    var p = 0;
+    while (b != null) {
+        out = nl_block_edges(f, dom, n, out, b, p);
+        b = b.next;
+        p = p + 1;
+    }
+    return out;
+}
+
+// find the loop with the given header, or null
+fn nl_find(head: ptr<Loop>, h: ptr<IBlock>) -> ptr<Loop> {
+    var lp = head;
+    while (lp != null) {
+        if (lp.header == h) { return lp; }
+        lp = lp.next;
+    }
+    return null;
+}
+
+// push the predecessors of block index bi onto the worklist (never the
+// header: loop collection must not pass through it)
+fn nl_push_preds(f: ptr<IFn>, work: ptr<IntNode>, hi: int, bi: int) -> ptr<IntNode> {
+    var w = work;
+    var pr = nl_preds(f, bi);
+    while (pr != null) {
+        if (pr.v != hi) { w = IntNode(pr.v, w); }
+        pr = pr.next;
+    }
+    return w;
+}
+
+// collect every block that can reach the latch without passing through the
+// header (worklist over predecessors); header itself excluded (it is always
+// a member). Returns the extended blocks list.
+fn nl_collect(f: ptr<IFn>, hi: int, latch: int, blocks: ptr<IntNode>) -> ptr<IntNode> {
+    var seen = new Arr(f.nblocks);
+    var i = 0;
+    while (i < f.nblocks) { seen[i] = 0; i = i + 1; }
+    var out = blocks;
+    var work = IntNode(latch, null);
+    while (work != null) {
+        var bi = work.v;
+        work = work.next;
+        var is_hdr = 0;
+        if (bi == hi) { is_hdr = 1; }
+        if (is_hdr == 0) {
+            var sv = seen[bi];
+            if (sv == 0) {
+                seen[bi] = 1;
+                out = IntNode(nl_blk_at(f, bi).id, out);
+                work = nl_push_preds(f, work, hi, bi);
+            }
+        }
+    }
+    return out;
+}
+
+// retarget every branch to `old` in this block to `neu`
+fn nl_retarget(blk: ptr<IBlock>, old: ptr<IBlock>, neu: ptr<IBlock>) {
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IBr(cc, tt, ee) => {
+                var nt = tt;
+                var ne = ee;
+                if (nt == old) { nt = neu; }
+                if (cc >= 0) {
+                    if (ne == old) { ne = neu; }
+                }
+                n.i = IBr(cc, nt, ne);
+            }
+            _ => {}
+        }
+        n = n.next;
+    }
+}
+
+// insert blk into the block list immediately before `before`; returns the
+// new list head (blk itself when `before` was the head)
+fn nl_insert_before(f: ptr<IFn>, before: ptr<IBlock>, blk: ptr<IBlock>) -> ptr<IBlock> {
+    var b = f.blocks;
+    var first = 1;
+    var prev = b;
+    while (b != null) {
+        if (b == before) { break; }
+        prev = b;
+        first = 0;
+        b = b.next;
+    }
+    if (b != before) { return f.blocks; }
+    if (first == 1) {
+        blk.next = f.blocks;
+        return blk;
+    }
+    blk.next = prev.next;
+    prev.next = blk;
+    return f.blocks;
+}
+
+// fresh unique block id for this function
+fn nl_fresh_id(f: ptr<IFn>) -> int {
+    var max = 0;
+    var b = f.blocks;
+    while (b != null) {
+        if (b.id > max) { max = b.id; }
+        b = b.next;
+    }
+    return max + 1;
+}
+
+// count incoming edges to the loop header from outside the loop
+fn nl_outside_preds(f: ptr<IFn>, lp: ptr<Loop>, hi: int) -> int {
+    var outside = 0;
+    var pr = nl_preds(f, hi);
+    while (pr != null) {
+        var pb = nl_blk_at(f, pr.v);
+        if (is_block_in_loop(lp, pb.id) == 0) { outside = outside + 1; }
+        pr = pr.next;
+    }
+    return outside;
+}
+
+// create the loop's preheader: a fresh block inserted before the header;
+// all incoming edges from outside the loop are retargeted to it. Returns the
+// updated loop (preheader may stay null when the header has no outside
+// predecessors and is not the entry).
+fn nl_preheader(f: ptr<IFn>, lp: ptr<Loop>) -> ptr<Loop> {
+    var h = lp.header;
+    if (h == null) { return lp; }
+    var hi = nl_idx(f, h);
+    var outside = nl_outside_preds(f, lp, hi);
+    var is_entry = 0;
+    if (h == f.blocks) { is_entry = 1; }
+    if (outside == 0) {
+        if (is_entry == 0) { return lp; }
+    }
+    var pre = IBlock(nl_fresh_id(f), null, null);
+    var cb = f.blocks;
+    while (cb != null) {
+        if (is_block_in_loop(lp, cb.id) == 0) {
+            nl_retarget(cb, h, pre);
+        }
+        cb = cb.next;
+    }
+    pre.insts = INode(IBr(-1, h, h), null);
+    f.blocks = nl_insert_before(f, h, pre);
+    f.nblocks = f.nblocks + 1;
+    lp.preheader = pre;
+    return lp;
+}
+
+// full loop analysis: dominators, back edges, natural loops, preheaders.
+// Returns null when there are no loops or the CFG is not closed.
+fn nl_analyze(f: ptr<IFn>) -> ptr<Loop> {
+    var n = f.nblocks;
+    if (n == 0) { return null; }
+    if (nl_closed(f) == 0) { return null; }
+    var dom = nl_dom(f);
+    // FZ-OPT-002: null dom = the dominator fixpoint did not converge (safety
+    // net hit). Abandon loop analysis for this function rather than feeding
+    // a partial dominator matrix into back-edge detection — a partial result
+    // would over-report back edges and fabricate false loops (wrong code).
+    if (dom == null) { return null; }
+    var bes = nl_back_edges(f, dom, n);
+    if (bes == null) { return null; }
+    var head = Loop(null, null, null, null);
+    var be = bes;
+    while (be != null) {
+        var enc = be.v;
+        var latch = enc / n;
+        var hi = enc - latch * n;
+        var hb = nl_blk_at(f, hi);
+        var lp = nl_find(head, hb);
+        if (lp == null) {
+            lp = Loop(hb, IntNode(hb.id, null), null, head);
+            head = lp;
+        }
+        lp.blocks = nl_collect(f, hi, latch, lp.blocks);
+        be = be.next;
+    }
+    var lp2 = head;
+    while (lp2 != null) {
+        lp2 = nl_preheader(f, lp2);
+        lp2 = lp2.next;
+    }
+    return head;
+}

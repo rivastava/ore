@@ -1,0 +1,37 @@
+fn main() -> int {
+    // basic modulo
+    print(17 % 5);
+    print(100 % 7);
+    print(7 % 7);
+    print(1 % 7);
+    print(7 % 1);
+    print(42 % 6);
+    // negative operands: truncation toward zero
+    print(-17 % 5);
+    print(17 % -5);
+    print(-17 % -5);
+    print(-7 % 2);
+    print(7 % -2);
+    // x % y == x - (x/y)*y identity
+    var x = 12345;
+    var y = 67;
+    print(x % y);
+    print(x - (x / y) * y);
+    var xn = -12345;
+    print(xn % y);
+    print(xn - (xn / y) * y);
+    // modulo in loops
+    var s = 0;
+    var i = 0;
+    while (i < 100) { s = s + i % 9; i = i + 1; }
+    print(s);
+    // large values
+    print(9223372036854775807 % 1000000);
+    var big = -9223372036854775807 - 1;
+    print(big % 5);
+    print(big % -5);
+    // precedence: % binds like * and /
+    print(10 + 3 % 4 * 2);
+    print(20 - 100 % 7 * 2);
+    return 0;
+}

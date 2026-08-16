@@ -1,0 +1,9 @@
+fn triple(x: int) -> int { return x * 3; }
+fn half(x: int) -> int { return x / 2; }
+
+fn main() -> int {
+    var a = triple(7);
+    var b = half(10);
+    var c = triple(half(20));
+    return a + b + c;
+}

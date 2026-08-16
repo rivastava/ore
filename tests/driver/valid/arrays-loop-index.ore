@@ -1,0 +1,16 @@
+fn main() -> int {
+    var a = new Arr(4);
+    var i = 0;
+    while (i < 4) {
+        a[i] = i * i;
+        i = i + 1;
+    }
+    var j = 3;
+    var acc = 0;
+    while (j >= 0) {
+        acc = acc + a[j];
+        j = j - 1;
+    }
+    print(acc);
+    return 0;
+}

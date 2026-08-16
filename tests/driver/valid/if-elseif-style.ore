@@ -1,0 +1,7 @@
+fn grade(n: int) -> int {
+    if (n >= 90) { return 1; }
+    if (n >= 80) { return 2; }
+    if (n >= 70) { return 3; }
+    return 4;
+}
+fn main() -> int { return grade(85); }

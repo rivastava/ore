@@ -1,0 +1,8 @@
+extern fn strcmp(a: str, b: str) -> int;
+
+fn main() -> int {
+    if (strcmp("a", "b") < 0) {
+        return 1;
+    }
+    return 0;
+}

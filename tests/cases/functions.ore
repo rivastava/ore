@@ -1,0 +1,30 @@
+fn add3(a: int, b: int, c: int) -> int {
+    return a + b + c;
+}
+fn combine(x: int) -> int {
+    return add3(x, x * 2, x * 3);
+}
+fn mix(f: float, i: int) -> float {
+    return f * float(i) + 1.5;
+}
+fn choose(n: int) -> int {
+    if (n > 0) {
+        if (n > 10) {
+            return 100;
+        }
+        return 50;
+    }
+    return -50;
+}
+fn main() -> int {
+    print(combine(5));
+    print(choose(20));
+    print(choose(5));
+    print(choose(-3));
+    print(mix(2.0, 3));
+    print(identity(42));
+    return 0;
+}
+fn identity(x: int) -> int {
+    return x;
+}

@@ -1,0 +1,26 @@
+fn helper(x: int) -> int {
+    return x * 3;
+}
+
+fn square(n: int) -> int {
+    return helper(n) + helper(n);
+}
+
+fn main() -> int {
+    var sum = 0;
+    var i = 0;
+    while (i < 1000) {
+        sum = sum + square(i % 7);
+        i = i + 1;
+    }
+    print(sum);
+    // deep call chain through inlinable functions
+    var acc = 0;
+    i = 0;
+    while (i < 500) {
+        acc = acc + square(helper(i % 5));
+        i = i + 1;
+    }
+    print(acc);
+    return 0;
+}

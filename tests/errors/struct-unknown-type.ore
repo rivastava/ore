@@ -1,0 +1,4 @@
+fn main() -> int {
+    var p = Q(1, 2);
+    return 0;
+}

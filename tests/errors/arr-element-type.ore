@@ -1,0 +1,4 @@
+fn main() -> int {
+    let a = [1, "mixed", 3];
+    return 0;
+}

@@ -1,0 +1,15 @@
+// iv-dead-unread: `i` is only ever incremented and never read (the loop
+// condition runs on s). iv_pass must eliminate the whole update chain
+// without changing the output.
+fn main() -> int {
+    var i = 0;
+    var s = 0;
+    var sum = 0;
+    while (s < 20) {
+        sum = sum + s;
+        i = i + 1;
+        s = s + 1;
+    }
+    print(sum);
+    return 0;
+}

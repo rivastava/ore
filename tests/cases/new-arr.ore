@@ -1,0 +1,20 @@
+fn main() -> int {
+    var a = new Arr(10);
+    var i = 0;
+    while (i < 10) {
+        a[i] = i * 7;
+        i = i + 1;
+    }
+    var sum = 0;
+    i = 0;
+    while (i < 10) {
+        sum = sum + a[i];
+        i = i + 1;
+    }
+    print(sum);
+    print(a[3]);
+    a[5] = -42;
+    print(a[5]);
+    print(a[0]);
+    return 0;
+}

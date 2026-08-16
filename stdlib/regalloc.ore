@@ -1,0 +1,753 @@
+// regalloc.ore — ORE-written linear-scan register allocator for the typed IR.
+// Include AFTER ir.ore (IFn/IBlock/Inst + queries, arr_grow) and front.ore.
+//
+// PORT of the Rust reference src/regalloc.rs:
+//  - linear program points: block_start[bi] = cumulative instruction counts
+//    in block-LIST order (block ids are irrelevant; list positions are
+//    implicit in every walk).
+//  - intervals: per vreg (start, end) = min def point / max use point;
+//    params start at 0; live-in extends start down to the block start;
+//    live-out extends end up to the block end. Wrap-around (start > end:
+//    a loop-carried value whose def comes after its use in linear order)
+//    splits into (start, total, crossing) and (0, end, crossing) —
+//    src/regalloc.rs:318-331.
+//  - liveness: backward fixpoint per block, in = uses U (out \ defs); a
+//    use counts as use-before-def only when not defined by an EARLIER inst
+//    of the same block (the 0e98b68 bug class). Successors come from the
+//    terminator (IBr: 1 or 2 explicit targets, IRet: none) plus the
+//    defensive list-order fallthrough for non-terminator tails (ir.ore's
+//    blk_nsucc returns 0 there; the verifier models such tails as falling
+//    through to the list successor).
+//  - call-crossing: call-like = ICall, IPrint, IAlloc. A vreg is crossing
+//    iff it is live at a call-like point on some path. Computed with a
+//    forward walk seeded by live-in (catches loop-carried values whose def
+//    comes after their use in linear order — invisible to a backward-only
+//    walk) plus a backward walk seeded by live-out — src/regalloc.rs:260-310.
+//  - pools: caller-saved x9..x15 (regs 0..6), callee-saved x19..x28
+//    (regs 7..16). Crossing vregs may ONLY get callee-saved or a spill;
+//    non-crossing prefer caller-saved then callee-saved.
+//  - linear scan: intervals sorted by (start, vreg); active set = linked
+//    list of (vreg, end, reg); expired when end < start. When the pool is
+//    exhausted, evict the active interval with the FURTHEST NEXT USE
+//    (per-vreg descending use-point chains) unless the newcomer's own next
+//    use is further; crossing newcomers may only evict callee-saved
+//    holders (regalloc.rs:526-556). No eviction possible -> spill:
+//    locs[v] = spill slot number, nspills++.
+//  - params are ordinary vregs (v1: no precoloring) — a future register
+//    emitter moves x0-x7 into the chosen locations in the prologue.
+//  - determinism: every walk is list-order/array-index order; the
+//    insertion-sorted interval list is stable. Identical input IR produces
+//    byte-identical allocations (required for the fixed-point goal).
+//
+// Location encoding written into f.locs (see ir.ore for the contract):
+//   f.locs[v] >= 0  -> spill slot number
+//   f.locs[v] <  0  -> physical register (-f.locs[v]) - 1
+//
+// Interface: fn ra_allocate(f: ptr<IFn>) -> int — 0 on success, 1 on the
+// internal crossing-guard violation (a compile-time guard for the
+// historical call-clobber bug class).
+
+struct PMap {
+    id: int,
+    pos: int,
+    next: ptr<PMap>,
+}
+
+struct RInt {
+    v: int,
+    s: int,
+    e: int,
+    x: int,
+    next: ptr<RInt>,
+}
+
+struct RAct {
+    v: int,
+    e: int,
+    r: int,
+    next: ptr<RAct>,
+}
+
+struct RNode {
+    n: ptr<INode>,
+    next: ptr<RNode>,
+}
+
+struct UpCtx {
+    head: ptr,  // Arr(nv): index of the LAST use-point node per vreg (-1 none)
+    upv: ptr,   // Arr: the point's vreg
+    upt: ptr,   // Arr: the point's linear position
+    upn: ptr,   // Arr: next node index in that vreg's chain
+    cap: int,
+    n: int,
+}
+
+// is the inst call-like (its point splits live ranges into "crossing")?
+fn ra_calllike(i: Inst) -> int {
+    var tag = -1;
+    match (i) {
+        ICall(_, _, _) => { tag = 1; }
+        IPrint(_, _) => { tag = 1; }
+        IAlloc(_, _) => { tag = 1; }
+        _ => { tag = 0; }
+    }
+    return tag;
+}
+
+// fill ninsts[bi] (inst count, list order) and bstart[bi] (cumulative
+// start point); returns the total instruction count.
+fn ra_block_meta(f: ptr<IFn>, ninsts: ptr, bstart: ptr) -> int {
+    var total = 0;
+    var b = f.blocks;
+    var bi = 0;
+    while (b != null) {
+        var cnt = 0;
+        var n = b.insts;
+        while (n != null) {
+            cnt = cnt + 1;
+            n = n.next;
+        }
+        ninsts[bi] = cnt;
+        bstart[bi] = total;
+        total = total + cnt;
+        bi = bi + 1;
+        b = b.next;
+    }
+    return total;
+}
+
+// block id -> list position
+fn ra_pos_map(f: ptr<IFn>) -> ptr<PMap> {
+    var m = null;
+    var b = f.blocks;
+    var bi = 0;
+    while (b != null) {
+        m = PMap(b.id, bi, m);
+        bi = bi + 1;
+        b = b.next;
+    }
+    return m;
+}
+
+fn ra_find_pos(m: ptr<PMap>, id: int) -> int {
+    var p = m;
+    while (p != null) {
+        if (p.id == id) { return p.pos; }
+        p = p.next;
+    }
+    return -1;
+}
+
+struct SInfo {
+    ns: int,
+    s0: int,
+    s1: int,
+}
+
+// successors of one block: 1 (IBr c<0), 2 (IBr c>=0), 0 (IRet), or the
+// defensive fallthrough to the list successor for non-terminator tails.
+// NOTE: no `if` inside the match arm — the stage0 miscompiles nested
+// branch bodies inside match arms (scratch-slot collision bug class).
+fn ra_succ_of(b: ptr<IBlock>, m: ptr<PMap>, nblk: int, bi: int) -> SInfo {
+    var t = blk_last(b);
+    var tag = -1;
+    match (t) {
+        IBr(_, _, _) => { tag = 0; }
+        IRet(_) => { tag = 1; }
+        _ => { tag = 99; }
+    }
+    if (tag == 1) { return SInfo(0, -1, -1); }
+    if (tag == 99) {
+        if (bi + 1 < nblk) { return SInfo(1, bi + 1, -1); }
+        return SInfo(0, -1, -1);
+    }
+    var c = 0;
+    var p0 = -1;
+    var p1 = -1;
+    match (t) {
+        IBr(cc, tt, ee) => {
+            c = cc;
+            p0 = ra_find_pos(m, tt.id);
+            p1 = ra_find_pos(m, ee.id);
+        }
+        _ => {}
+    }
+    if (c < 0) { return SInfo(1, p0, -1); }
+    return SInfo(2, p0, p1);
+}
+
+// succ[bi*3+0] = successor count, [bi*3+1] = s0, [bi*3+2] = s1 (list
+// positions).
+fn ra_succs(f: ptr<IFn>, m: ptr<PMap>, nblk: int) -> ptr {
+    var succ = new Arr(nblk * 3);
+    var b = f.blocks;
+    var bi = 0;
+    while (b != null) {
+        var si = ra_succ_of(b, m, nblk, bi);
+        succ[bi * 3] = si.ns;
+        succ[bi * 3 + 1] = si.s0;
+        succ[bi * 3 + 2] = si.s1;
+        bi = bi + 1;
+        b = b.next;
+    }
+    return succ;
+}
+
+// per-block use-before-def sets (buse) and def sets (bdef), flat at
+// [bi*nv+v]. Params are defined at the entry block's point 0.
+fn ra_busedefs(f: ptr<IFn>, buse: ptr, bdef: ptr, nv: int) {
+    var b = f.blocks;
+    var bi = 0;
+    while (b != null) {
+        var defined = new Arr(nv);
+        var d0 = 0;
+        while (d0 < nv) {
+            defined[d0] = 0;
+            d0 = d0 + 1;
+        }
+        if (bi == 0) {
+            var q = 0;
+            while (q < f.nparams) {
+                defined[q] = 1;
+                bdef[q] = 1;
+                q = q + 1;
+            }
+        }
+        var n = b.insts;
+        while (n != null) {
+            var nu = inst_nuses(n.i);
+            var k = 0;
+            while (k < nu) {
+                var u = inst_use(n.i, k);
+                if (u >= 0) {
+                    if (defined[u] == 0) { buse[bi * nv + u] = 1; }
+                }
+                k = k + 1;
+            }
+            var d = inst_def(n.i);
+            if (d >= 0) {
+                defined[d] = 1;
+                bdef[bi * nv + d] = 1;
+            }
+            n = n.next;
+        }
+        bi = bi + 1;
+        b = b.next;
+    }
+}
+
+// backward fixpoint: in = uses U (out \ defs), blocks visited in reverse
+// list order until nothing changes.
+fn ra_liveness(succ: ptr, buse: ptr, bdef: ptr, livein: ptr, liveout: ptr, nblk: int, nv: int) {
+    var changed = 1;
+    while (changed == 1) {
+        changed = 0;
+        var bi = nblk - 1;
+        while (bi >= 0) {
+            var v = 0;
+            while (v < nv) {
+                var out = 0;
+                var ns = succ[bi * 3];
+                if (ns >= 1) {
+                    var sp = succ[bi * 3 + 1];
+                    if (sp >= 0) {
+                        if (livein[sp * nv + v] == 1) { out = 1; }
+                    }
+                }
+                if (ns >= 2) {
+                    var sp2 = succ[bi * 3 + 2];
+                    if (sp2 >= 0) {
+                        if (livein[sp2 * nv + v] == 1) { out = 1; }
+                    }
+                }
+                var inn = 0;
+                if (buse[bi * nv + v] == 1) { inn = 1; }
+                if (out == 1) {
+                    if (bdef[bi * nv + v] == 0) { inn = 1; }
+                }
+                if (inn != livein[bi * nv + v]) {
+                    livein[bi * nv + v] = inn;
+                    changed = 1;
+                }
+                if (out != liveout[bi * nv + v]) {
+                    liveout[bi * nv + v] = out;
+                    changed = 1;
+                }
+                v = v + 1;
+            }
+            bi = bi - 1;
+        }
+    }
+}
+
+// call-crossing: forward walk seeded by live-in (a call's own args are
+// inserted into live BEFORE the check, exactly like regalloc.rs:266-282),
+// then backward walk seeded by live-out (regalloc.rs:284-310). No MkBox /
+// MkClosure operand special-case: those insts do not exist in this IR.
+fn ra_crossing(f: ptr<IFn>, livein: ptr, liveout: ptr, crosses: ptr, nv: int) {
+    var b = f.blocks;
+    var bi = 0;
+    while (b != null) {
+        var live = new Arr(nv);
+        var w = 0;
+        while (w < nv) {
+            live[w] = livein[bi * nv + w];
+            w = w + 1;
+        }
+        var n = b.insts;
+        while (n != null) {
+            var nu = inst_nuses(n.i);
+            var k = 0;
+            while (k < nu) {
+                var u = inst_use(n.i, k);
+                if (u >= 0) { live[u] = 1; }
+                k = k + 1;
+            }
+            var cl = ra_calllike(n.i);
+            if (cl == 1) { ra_mark(live, crosses, nv); }
+            var d = inst_def(n.i);
+            if (d >= 0) { live[d] = 0; }
+            n = n.next;
+        }
+        bi = bi + 1;
+        b = b.next;
+    }
+    b = f.blocks;
+    bi = 0;
+    while (b != null) {
+        var live2 = new Arr(nv);
+        var w3 = 0;
+        while (w3 < nv) {
+            live2[w3] = liveout[bi * nv + w3];
+            w3 = w3 + 1;
+        }
+        // reversed inst chain via a dummy head (field access needs the
+        // typed node; a null-typed var loses its element type)
+        var dummy = RNode(null, null);
+        var mn = b.insts;
+        while (mn != null) {
+            dummy.next = RNode(mn, dummy.next);
+            mn = mn.next;
+        }
+        var rn = dummy.next;
+        while (rn != null) {
+            var cl2 = ra_calllike(rn.n.i);
+            if (cl2 == 1) { ra_mark(live2, crosses, nv); }
+            var nu2 = inst_nuses(rn.n.i);
+            var k2 = 0;
+            while (k2 < nu2) {
+                var u2 = inst_use(rn.n.i, k2);
+                if (u2 >= 0) { live2[u2] = 1; }
+                k2 = k2 + 1;
+            }
+            var d2 = inst_def(rn.n.i);
+            if (d2 >= 0) { live2[d2] = 0; }
+            rn = rn.next;
+        }
+        bi = bi + 1;
+        b = b.next;
+    }
+}
+
+// mark every live vreg in the live bitmap as crossing
+fn ra_mark(live: ptr, crosses: ptr, nv: int) {
+    var w = 0;
+    while (w < nv) {
+        if (live[w] == 1) { crosses[w] = 1; }
+        w = w + 1;
+    }
+}
+
+// per-vreg (start, end): defs/uses min/max over the linear points, params
+// at 0, live-in extends start to the block start, live-out extends end to
+// the block end.
+fn ra_ranges(f: ptr<IFn>, starts: ptr, ends: ptr, livein: ptr, liveout: ptr, nv: int, bstart: ptr, ninsts: ptr) {
+    var v0 = 0;
+    while (v0 < nv) {
+        starts[v0] = -1;
+        ends[v0] = -1;
+        v0 = v0 + 1;
+    }
+    var q = 0;
+    while (q < f.nparams) {
+        starts[q] = 0;
+        ends[q] = 0;
+        q = q + 1;
+    }
+    var b = f.blocks;
+    var bi = 0;
+    while (b != null) {
+        var p = bstart[bi];
+        var n = b.insts;
+        while (n != null) {
+            var d = inst_def(n.i);
+            if (d >= 0) {
+                if (starts[d] < 0) { starts[d] = p; }
+                ends[d] = p;
+            }
+            var nu = inst_nuses(n.i);
+            var k = 0;
+            while (k < nu) {
+                var u = inst_use(n.i, k);
+                if (u >= 0) {
+                    if (starts[u] < 0) { starts[u] = p; }
+                    ends[u] = p;
+                }
+                k = k + 1;
+            }
+            p = p + 1;
+            n = n.next;
+        }
+        bi = bi + 1;
+        b = b.next;
+    }
+    bi = 0;
+    b = f.blocks;
+    while (b != null) {
+        var bs = bstart[bi];
+        var be = bs + ninsts[bi];
+        var v = 0;
+        while (v < nv) {
+            if (livein[bi * nv + v] == 1) {
+                if (bs < starts[v]) { starts[v] = bs; }
+            }
+            if (liveout[bi * nv + v] == 1) {
+                if (ends[v] < be) { ends[v] = be; }
+            }
+            v = v + 1;
+        }
+        bi = bi + 1;
+        b = b.next;
+    }
+}
+
+// insert interval x into the list, sorted by (start, vreg) ascending;
+// stable for equal keys (insertion order preserved).
+fn ra_ins(head: ptr<RInt>, x: ptr<RInt>) -> ptr<RInt> {
+    var p = head;
+    var prev = RInt(0, 0, 0, 0, null);
+    var first = 1;
+    while (p != null) {
+        var stop = 0;
+        if (x.s < p.s) { stop = 1; }
+        if (x.s == p.s) {
+            if (x.v < p.v) { stop = 1; }
+        }
+        if (stop == 1) { break; }
+        prev = p;
+        first = 0;
+        p = p.next;
+    }
+    x.next = p;
+    if (first == 1) { return x; }
+    prev.next = x;
+    return head;
+}
+
+// build the sorted interval list. Wrap-around (start > end) splits into
+// (s, total, crossing) and (0, e, crossing) and marks the vreg crossing
+// (regalloc.rs:318-331). Vregs with no def/use get (0, 0, non-crossing)
+// so every vreg still receives a location.
+//
+// Crossing vregs span the block-boundary discontinuity, so BOTH split
+// segments are tagged crossing and, in ra_scan, restricted to spill slots
+// or callee-saved registers (x19..x28); the head segment (0, e) can never
+// be placed in a caller-saved register. ra_verify re-checks the invariant
+// at the end of allocation. This ordering is what makes the wrap-around
+// split safe; revisit if liveness order or the block layout changes.
+fn ra_intervals(starts: ptr, ends: ptr, crosses: ptr, nv: int, total: int) -> ptr<RInt> {
+    var list = null;
+    var v = 0;
+    while (v < nv) {
+        var s = starts[v];
+        var e = ends[v];
+        if (s < 0) {
+            s = 0;
+            e = 0;
+        }
+        if (s > e) {
+            crosses[v] = 1;
+            list = ra_ins(list, RInt(v, s, total, 1, null));
+            list = ra_ins(list, RInt(v, 0, e, 1, null));
+        } else {
+            list = ra_ins(list, RInt(v, s, e, crosses[v], null));
+        }
+        v = v + 1;
+    }
+    return list;
+}
+
+fn up_new(nv: int) -> ptr<UpCtx> {
+    var c = UpCtx(new Arr(nv), new Arr(16), new Arr(16), new Arr(16), 16, 0);
+    ra_fill_head(c.head, nv);
+    return c;
+}
+
+// initialize the per-vreg chain heads to "no uses" (-1). NOTE: the array
+// travels as a bare `ptr` — the ORE backends miscompile x.field[i] writes
+// inside loops (stale-temp base), so field-indexed arrays are always
+// hoisted into plain locals first.
+fn ra_fill_head(head: ptr, nv: int) {
+    var i = 0;
+    while (i < nv) {
+        head[i] = -1;
+        i = i + 1;
+    }
+}
+
+// record one use of vreg v at point p; chains run from the LAST use down
+// to the first (points are appended in ascending scan order).
+fn up_add(c: ptr<UpCtx>, v: int, p: int) {
+    var upv = c.upv;
+    var upt = c.upt;
+    var upn = c.upn;
+    var head = c.head;
+    var n = c.n;
+    var cap = c.cap;
+    if (n >= cap) {
+        var nc = cap * 2;
+        if (nc < 16) { nc = 16; }
+        upv = arr_grow(upv, cap, nc);
+        upt = arr_grow(upt, cap, nc);
+        upn = arr_grow(upn, cap, nc);
+        cap = nc;
+    }
+    upv[n] = v;
+    upt[n] = p;
+    upn[n] = head[v];
+    head[v] = n;
+    c.upv = upv;
+    c.upt = upt;
+    c.upn = upn;
+    c.head = head;
+    c.cap = cap;
+    c.n = n + 1;
+}
+
+// the first use point of v at or after s (or a huge sentinel when none).
+fn up_next_use(c: ptr<UpCtx>, v: int, s: int) -> int {
+    var head = c.head;
+    var upt = c.upt;
+    var upn = c.upn;
+    var best = 2000000000;
+    var i = head[v];
+    while (i >= 0) {
+        if (upt[i] < s) { break; }
+        best = upt[i];
+        i = upn[i];
+    }
+    return best;
+}
+
+// collect every vreg use point across the function, in linear order
+fn ra_fill_up(f: ptr<IFn>, up: ptr<UpCtx>) {
+    var b = f.blocks;
+    var p = 0;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            var nu = inst_nuses(n.i);
+            var k = 0;
+            while (k < nu) {
+                var u = inst_use(n.i, k);
+                if (u >= 0) { up_add(up, u, p); }
+                k = k + 1;
+            }
+            p = p + 1;
+            n = n.next;
+        }
+        b = b.next;
+    }
+}
+
+fn ra_used(active: ptr<RAct>, r: int) -> int {
+    var a = active;
+    while (a != null) {
+        if (a.r == r) { return 1; }
+        a = a.next;
+    }
+    return 0;
+}
+
+// drop active intervals ending strictly before point s
+fn ra_expire(active: ptr<RAct>, s: int) -> ptr<RAct> {
+    var keep = null;
+    var a = active;
+    while (a != null) {
+        if (a.e >= s) { keep = RAct(a.v, a.e, a.r, keep); }
+        a = a.next;
+    }
+    return keep;
+}
+
+fn ra_remove(head: ptr<RAct>, victim: ptr<RAct>) -> ptr<RAct> {
+    var p = head;
+    var prev = RAct(0, 0, 0, null);
+    var first = 1;
+    while (p != null) {
+        if (p == victim) {
+            if (first == 1) { return p.next; }
+            prev.next = p.next;
+            return head;
+        }
+        prev = p;
+        first = 0;
+        p = p.next;
+    }
+    return head;
+}
+
+// first free register in [lo, hi] of the active set; -1 when exhausted
+fn ra_pick(active: ptr<RAct>, lo: int, hi: int) -> int {
+    var r = lo;
+    while (r <= hi) {
+        if (ra_used(active, r) == 0) { return r; }
+        r = r + 1;
+    }
+    return -1;
+}
+
+// linear scan over the sorted intervals; writes f.locs / f.nspills.
+// `active` is a dummy-headed linked list of (vreg, end, reg). The locs
+// array travels as a bare local (see up_add's note on field-index writes).
+fn ra_scan(f: ptr<IFn>, list: ptr<RInt>, up: ptr<UpCtx>) {
+    var locs = f.locs;
+    var nspills = f.nspills;
+    var active = RAct(0, 0, 0, null);
+    var cur = list;
+    while (cur != null) {
+        var v = cur.v;
+        var s = cur.s;
+        var e = cur.e;
+        var x = cur.x;
+        active.next = ra_expire(active.next, s);
+        var lo = 0;
+        var hi = 6;
+        if (x == 1) {
+            lo = 7;
+            hi = 16;
+        }
+        var chosen = ra_pick(active.next, lo, hi);
+        var alt = -1;
+        if (x == 0) { alt = ra_pick(active.next, 7, 16); }
+        if (chosen < 0) { chosen = alt; }
+        if (chosen < 0) {
+            // eviction: furthest-next-use victim; crossing newcomers may
+            // only take callee-saved registers
+            var nnext = up_next_use(up, v, s);
+            var victim = RAct(0, 0, 0, null);
+            var vhit = 0;
+            var vnext = 0;
+            var a = active.next;
+            while (a != null) {
+                var an = up_next_use(up, a.v, s);
+                var ok = 1;
+                if (x == 1) {
+                    if (a.r < 7) { ok = 0; }
+                }
+                if (ok == 1) {
+                    if (an > vnext) {
+                        vnext = an;
+                        victim = a;
+                        vhit = 1;
+                    }
+                }
+                a = a.next;
+            }
+            var doevict = 0;
+            if (vhit == 1) {
+                if (vnext > nnext) { doevict = 1; }
+            }
+            if (doevict == 1) {
+                chosen = victim.r;
+                active.next = ra_remove(active.next, victim);
+                locs[victim.v] = nspills;
+                nspills = nspills + 1;
+            }
+        }
+        if (chosen >= 0) {
+            locs[v] = 0 - (chosen + 1);
+            active.next = RAct(v, e, chosen, active.next);
+        } else {
+            locs[v] = nspills;
+            nspills = nspills + 1;
+        }
+        cur = cur.next;
+    }
+    f.nspills = nspills;
+}
+
+// compile-time guard for the historical call-clobber bug class: every
+// crossing vreg must end up in a spill slot or a callee-saved register
+// (x19..x28 => locs -17..-8).
+fn ra_verify(f: ptr<IFn>, crosses: ptr, nv: int) -> int {
+    var locs = f.locs;
+    var v = 0;
+    while (v < nv) {
+        if (crosses[v] == 1) {
+            var lv = locs[v];
+            var ok = 0;
+            if (lv >= 0) { ok = 1; }
+            if (lv <= -8) {
+                if (lv >= -17) { ok = 1; }
+            }
+            if (ok == 0) {
+                print("RA-INTERNAL: crossing vreg in caller-saved\n");
+                return 1;
+            }
+        }
+        v = v + 1;
+    }
+    return 0;
+}
+
+// run allocation on one function; 0 on success
+fn ra_allocate(f: ptr<IFn>) -> int {
+    var nv = f.nvregs;
+    var nblk = f.nblocks;
+    f.nspills = 0;
+    if (nv == 0) { return 0; }
+    var locs = new Arr(nv);
+    var v0 = 0;
+    while (v0 < nv) {
+        locs[v0] = -100;
+        v0 = v0 + 1;
+    }
+    f.locs = locs;
+    if (nblk == 0) { return 0; }
+    var ninsts = new Arr(nblk);
+    var bstart = new Arr(nblk);
+    var total = ra_block_meta(f, ninsts, bstart);
+    var m = ra_pos_map(f);
+    var succ = ra_succs(f, m, nblk);
+    var nv2 = nv * nblk;
+    var buse = new Arr(nv2);
+    var bdef = new Arr(nv2);
+    var livein = new Arr(nv2);
+    var liveout = new Arr(nv2);
+    var z = 0;
+    while (z < nv2) {
+        buse[z] = 0;
+        bdef[z] = 0;
+        livein[z] = 0;
+        liveout[z] = 0;
+        z = z + 1;
+    }
+    ra_busedefs(f, buse, bdef, nv);
+    ra_liveness(succ, buse, bdef, livein, liveout, nblk, nv);
+    var crosses = new Arr(nv);
+    var c0 = 0;
+    while (c0 < nv) {
+        crosses[c0] = 0;
+        c0 = c0 + 1;
+    }
+    ra_crossing(f, livein, liveout, crosses, nv);
+    var starts = new Arr(nv);
+    var ends = new Arr(nv);
+    ra_ranges(f, starts, ends, livein, liveout, nv, bstart, ninsts);
+    var up = up_new(nv);
+    ra_fill_up(f, up);
+    var list = ra_intervals(starts, ends, crosses, nv, total);
+    ra_scan(f, list, up);
+    return ra_verify(f, crosses, nv);
+}

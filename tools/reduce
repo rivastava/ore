@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""ore automatic source reducer (Track B).
+
+Reduces a failing .ore program while preserving the failure class, so the
+compiler bug it triggers survives minimization. The failure predicate is a
+command that returns exit code 0 when the ORIGINAL failure (of the same class)
+is still present in the given program.
+
+Usage:
+    tools/reduce <program.ore> <predicate-command...> [--max-passes N]
+
+The predicate receives the candidate program path as its last argument.
+Example predicate:
+    tools/reduce bug.ore tools/check-class --class backend
+
+Deterministic: no randomness; the same input converges to the same minimum.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def predicate(cmd, path):
+    """Return True if the failure is preserved for `path`."""
+    try:
+        r = subprocess.run(cmd + [path], capture_output=True, text=True, timeout=120)
+        return r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+# ---- structural parsing -----------------------------------------------------
+# Top-level declarations are split on brace depth returning to 0. Function
+# bodies are handled with a real brace tracker so the trailing '}' is never
+# mistaken for a statement.
+
+def split_top(src):
+    """Split source into top-level declaration strings (brace-depth aware)."""
+    out = []
+    cur = []
+    depth = 0
+    started = False
+    for ln in src.split("\n"):
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cur.append(ln)
+        depth += stripped.count("{") - stripped.count("}")
+        started = True
+        if depth <= 0 and started:
+            out.append("\n".join(cur))
+            cur = []
+            started = False
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+def split_functions(top):
+    fns = [d for d in top if d.strip().startswith("fn ")]
+    decls = [d for d in top if not d.strip().startswith("fn ")]
+    return decls, fns
+
+
+def get_main(fns):
+    for f in fns:
+        if f.strip().startswith("fn main"):
+            return f
+    return None
+
+
+def sig_of(fn):
+    return fn.split("\n")[0].strip()
+
+
+def body_of(fn):
+    """Return a list of *statement lines* of a function (no signature, no
+    trailing '}'), with leading whitespace preserved."""
+    lines = fn.split("\n")
+    # first line is the signature; drop it
+    body_lines = lines[1:]
+    # drop the final closing brace (and any empty lines)
+    if body_lines and body_lines[-1].strip() == "}":
+        body_lines = body_lines[:-1]
+    out = []
+    for ln in body_lines:
+        if ln.strip():
+            out.append(ln)
+    return out
+
+
+def mk_fn(sig, body):
+    """Rebuild a function from signature + body statement lines."""
+    inner = "\n".join(body)
+    if inner:
+        return sig + "\n" + inner + "\n}"
+    return sig + "\n    return 0;\n}"
+
+
+def rebuild(decls, fns, main):
+    parts = list(decls)
+    for f in fns:
+        parts.append(f)
+    if main:
+        parts.append(main)
+    return "\n".join(parts) + "\n"
+
+
+def try_write(work, src, name):
+    p = os.path.join(work, name)
+    with open(p, "w") as f:
+        f.write(src)
+    return p
+
+
+class Reducer:
+    def __init__(self, work, cmd):
+        self.work = work
+        self.cmd = cmd
+        self.saved = 0
+        self.total = 0
+        self.prev_len = None
+
+    def keep(self, src, tag=""):
+        """Accept a candidate only if it still fails AND is strictly smaller."""
+        n = len(src)
+        if self.prev_len is not None and n >= self.prev_len:
+            return False
+        self.total += 1
+        if not predicate(self.cmd, try_write(self.work, src, "cand.ore")):
+            return False
+        self.saved += 1
+        self.prev_len = n
+        if self.total % 20 == 0:
+            print(f"  [{self.total} checks, {self.saved} kept] {tag} -> {len(src.split(chr(10)))} lines", flush=True)
+        return True
+
+    # ---- top-level entry ---------------------------------------------------
+    def reduce(self, src):
+        # first pass: try to shrink overall line count monotonically
+        changed = True
+        guard = 0
+        while changed and guard < 60:
+            guard += 1
+            self.prev_len = None
+            changed = False
+            for method in (self.drop_functions, self.drop_decls,
+                           self.remove_body_stmts, self.simplify_if,
+                           self.simplify_expr, self.shrink_loop):
+                before = len(src)
+                src2, ok = method(src)
+                if ok and len(src2) < len(src):
+                    src = src2
+                    changed = True
+                    break
+        return src
+
+    # ---- program level -----------------------------------------------------
+    def drop_functions(self, src):
+        decls, fns = split_functions(split_top(src))
+        main = get_main(fns)
+        if main is None:
+            return src, False
+        others = [f for f in fns if f is not main]
+        for f in list(others):
+            rest = [o for o in others if o is not f]
+            cand = rebuild(decls, rest, main)
+            if self.keep(cand, "drop-fn"):
+                return cand, True
+        return src, False
+
+    def drop_decls(self, src):
+        decls, fns = split_functions(split_top(src))
+        main = get_main(fns)
+        others = [f for f in fns if f is not main]
+        for d in list(decls):
+            rest = [x for x in decls if x is not d]
+            cand = rebuild(rest, others, main)
+            if self.keep(cand, "drop-decl"):
+                return cand, True
+        return src, False
+
+    # ---- function level ----------------------------------------------------
+    def _fns_all(self, src):
+        decls, fns = split_functions(split_top(src))
+        main = get_main(fns)
+        others = [f for f in fns if f is not main]
+        allfns = others + ([main] if main else [])
+        return decls, others, main, allfns
+
+    def _swap(self, src, decls, others, main, allfns, fi, new_fn):
+        """Rebuild with allfns[fi] replaced by new_fn. Returns candidate."""
+        na = list(allfns)
+        na[fi] = new_fn
+        # partition back into others + main
+        new_others = []
+        new_main = main
+        for f in na:
+            if f.strip().startswith("fn main"):
+                new_main = f
+            else:
+                new_others.append(f)
+        return rebuild(decls, new_others, new_main)
+
+    def remove_body_stmts(self, src):
+        decls, others, main, allfns = self._fns_all(src)
+        for fi, f in enumerate(allfns):
+            body = body_of(f)
+            if len(body) <= 1:
+                continue
+            sig = sig_of(f)
+            for i in range(len(body)):
+                new_body = [b for j, b in enumerate(body) if j != i]
+                new_fn = mk_fn(sig, new_body)
+                cand = self._swap(src, decls, others, main, allfns, fi, new_fn)
+                if self.keep(cand, "drop-stmt"):
+                    return cand, True
+        return src, False
+
+    def simplify_if(self, src):
+        decls, others, main, allfns = self._fns_all(src)
+        for fi, f in enumerate(allfns):
+            body = body_of(f)
+            sig = sig_of(f)
+            for i in range(len(body)):
+                s = body[i].strip()
+                if not s.startswith("if ("):
+                    continue
+                # drop the whole if statement (its body may be multi-line)
+                consumed = 1
+                if "{" in s and "}" not in s:
+                    d = 1
+                    while i + consumed < len(body) and d > 0:
+                        l = body[i + consumed]
+                        d += l.count("{") - l.count("}")
+                        consumed += 1
+                new_body = [b for j, b in enumerate(body) if j < i or j >= i + consumed]
+                new_fn = mk_fn(sig, new_body)
+                cand = self._swap(src, decls, others, main, allfns, fi, new_fn)
+                if self.keep(cand, "drop-if"):
+                    return cand, True
+                # replace the if condition with true
+                j = s.index("{")
+                alt = s[:0] + "if (true)" + s[j:]
+                new_body = body[:i] + [alt] + body[i + 1:]
+                new_fn = mk_fn(sig, new_body)
+                cand = self._swap(src, decls, others, main, allfns, fi, new_fn)
+                if self.keep(cand, "if-true"):
+                    return cand, True
+        return src, False
+
+    def shrink_loop(self, src):
+        decls, others, main, allfns = self._fns_all(src)
+        for fi, f in enumerate(allfns):
+            body = body_of(f)
+            sig = sig_of(f)
+            for i in range(len(body)):
+                s = body[i].strip()
+                if s.startswith("while ("):
+                    # drop the whole while loop
+                    consumed = 1
+                    if "{" in s and "}" not in s:
+                        d = 1
+                        while i + consumed < len(body) and d > 0:
+                            l = body[i + consumed]
+                            d += l.count("{") - l.count("}")
+                            consumed += 1
+                    new_body = [b for j, b in enumerate(body) if j < i or j >= i + consumed]
+                    new_fn = mk_fn(sig, new_body)
+                    cand = self._swap(src, decls, others, main, allfns, fi, new_fn)
+                    if self.keep(cand, "drop-loop"):
+                        return cand, True
+        return src, False
+
+    def simplify_expr(self, src):
+        import re
+        decls, others, main, allfns = self._fns_all(src)
+        for fi, f in enumerate(allfns):
+            body = body_of(f)
+            sig = sig_of(f)
+            for i in range(len(body)):
+                s = body[i]
+                m = re.match(r"^(\s*)return\s+.+;$", s)
+                if m:
+                    for repl in ("0", "1", "-1"):
+                        new_line = m.group(1) + "return " + repl + ";"
+                        new_body = body[:i] + [new_line] + body[i + 1:]
+                        new_fn = mk_fn(sig, new_body)
+                        cand = self._swap(src, decls, others, main, allfns, fi, new_fn)
+                        if self.keep(cand, "ret-const"):
+                            return cand, True
+        return src, False
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        sys.exit(2)
+    prog = sys.argv[1]
+    cmd = sys.argv[2:]
+    if "--max-passes" in cmd:
+        i = cmd.index("--max-passes")
+        cmd = cmd[:i] + cmd[i + 2:]
+    src = open(prog).read()
+    if not predicate(cmd, prog):
+        print("reduce: predicate does not fire on the original program", file=sys.stderr)
+        sys.exit(2)
+    work = tempfile.mkdtemp(prefix="ore-reduce.", dir=os.environ.get("TMPDIR", "/tmp"))
+    try:
+        r = Reducer(work, cmd)
+        before = len(src.split("\n"))
+        out = r.reduce(src)
+        lines = out.split("\n")
+        print(f"reduce: {before} lines -> {len(lines)} lines ({r.saved}/{r.total} candidates kept)")
+        dst = os.path.join(os.path.dirname(os.path.abspath(prog)), "minimized.ore")
+        with open(dst, "w") as f:
+            f.write(out)
+        print(f"reduce: wrote {dst}")
+        print(out)
+        sys.exit(0)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

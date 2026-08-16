@@ -1,0 +1,28 @@
+struct Item { name: str, price: float, qty: int, in_stock: bool }
+
+fn total(items: ptr<Item>, n: int) -> float {
+    var sum = 0.0;
+    var i = 0;
+    while (i < n) {
+        var it = items[i];
+        if (it.in_stock) {
+            sum = sum + it.price * float(it.qty);
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> int {
+    var items = [
+        Item("apple", 0.5, 10, true),
+        Item("banana", 0.25, 20, false),
+        Item("cherry", 2.0, 5, true)
+    ];
+    print(total(items, 3));
+    items[2].qty = 3;
+    print(total(items, 3));
+    print(items[1].name);
+    print(items[0].in_stock);
+    return 0;
+}

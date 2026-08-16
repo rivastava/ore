@@ -1,0 +1,7 @@
+fn takes_str(s: str) -> int {
+    return len(s);
+}
+fn main() -> int {
+    print(takes_str(42));
+    return 0;
+}

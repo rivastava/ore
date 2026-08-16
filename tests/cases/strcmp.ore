@@ -1,0 +1,17 @@
+fn main() -> int {
+    var a = "abc";
+    var b = "abc";
+    var c = "abd";
+    var h = slice("hello", 0, 2);
+    if (a == b) { print(1); } else { print(0); }
+    print("\n");
+    if (a == c) { print(1); } else { print(0); }
+    print("\n");
+    if (a != c) { print(1); } else { print(0); }
+    print("\n");
+    if (h == "he") { print(1); } else { print(0); }
+    print("\n");
+    if (slice("hello", 0, 2) == "he") { print(1); } else { print(0); }
+    print("\n");
+    return 0;
+}

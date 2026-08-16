@@ -1,0 +1,2 @@
+fn f() -> float { return true; }
+fn main() -> int { return 0; }

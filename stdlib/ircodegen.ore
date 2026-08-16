@@ -1,0 +1,389 @@
+// ircodegen.ore - IR -> stack-slot AArch64 codegen, written in ORE.
+// Include AFTER backend.ore (reuses Ctx, c_emit, c_emit_i, emit_mov_imm,
+// emit_load_int, emit_int_op, emit_runtime) and ir.ore.
+//
+// Every vreg gets its own stack slot at [x29, #16 + 8*v]; frame slots live
+// after the vreg region at [x29, #16 + 8*(nvregs + s)]. Labels are derived
+// deterministically from the function index and block id, so this backend's
+// output is a fixed point of itself.
+
+// label for block bi of function fi
+fn k_label(fi: int, bi: int) -> str {
+    return cat(cat("Lf", itoa(fi)), cat("_", itoa(bi)));
+}
+
+// slot address: vreg v -> 16+8*v; frame slot s -> 16+8*(nvregs+s)
+fn k_vreg_off(f: ptr<IFn>, v: int) -> int { return 16 + 8 * v; }
+fn k_slot_off(f: ptr<IFn>, s: int) -> int { return 16 + 8 * (f.nvregs + s); }
+
+fn k_emit(c: Ctx, s: str) -> Ctx {
+    return c_emit(c, s);
+}
+
+// string literal: collect .asciz, then adrp/add/str into slot d
+fn k_str(c: Ctx, s: str, d: int) -> Ctx {
+    var c2 = c;
+    var l = cat("Lstr", itoa(c2.strcount));
+    c2.strcount = c2.strcount + 1;
+    var dd = cat(c2.strdata, l);
+    dd = cat(dd, ": .asciz \"");
+    dd = cat(dd, s);
+    dd = cat(dd, "\"\n");
+    c2.strdata = dd;
+    c2 = c_emit(c2, "    adrp x9, ");
+    c2 = c_emit(c2, l);
+    c2 = c_emit(c2, "@PAGE\n    add x9, x9, ");
+    c2 = c_emit(c2, l);
+    c2 = c_emit(c2, "@PAGEOFF\n    str x9, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * d);
+    c2 = c_emit(c2, "]\n");
+    return c2;
+}
+
+fn k_load_slot(c: Ctx, reg: str, off: int) -> Ctx {
+    var c2 = c;
+    c2 = c_emit(c2, "    ldr ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", [x29, #");
+    c2 = c_emit_i(c2, off);
+    c2 = c_emit(c2, "]\n");
+    return c2;
+}
+
+fn k_store_slot(c: Ctx, reg: str, off: int) -> Ctx {
+    var c2 = c;
+    c2 = c_emit(c2, "    str ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", [x29, #");
+    c2 = c_emit_i(c2, off);
+    c2 = c_emit(c2, "]\n");
+    return c2;
+}
+
+// the k-th instruction emitter; one case per Inst variant
+fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
+    var c2 = c;
+    var tag = -1;
+    match (i) {
+        IConst(_, _, _) => { tag = 0; }
+        IStrC(_, _) => { tag = 1; }
+        IBin(_, _, _, _) => { tag = 2; }
+        ICmp(_, _, _, _) => { tag = 3; }
+        IUn(_, _, _) => { tag = 4; }
+        IMov(_, _) => { tag = 5; }
+        ILoad(_, _, _) => { tag = 6; }
+        IStore(_, _, _) => { tag = 7; }
+        IAlloc(_, _) => { tag = 8; }
+        ICall(_, _, _) => { tag = 9; }
+        IPrint(_, _) => { tag = 10; }
+        IRet(_) => { tag = 11; }
+        IBr(_, _, _) => { tag = 12; }
+        INop => { tag = 13; }
+    }
+    if (tag == 0) {
+        var d = 0; var v = 0;
+        match (i) { IConst(dd, _, vv) => { d = dd; v = vv; } _ => {} }
+        if (v < 0) {
+            if (v == 0 - 9223372036854775807 - 1) {
+                // INT64_MIN: 2^62 then shift (emit_mov_imm takes only
+                // non-negative values, and 0-INT64_MIN wraps back to itself)
+                c2 = emit_mov_imm(c2, "x9", 4611686018427387904);
+                c2 = c_emit(c2, "    lsl x9, x9, #1\n");
+            } else {
+                c2 = emit_mov_imm(c2, "x9", 0 - v);
+                c2 = c_emit(c2, "    neg x9, x9\n");
+            }
+            return k_store_slot(c2, "x9", 16 + 8 * d);
+        }
+        return emit_load_int(c2, d, v);
+    }
+    if (tag == 1) {
+        var d = 0; var s = "";
+        match (i) { IStrC(dd, ss) => { d = dd; s = ss; } _ => {} }
+        return k_str(c2, s, d);
+    }
+    if (tag == 2 || tag == 3) {
+        var op = 0; var d = 0; var a = 0; var b = 0;
+        if (tag == 2) {
+            match (i) { IBin(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        } else {
+            match (i) { ICmp(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        }
+        return emit_int_op(c2, op, d, a, b);
+    }
+    if (tag == 4) {
+        var op = 0; var d = 0; var s = 0;
+        match (i) { IUn(o, dd, ss) => { op = o; d = dd; s = ss; } _ => {} }
+        c2 = k_load_slot(c2, "x9", 16 + 8 * s);
+        if (op == 6) {
+            c2 = c_emit(c2, "    neg x9, x9\n");
+        } else if (op == 28) {
+            c2 = c_emit(c2, "    mvn x9, x9\n");
+        } else {
+            c2 = c_emit(c2, "    eor x9, x9, #1\n");
+        }
+        return k_store_slot(c2, "x9", 16 + 8 * d);
+    }
+    if (tag == 5) {
+        var d = 0; var s = 0;
+        match (i) { IMov(dd, ss) => { d = dd; s = ss; } _ => {} }
+        c2 = k_load_slot(c2, "x9", 16 + 8 * s);
+        return k_store_slot(c2, "x9", 16 + 8 * d);
+    }
+    if (tag == 6) {
+        var d = 0; var base = 0; var idx = 0;
+        match (i) { ILoad(dd, bb, ii) => { d = dd; base = bb; idx = ii; } _ => {} }
+        if (base < 0) {
+            c2 = k_load_slot(c2, "x9", k_slot_off(f, idx));
+            return k_store_slot(c2, "x9", 16 + 8 * d);
+        }
+        c2 = k_load_slot(c2, "x9", 16 + 8 * base);
+        c2 = k_load_slot(c2, "x10", 16 + 8 * idx);
+        c2 = c_emit(c2, "    lsl x10, x10, #3\n    ldr x9, [x9, x10]\n");
+        return k_store_slot(c2, "x9", 16 + 8 * d);
+    }
+    if (tag == 7) {
+        var base = 0; var idx = 0; var v = 0;
+        match (i) { IStore(bb, ii, vv) => { base = bb; idx = ii; v = vv; } _ => {} }
+        if (base < 0) {
+            c2 = k_load_slot(c2, "x9", 16 + 8 * v);
+            return k_store_slot(c2, "x9", k_slot_off(f, idx));
+        }
+        c2 = k_load_slot(c2, "x9", 16 + 8 * base);
+        c2 = k_load_slot(c2, "x10", 16 + 8 * idx);
+        c2 = k_load_slot(c2, "x11", 16 + 8 * v);
+        c2 = c_emit(c2, "    lsl x10, x10, #3\n    str x11, [x9, x10]\n");
+        return c2;
+    }
+    if (tag == 8) {
+        var d = 0; var n = 0;
+        match (i) { IAlloc(dd, nn) => { d = dd; n = nn; } _ => {} }
+        c2 = k_load_slot(c2, "x0", 16 + 8 * n);
+        c2 = c_emit(c2, "    bl _malloc\n");
+        return k_store_slot(c2, "x0", 16 + 8 * d);
+    }
+    if (tag == 9) {
+        match (i) {
+            ICall(d, name, args) => {
+                // move args into x0..x7
+                var p = args;
+                var k = 0;
+                while (p != null) {
+                    c2 = c_emit(c2, "    ldr x");
+                    c2 = c_emit_i(c2, k);
+                    c2 = c_emit(c2, ", [x29, #");
+                    c2 = c_emit_i(c2, 16 + 8 * p.v);
+                    c2 = c_emit(c2, "]\n");
+                    p = p.next;
+                    k = k + 1;
+                }
+                if (strcmp(name, "cat") == 0) {
+                    c2 = c_emit(c2, "    bl _ore_cat\n");
+                } else if (strcmp(name, "itoa") == 0) {
+                    c2 = c_emit(c2, "    bl _ore_itoa\n");
+                } else if (strcmp(name, "len") == 0) {
+                    c2 = c_emit(c2, "    bl _strlen\n");
+                } else if (strcmp(name, "strcmp") == 0) {
+                    c2 = c_emit(c2, "    bl _strcmp\n");
+                } else if (strcmp(name, "code") == 0) {
+                    c2 = c_emit(c2, "    ldrb w0, [x0, x1]\n");
+                } else if (strcmp(name, "slice") == 0) {
+                    c2 = c_emit(c2, "    bl _ore_slice\n");
+                } else {
+                    c2 = c_emit(c2, "    bl _");
+                    c2 = c_emit(c2, name);
+                    c2 = c_emit(c2, "\n");
+                }
+                if (d >= 0) {
+                    c2 = k_store_slot(c2, "x0", 16 + 8 * d);
+                }
+            }
+            _ => {}
+        }
+        return c2;
+    }
+    if (tag == 10) {
+        var v = 0; var t = 0;
+        match (i) { IPrint(vv, tt) => { v = vv; t = tt; } _ => {} }
+        if (v < 0) {
+            // print-empty: print an empty line. FZ-ABI-009: a NULL %s arg
+            // used to fault on the freestanding path (hosted libc printed
+            // "(null)") — the empty literal makes every path print exactly
+            // the interpreter's bare newline.
+            c2 = c_emit(c2, "    adrp x1, Lstr_empty@PAGE\n");
+            c2 = c_emit(c2, "    add x1, x1, Lstr_empty@PAGEOFF\n");
+            c2 = c_emit(c2, "    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+            return c2;
+        }
+        c2 = k_load_slot(c2, "x0", 16 + 8 * v);
+        // FZ-FRONT-010: print(bool) must emit "true"/"false" (the Lstr_true/
+        // Lstr_false strings already exist in the const section but were never
+        // referenced). t==2 is bool; select the string by the value.
+        if (t == 2) {
+            var lb = c_fresh_label(c2);
+            c2 = c_emit(c2, "    cmp x0, xzr\n");
+            c2 = c_emit(c2, "    adrp x1, Lstr_false@PAGE\n");
+            c2 = c_emit(c2, "    add x1, x1, Lstr_false@PAGEOFF\n");
+            c2 = c_emit(c2, "    b.eq ");
+            c2 = c_emit(c2, lb);
+            c2 = c_emit(c2, "\n");
+            c2 = c_emit(c2, "    adrp x1, Lstr_true@PAGE\n");
+            c2 = c_emit(c2, "    add x1, x1, Lstr_true@PAGEOFF\n");
+            c2 = c_emit(c2, lb);
+            c2 = c_emit(c2, ":\n");
+            c2 = c_emit(c2, "    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+            return c2;
+        }
+        c2 = c_emit(c2, "    mov x1, x0\n    str x1, [sp]\n    adrp x0, ");
+        if (t == 3) {
+            c2 = c_emit(c2, "Lfmt_s");
+        } else {
+            c2 = c_emit(c2, "Lfmt_i");
+        }
+        c2 = c_emit(c2, "@PAGE\n    add x0, x0, ");
+        if (t == 3) {
+            c2 = c_emit(c2, "Lfmt_s");
+        } else {
+            c2 = c_emit(c2, "Lfmt_i");
+        }
+        c2 = c_emit(c2, "@PAGEOFF\n    bl _printf\n");
+        return c2;
+    }
+    if (tag == 11) {
+        var v = 0;
+        match (i) { IRet(vv) => { v = vv; } _ => {} }
+        if (v < 0) {
+            c2 = c_emit(c2, "    mov x0, xzr\n");
+        } else {
+            c2 = k_load_slot(c2, "x0", 16 + 8 * v);
+        }
+        c2 = c_emit(c2, "    b Lr");
+        c2 = c_emit_i(c2, fi);
+        c2 = c_emit(c2, "\n");
+        return c2;
+    }
+    if (tag == 12) {
+        match (i) {
+            IBr(cond, tgt, el) => {
+                if (cond < 0) {
+                    c2 = c_emit(c2, "    b ");
+                    c2 = c_emit(c2, k_label(fi, tgt.id));
+                    c2 = c_emit(c2, "\n");
+                } else {
+                    c2 = k_load_slot(c2, "x9", 16 + 8 * cond);
+                    c2 = c_emit(c2, "    cbnz x9, ");
+                    c2 = c_emit(c2, k_label(fi, tgt.id));
+                    c2 = c_emit(c2, "\n    b ");
+                    c2 = c_emit(c2, k_label(fi, el.id));
+                    c2 = c_emit(c2, "\n");
+                }
+            }
+            _ => {}
+        }
+        return c2;
+    }
+    return c2;
+}
+
+// one function: prologue, blocks, epilogue. `budget` is the whole-program
+// max (nvregs + nslots): a callee's slot region sits inside the caller's
+// frame, so every frame must be large enough to hold ANY callee's slots
+// (the caller's own slots start at x29+16 and a callee's at caller_sp).
+fn k_emit_fn(c: Ctx, f: ptr<IFn>, fi: int, budget: int) -> Ctx {
+    var c2 = c;
+    var nlocals = f.nvregs + f.nslots;
+    c2.temp_base = 0;
+    c2.ntemp = 0;
+    c2.mtemp = 0;
+    var frame = 16 + 8 * (nlocals + budget + 256);
+    var rem = frame - (frame / 16) * 16;
+    if (rem != 0) { frame = frame + 8; }
+    c2 = c_emit(c2, ".p2align 2\n.globl _");
+    c2 = c_emit(c2, f.name);
+    c2 = c_emit(c2, "\n_");
+    c2 = c_emit(c2, f.name);
+    c2 = c_emit(c2, ":\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+    c2 = emit_mov_imm(c2, "x16", frame);
+    c2 = c_emit(c2, "    sub sp, sp, x16\n");
+    // params arrive in x0..x7; store into vreg slots 0..nparams-1
+    var i = 0;
+    while (i < f.nparams) {
+        c2 = c_emit(c2, "    str x");
+        c2 = c_emit_i(c2, i);
+        c2 = c_emit(c2, ", [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * i);
+        c2 = c_emit(c2, "]\n");
+        i = i + 1;
+    }
+    // blocks
+    var b = f.blocks;
+    while (b != null) {
+        c2 = c_emit(c2, k_label(fi, b.id));
+        c2 = c_emit(c2, ":\n");
+        var n = b.insts;
+        while (n != null) {
+            c2 = k_inst(c2, f, n.i, fi);
+            n = n.next;
+        }
+        b = b.next;
+    }
+    // epilogue
+    c2 = c_emit(c2, "Lr");
+    c2 = c_emit_i(c2, fi);
+    c2 = c_emit(c2, ":\n");
+    c2 = emit_mov_imm(c2, "x16", frame);
+    c2 = c_emit(c2, "    add sp, sp, x16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n    ret\n");
+    return c2;
+}
+
+// whole program: _start, extern decls, functions, runtime, const sections
+fn k_emit_prog(p: IProg, fns: ptr<FnSig>) -> str {
+    var c = new_ctx();
+    c.structs = p.structs;
+    c.enums = p.enums;
+    c.fns = fns;
+    c = c_emit(c, ".section __TEXT,__text\n");
+    c = c_emit(c, ".globl _start\n_start:\n");
+    c = c_emit(c, "    adrp x2, _ore_argc_data@PAGE\n");
+    c = c_emit(c, "    str x0, [x2, _ore_argc_data@PAGEOFF]\n");
+    c = c_emit(c, "    adrp x2, _ore_argv_data@PAGE\n");
+    c = c_emit(c, "    str x1, [x2, _ore_argv_data@PAGEOFF]\n");
+    c = c_emit(c, "    bl _main\n");
+    c = c_emit(c, "    bl _exit\n");
+    // extern declarations (extern fns are not in the IR fn list)
+    var s = fns;
+    while (s != null) {
+        if (s.isextern == 1) {
+            c = c_emit(c, ".extern _");
+            c = c_emit(c, s.name);
+            c = c_emit(c, "\n");
+        }
+        s = s.next;
+    }
+    var cur = p.fns;
+    var fi = 0;
+    var budget = 0;
+    while (cur != null) {
+        if (cur.nvregs + cur.nslots > budget) { budget = cur.nvregs + cur.nslots; }
+        cur = cur.next;
+    }
+    cur = p.fns;
+    while (cur != null) {
+        c = k_emit_fn(c, cur, fi, budget);
+        fi = fi + 1;
+        cur = cur.next;
+    }
+    c = emit_runtime(c);
+    c = c_finish(c);
+    var out = c.out;
+    out = cat(out, "\n.section __TEXT,__const\nLfmt_i: .asciz \"%lld\\n\"\n");
+    out = cat(out, "Lstr_empty: .asciz \"\"\n");
+    out = cat(out, "Lslice_err: .asciz \"slice out of range\\n\"\n");
+    out = cat(out, "Lfmt_f: .asciz \"%.10g\\n\"\nLfmt_s: .asciz \"%s\\n\"\n");
+    out = cat(out, "Lstr_true: .asciz \"true\"\nLstr_false: .asciz \"false\"\n");
+    if (len(c.strdata) > 0) {
+        out = cat(out, c.strdata);
+    }
+    return out;
+}

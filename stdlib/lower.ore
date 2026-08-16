@@ -1,0 +1,1213 @@
+// lower.ore - AST -> typed IR builder, written in ORE.
+// Include AFTER backend.ore (brings front.ore) and ir.ore; the driver
+// controls inclusion order (no #include here: the include tree must stay a
+// strict tree). Uses backend.ore's field_offset/field_offset_any/
+// field_elem_id/struct_size/enum_size/variant_tag/enum_with_variant/
+// b_struct_by_name and front.ore's struct_type_id/enum_type_id/
+// enum_variant_by_name.
+//
+// Rule S (binding invariant): a variable name that appears as an SAssign
+// target anywhere in its function lives in a FRAME SLOT (ILoad/IStore with
+// base -1). Every other binding is a single-def vreg. Loop-carried values
+// are exactly the assigned names, so they are explicitly in memory: no phi
+// nodes are ever needed.
+//
+// Params are vregs 0..nparams-1 in DECLARED order (front.ore stores the
+// param chain prepended, so declared param i is chain position nparams-1-i).
+
+// ---------------- builder context ----------------
+
+struct BEnv {
+    name: str,
+    v: int,        // vreg, or slot number when is_slot == 1
+    is_slot: int,
+    ty: int,
+    elem: int,     // ptr<X>: element struct id (5+i), else 0
+    next: ptr<BEnv>,
+}
+
+struct StrNode {
+    s: str,
+    next: ptr<StrNode>,
+}
+
+struct Pair {
+    ty: int,
+    elem: int,
+}
+
+struct Bctx {
+    structs: ptr<StructDecl>,
+    enums: ptr<EnumDecl>,
+    fns: ptr<FnSig>,          // fn registry: ret types for ECall
+    f: ptr<IFn>,              // function being built
+    head: ptr<IBlock>,        // block list head
+    btail: ptr<IBlock>,       // block list tail (list order == creation order)
+    cur: ptr<IBlock>,         // current block
+    tail: ptr<INode>,         // last node of cur (O(1) append)
+    env: ptr<BEnv>,
+    lbreak: ptr<IBlock>,      // enclosing loop end (null outside loops)
+    lcont: ptr<IBlock>,       // enclosing loop top
+    assigned: ptr<StrNode>,   // Rule S: names assigned anywhere in this fn
+    imms: ptr<StrNode>,       // let-bound (immutable) names in this fn
+    err: str,                 // non-empty: lowering failed (undefined name, ...)
+    vcap: int,                // vty/velem array capacity
+    scap: int,                // slty array capacity
+}
+
+// ---------------- utilities ----------------
+
+fn b_in_assigned(l: ptr<StrNode>, n: str) -> int {
+    var p = l;
+    while (p != null) {
+        if (strcmp(p.s, n) == 0) { return 1; }
+        p = p.next;
+    }
+    return 0;
+}
+
+// collect every SAssign target name in a statement tree
+fn b_scan_assigned(s: Stmt, l: ptr<StrNode>) -> ptr<StrNode> {
+    var out = l;
+    var tag = -1;
+    match (s) {
+        SSeq(h, t) => { tag = 0; }
+        SAssign(n, e) => { tag = 1; }
+        SIf(c, a, b) => { tag = 2; }
+        SWhile(c, b) => { tag = 3; }
+        SMatch(e, arms) => { tag = 4; }
+        _ => { tag = 99; }
+    }
+    if (tag == 1) {
+        var n = "";
+        match (s) { SAssign(x, _) => { n = x; } _ => {} }
+        if (b_in_assigned(out, n) == 0) {
+            out = StrNode(n, out);
+        }
+        return out;
+    }
+    if (tag == 0) {
+        var h = SNop; var t = SNop;
+        match (s) { SSeq(x, y) => { h = x; t = y; } _ => {} }
+        out = b_scan_assigned(h, out);
+        out = b_scan_assigned(t, out);
+        return out;
+    }
+    if (tag == 2) {
+        var a = SNop; var b = SNop;
+        match (s) { SIf(_, x, y) => { a = x; b = y; } _ => {} }
+        out = b_scan_assigned(a, out);
+        out = b_scan_assigned(b, out);
+        return out;
+    }
+    if (tag == 3) {
+        var b = SNop;
+        match (s) { SWhile(_, x) => { b = x; } _ => {} }
+        out = b_scan_assigned(b, out);
+        return out;
+    }
+    if (tag == 4) {
+        match (s) {
+            SMatch(_, a) => {
+                var arm = a;
+                while (arm != null) {
+                    out = b_scan_assigned(arm.body, out);
+                    arm = arm.next;
+                }
+            }
+            _ => {}
+        }
+        return out;
+    }
+    return out;
+}
+
+fn b_lookup(env: ptr<BEnv>, n: str) -> ptr<BEnv> {
+    var p = env;
+    while (p != null) {
+        if (strcmp(p.name, n) == 0) { return p; }
+        p = p.next;
+    }
+    return null;
+}
+
+fn b_bind(c: ptr<Bctx>, n: str, v: int, is_slot: int, ty: int, elem: int) {
+    c.env = BEnv(n, v, is_slot, ty, elem, c.env);
+}
+
+// fresh vreg: grows the type arrays when full
+fn b_vreg(c: ptr<Bctx>) -> int {
+    if (c.f.nvregs >= c.vcap) {
+        var nc = c.vcap * 2;
+        c.f.vty = arr_grow(c.f.vty, c.vcap, nc);
+        c.f.velem = arr_grow(c.f.velem, c.vcap, nc);
+        c.f.locs = arr_grow(c.f.locs, c.vcap, nc);
+        c.vcap = nc;
+    }
+    c.f.vty[c.f.nvregs] = 0;
+    c.f.velem[c.f.nvregs] = 0;
+    c.f.locs[c.f.nvregs] = -100;
+    var r = c.f.nvregs;
+    c.f.nvregs = c.f.nvregs + 1;
+    return r;
+}
+
+// fresh frame slot for a mutable variable
+fn b_slot(c: ptr<Bctx>, ty: int) -> int {
+    var t2 = ty;
+    if (t2 == 1) { t2 = 0; }
+    if (c.f.nslots >= c.scap) {
+        var nc = c.scap * 2;
+        c.f.slty = arr_grow(c.f.slty, c.scap, nc);
+        c.scap = nc;
+    }
+    c.f.slty[c.f.nslots] = t2;
+    var r = c.f.nslots;
+    c.f.nslots = c.f.nslots + 1;
+    return r;
+}
+
+fn b_setty(c: ptr<Bctx>, v: int, ty: int, elem: int) {
+    // floats are unsupported by the codegen; treat them as ints everywhere
+    var t2 = ty;
+    if (t2 == 1) { t2 = 0; }
+    c.f.vty[v] = t2;
+    c.f.velem[v] = elem;
+}
+
+// append one inst to the current block
+fn b_emit(c: ptr<Bctx>, i: Inst) {
+    if (c.cur.insts == null) {
+        c.cur.insts = INode(i, null);
+        c.tail = c.cur.insts;
+    } else {
+        c.tail.next = INode(i, null);
+        c.tail = c.tail.next;
+    }
+}
+
+// allocate a new block appended to the block list; does not change cur.
+fn b_new_block(c: ptr<Bctx>) -> ptr<IBlock> {
+    var blk = IBlock(c.f.nblocks, null, null);
+    c.f.nblocks = c.f.nblocks + 1;
+    if (c.head == null) {
+        c.head = blk;
+    } else {
+        c.btail.next = blk;
+    }
+    c.btail = blk;
+    return blk;
+}
+
+fn b_set_cur(c: ptr<Bctx>, blk: ptr<IBlock>) {
+    c.cur = blk;
+    c.tail = null;
+}
+
+// is blk's last inst a terminator (IRet/IBr)?
+fn b_closed(blk: ptr<IBlock>) -> int {
+    var t = blk_last(blk);
+    var tag = -1;
+    match (t) {
+        IBr(_, _, _) => { tag = 0; }
+        IRet(_) => { tag = 1; }
+        _ => { tag = 99; }
+    }
+    if (tag == 99) { return 0; }
+    return 1;
+}
+
+// constant vreg
+fn b_const(c: ptr<Bctx>, v: int, ty: int) -> int {
+    var r = b_vreg(c);
+    b_setty(c, r, ty, 0);
+    b_emit(c, IConst(r, ty, v));
+    return r;
+}
+
+// field type of struct sid's field fname (mirrors backend.ore field_elem_id);
+// -1 when the struct has no such field (0 is the int type, not a sentinel)
+fn b_field_ty(structs: ptr<StructDecl>, sid: int, fname: str) -> int {
+    var s = structs;
+    var i = 0;
+    while (s != null) {
+        if (5 + i == sid) {
+            var f = s.fields;
+            while (f != null) {
+                if (strcmp(f.name, fname) == 0) {
+                    return f.ty;
+                }
+                f = f.next;
+            }
+            return -1;
+        }
+        i = i + 1;
+        s = s.next;
+    }
+    return -1;
+}
+
+// field type searched across all structs (name-wide fallback); -1 when none
+fn b_field_ty_any(structs: ptr<StructDecl>, fname: str) -> int {
+    var s = structs;
+    while (s != null) {
+        var f = s.fields;
+        while (f != null) {
+            if (strcmp(f.name, fname) == 0) {
+                return f.ty;
+            }
+            f = f.next;
+        }
+        s = s.next;
+    }
+    return -1;
+}
+
+// variant payload type at DECLARED index di (fields chain is prepended)
+fn b_var_payload(ev: ptr<EnumVar>, di: int) -> Pair {
+    var nf = 0;
+    var f = ev.fields;
+    while (f != null) { nf = nf + 1; f = f.next; }
+    var pos = nf - 1 - di;
+    var g = ev.fields;
+    var k = 0;
+    while (g != null && k < pos) { g = g.next; k = k + 1; }
+    if (g != null) { return Pair(g.ty, g.elem); }
+    return Pair(0, 0);
+}
+
+// n-th block after blk in list order
+fn b_skip(blk: ptr<IBlock>, n: int) -> ptr<IBlock> {
+    var b = blk;
+    var k = 0;
+    while (b != null && k < n) { b = b.next; k = k + 1; }
+    return b;
+}
+
+// ---------------- expression type inference ----------------
+// Structural, error-free: input is assumed typechecked.
+
+fn b_expr_ty(c: ptr<Bctx>, e: Expr) -> Pair {
+    var tag = -1;
+    match (e) {
+        EInt(_) => { tag = 0; }
+        EBool(_) => { tag = 1; }
+        EStr(_) => { tag = 2; }
+        EVar(_) => { tag = 3; }
+        EBin(_, _, _) => { tag = 4; }
+        ECall(_, _) => { tag = 5; }
+        EArrNew(_) => { tag = 6; }
+        EIndex(_, _) => { tag = 7; }
+        EFieldGet(_, _) => { tag = 8; }
+        ENullPtr => { tag = 9; }
+        _ => { tag = 99; }
+    }
+    if (tag == 0) { return Pair(0, 0); }
+    if (tag == 1) { return Pair(2, 0); }
+    if (tag == 2) { return Pair(3, 0); }
+    if (tag == 3) {
+        var n = "";
+        match (e) { EVar(x) => { n = x; } _ => {} }
+        var ent = b_lookup(c.env, n);
+        if (ent != null) { return Pair(ent.ty, ent.elem); }
+        // zero-field enum variant used as a value
+        var ereg = enum_with_variant(c.enums, n);
+        if (ereg != null) { return Pair(enum_type_id(c.enums, ereg.name), 0); }
+        return Pair(0, 0);
+    }
+    if (tag == 4) {
+        var op = 0;
+        match (e) { EBin(o, _, _) => { op = o; } _ => {} }
+        if (op >= 10 && op <= 15) { return Pair(2, 0); }
+        if (op == 20 || op == 21 || op == 7) { return Pair(2, 0); }
+        return Pair(0, 0);
+    }
+    if (tag == 5) {
+        var f = "";
+        match (e) { ECall(x, _) => { f = x; } _ => {} }
+        var ereg = enum_with_variant(c.enums, f);
+        if (ereg != null) { return Pair(enum_type_id(c.enums, ereg.name), 0); }
+        var sreg = b_struct_by_name(c.structs, f);
+        if (sreg != null) { return Pair(struct_type_id(c.structs, f), 0); }
+        if (strcmp(f, "cat") == 0 || strcmp(f, "slice") == 0 || strcmp(f, "itoa") == 0) { return Pair(3, 0); }
+        var sig = find_fn(c.fns, f);
+        if (sig != null) {
+            // FZ-IR-005: a VOID call's result may not be used as a value;
+            // keep the expression's inferred type int (the emission path
+            // uses ICall(-1,...), so any use fails the used-vreg check).
+            if (sig.ret == 200) { return Pair(0, 0); }
+            return Pair(sig.ret, sig.retelem);
+        }
+        return Pair(0, 0);
+    }
+    if (tag == 6) { return Pair(4, 0); }
+    if (tag == 7) { return Pair(0, 0); }
+    if (tag == 8) {
+        var a = ENull; var f = "";
+        match (e) { EFieldGet(x, y) => { a = x; f = y; } _ => {} }
+        var at = b_expr_ty(c, a);
+        var sid = 0;
+        if (at.ty == 4) { sid = at.elem; }
+        if (at.ty >= 5) { sid = at.ty; }
+        var t = b_field_ty(c.structs, sid, f);
+        if (t < 0) { t = b_field_ty_any(c.structs, f); }
+        if (t < 0) { t = 0; }
+        var el = field_elem_id(c.structs, sid, f);
+        return Pair(t, el);
+    }
+    if (tag == 9) { return Pair(4, 0); }
+    return Pair(0, 0);
+}
+
+// ---------------- expression emission ----------------
+// returns the vreg holding the value; types recorded on the def.
+
+// emit call args in source order into argv; returns argc
+// argv is a fixed 64-slot buffer (b_emit_expr's ECall allocates new Arr(64));
+// a >64-arg call would OOB-write argv — cap defensively.
+fn b_emit_args(c: ptr<Bctx>, args: Expr, argv: ptr) -> int {
+    var argc = 0;
+    var cur = args;
+    while (argc < 64) {
+        var htag = -1;
+        match (cur) {
+            ECons(h, t) => { htag = 0; }
+            _ => { htag = 1; }
+        }
+        if (htag == 1) { break; }
+        var h = ENull; var t = ENull;
+        match (cur) {
+            ECons(x, y) => { h = x; t = y; }
+            _ => { h = ENull; t = ENull; }
+        }
+        argv[argc] = b_emit_expr(c, h);
+        argc = argc + 1;
+        cur = t;
+    }
+    return argc;
+}
+
+fn b_mk_arglist(argv: ptr, argc: int) -> ptr<IArg> {
+    if (argc == 0) { return null; }
+    var head = IArg(argv[0], null);
+    var t = head;
+    var i = 1;
+    while (i < argc) {
+        var node = IArg(argv[i], null);
+        t.next = node;
+        t = node;
+        i = i + 1;
+    }
+    return head;
+}
+
+fn b_emit_expr(c: ptr<Bctx>, e: Expr) -> int {
+    var tag = -1;
+    match (e) {
+        EInt(_) => { tag = 0; }
+        EBool(_) => { tag = 1; }
+        EStr(_) => { tag = 2; }
+        EVar(_) => { tag = 3; }
+        EBin(_, _, _) => { tag = 4; }
+        ECall(_, _) => { tag = 5; }
+        EArrNew(_) => { tag = 6; }
+        EIndex(_, _) => { tag = 7; }
+        EFieldGet(_, _) => { tag = 8; }
+        ENullPtr => { tag = 9; }
+        ENull => { tag = 10; }
+        _ => { tag = 99; }
+    }
+    if (tag == 0) {
+        var v = 0;
+        match (e) { EInt(x) => { v = x; } _ => {} }
+        return b_const(c, v, 0);
+    }
+    if (tag == 1) {
+        var v = 0;
+        match (e) { EBool(x) => { if (x) { v = 1; } } _ => {} }
+        return b_const(c, v, 2);
+    }
+    if (tag == 2) {
+        var s = "";
+        match (e) { EStr(x) => { s = x; } _ => {} }
+        var r = b_vreg(c);
+        b_setty(c, r, 3, 0);
+        b_emit(c, IStrC(r, s));
+        return r;
+    }
+    if (tag == 3) {
+        var n = "";
+        match (e) { EVar(x) => { n = x; } _ => {} }
+        var ent = b_lookup(c.env, n);
+        if (ent != null) {
+            if (ent.is_slot == 1) {
+                var r = b_vreg(c);
+                b_setty(c, r, ent.ty, ent.elem);
+                b_emit(c, ILoad(r, -1, ent.v));
+                return r;
+            }
+            return ent.v;
+        }
+        // not a variable: maybe a zero-field enum variant used as a value
+        var ereg = enum_with_variant(c.enums, n);
+        if (ereg != null) {
+            var sz = enum_size(ereg);
+            var tagv = variant_tag(ereg, n);
+            var szc = b_const(c, sz, 0);
+            var obj = b_vreg(c);
+            b_setty(c, obj, enum_type_id(c.enums, ereg.name), 0);
+            b_emit(c, IAlloc(obj, szc));
+            var t0 = b_const(c, tagv, 0);
+            var z0 = b_const(c, 0, 0);
+            b_emit(c, IStore(obj, z0, t0));
+            return obj;
+        }
+        // undefined variable: previously silently lowered to 0 (a silent
+        // wrong-output bug). Record the error so the driver aborts instead.
+        if (len(c.err) == 0) { c.err = cat("undefined variable '", cat(n, "'")); }
+        return b_const(c, 0, 0);
+    }
+    if (tag == 4) {
+        var op = 0; var a = ENull; var b = ENull;
+        match (e) { EBin(o, x, y) => { op = o; a = x; b = y; } _ => {} }
+        if (op == 6 || op == 7 || op == 28) {
+            // unary minus/not/bitnot: parser stores ENull as the left operand
+            var sb = b_emit_expr(c, b);
+            var r = b_vreg(c);
+            if (op == 6 || op == 28) {
+                b_setty(c, r, 0, 0);
+            } else {
+                b_setty(c, r, 2, 0);
+            }
+            b_emit(c, IUn(op, r, sb));
+            return r;
+        }
+        var va = b_emit_expr(c, a);
+        var vb = b_emit_expr(c, b);
+        var r = b_vreg(c);
+        if (op >= 10 && op <= 15) {
+            b_setty(c, r, 2, 0);
+            // string ==/!= must be CONTENT equality (docs/ABI.md): lower to
+            // strcmp(a,b) then compare the int result against 0.
+            var ta = b_expr_ty(c, a);
+            var tb = b_expr_ty(c, b);
+            if (ta.ty == 3 && tb.ty == 3) {
+                // FZ-OPT-003: string relationals (< <= > >=) are raw pointer
+                // compares (layout-dependent, differs between interp and
+                // native) — the reference compiler rejects them, so must we.
+                if (op == 12 || op == 13) {
+                    var r1 = b_vreg(c);
+                    b_setty(c, r1, 0, 0);
+                    var al = IArg(va, IArg(vb, null));
+                    b_emit(c, ICall(r1, "strcmp", al));
+                    var z = b_const(c, 0, 0);
+                    b_emit(c, ICmp(op, r, r1, z));
+                } else {
+                    if (len(c.err) == 0) {
+                        c.err = cat("fn '", cat(c.f.name, cat("': string relational comparison '", cat(itoa(op), "' unsupported (use strcmp or ==/!=)"))));
+                    }
+                    return b_const(c, 0, 0);
+                }
+            } else {
+                b_emit(c, ICmp(op, r, va, vb));
+            }
+        } else if (op == 20 || op == 21) {
+            b_setty(c, r, 2, 0);
+            b_emit(c, IBin(op, r, va, vb));
+        } else {
+            b_setty(c, r, 0, 0);
+            b_emit(c, IBin(op, r, va, vb));
+        }
+        return r;
+    }
+    if (tag == 5) {
+        var fname = ""; var args = ENull;
+        match (e) { ECall(x, y) => { fname = x; args = y; } _ => {} }
+        var argv = new Arr(64);
+        var argc = b_emit_args(c, args, argv);
+        // print builtin: valid as a statement; handle as expr defensively
+        if (strcmp(fname, "print") == 0) {
+            if (argc == 0) {
+                b_emit(c, IPrint(-1, 0));
+            } else {
+                var h = ENull;
+                match (args) { ECons(x, _) => { h = x; } _ => {} }
+                var pt = b_expr_ty(c, h);
+                b_emit(c, IPrint(argv[0], pt.ty));
+            }
+            return b_const(c, 0, 0);
+        }
+        // enum variant construction
+        var ereg = enum_with_variant(c.enums, fname);
+        if (ereg != null) {
+            // FZ-FRONT struct-wrong-arity (variant twin): wrong payload count
+            // was silently miscompiled; must be a LOWER-FAIL.
+            var ev2 = enum_variant_by_name(ereg, fname);
+            var nf2 = 0;
+            var f2 = ev2.fields;
+            while (f2 != null) { nf2 = nf2 + 1; f2 = f2.next; }
+            if (argc != nf2) {
+                if (len(c.err) == 0) {
+                    c.err = cat("fn '", cat(c.f.name, cat("': variant '", cat(fname, cat("' expects ", cat(itoa(nf2), cat(" payload(s), got ", cat(itoa(argc), ""))))))));
+                }
+                return b_const(c, 0, 0);
+            }
+            var sz = enum_size(ereg);
+            var tagv = variant_tag(ereg, fname);
+            var szc = b_const(c, sz, 0);
+            var obj = b_vreg(c);
+            b_setty(c, obj, enum_type_id(c.enums, ereg.name), 0);
+            b_emit(c, IAlloc(obj, szc));
+            var t0 = b_const(c, tagv, 0);
+            var z0 = b_const(c, 0, 0);
+            b_emit(c, IStore(obj, z0, t0));
+            var k = 0;
+            while (k < argc) {
+                var wo = b_const(c, 1 + k, 0);
+                b_emit(c, IStore(obj, wo, argv[k]));
+                k = k + 1;
+            }
+            return obj;
+        }
+        // struct construction: fields at word offset i in declaration order
+        var sreg = b_struct_by_name(c.structs, fname);
+        if (sreg != null) {
+            // FZ-FRONT struct-wrong-arity: a constructor with the wrong number
+            // of fields was silently miscompiled (extra args stored past the
+            // object, missing fields left as garbage). Must be a LOWER-FAIL.
+            var nfields = 0;
+            var ff = sreg.fields;
+            while (ff != null) { nfields = nfields + 1; ff = ff.next; }
+            if (argc != nfields) {
+                if (len(c.err) == 0) {
+                    c.err = cat("fn '", cat(c.f.name, cat("': struct '", cat(fname, cat("' expects ", cat(itoa(nfields), cat(" field(s), got ", cat(itoa(argc), ""))))))));
+                }
+                return b_const(c, 0, 0);
+            }
+            var sz = struct_size(sreg);
+            var szc = b_const(c, sz, 0);
+            var obj = b_vreg(c);
+            b_setty(c, obj, struct_type_id(c.structs, fname), 0);
+            b_emit(c, IAlloc(obj, szc));
+            var k = 0;
+            while (k < argc) {
+                var wo = b_const(c, k, 0);
+                b_emit(c, IStore(obj, wo, argv[k]));
+                k = k + 1;
+            }
+            return obj;
+        }
+        // ordinary call / string builtin
+        // int()/float() are identity casts (floats are int-backed in the
+        // codegen, lower.ore:170): pass the operand vreg through instead of
+        // emitting ICall(r,"int",..) which the verifier rejects as an
+        // unknown function.
+        if ((strcmp(fname, "int") == 0 || strcmp(fname, "float") == 0) && argc == 1) {
+            b_setty(c, argv[0], 0, 0);
+            return argv[0];
+        }
+        // FZ-IR-005: a call to a VOID function (sig.ret == 200) must not
+        // produce a dst vreg — the void-call IR form is ICall(-1, ...) and
+        // the result may not be used as a value. The caller's dst vreg stays
+        // undefined, so any use of the call's result fails the verifier's
+        // used-vreg-must-be-defined check. ORE && is EAGER: `vsig != null &&
+        // vsig.ret == 200` would deref null — nested ifs only.
+        var vsig = find_fn(c.fns, fname);
+        if (vsig != null) {
+            if (vsig.ret == 200) {
+                var al2 = b_mk_arglist(argv, argc);
+                b_emit(c, ICall(-1, fname, al2));
+                return b_vreg(c);
+            }
+        }
+        var r = b_vreg(c);
+        var rt = b_expr_ty(c, e);
+        b_setty(c, r, rt.ty, rt.elem);
+        var al = b_mk_arglist(argv, argc);
+        b_emit(c, ICall(r, fname, al));
+        return r;
+    }
+    if (tag == 6) {
+        var sz = ENull;
+        match (e) { EArrNew(x) => { sz = x; } _ => {} }
+        var nv = b_emit_expr(c, sz);
+        var eight = b_const(c, 8, 0);
+        var bytes = b_vreg(c);
+        b_setty(c, bytes, 0, 0);
+        b_emit(c, IBin(2, bytes, nv, eight));
+        var obj = b_vreg(c);
+        b_setty(c, obj, 4, 0);
+        b_emit(c, IAlloc(obj, bytes));
+        return obj;
+    }
+    if (tag == 7) {
+        var a = ENull; var i = ENull;
+        match (e) { EIndex(x, y) => { a = x; i = y; } _ => {} }
+        var va = b_emit_expr(c, a);
+        var vi = b_emit_expr(c, i);
+        var r = b_vreg(c);
+        b_setty(c, r, 0, 0);
+        b_emit(c, ILoad(r, va, vi));
+        return r;
+    }
+    if (tag == 8) {
+        var a = ENull; var f = "";
+        match (e) { EFieldGet(x, y) => { a = x; f = y; } _ => {} }
+        var va = b_emit_expr(c, a);
+        var at = b_expr_ty(c, a);
+        // FZ-FRONT-001/FZ-IR-001: an unknown field must fail compilation, NOT
+        // silently read word 0 (the historical off<0->0 fallback) or a field of
+        // a different struct (cross-struct field_offset_any). Struct bases
+        // resolve exactly; ptr bases resolve via their element type, or by
+        // field name only when the element type is unknown (elem == 0), which
+        // mirrors the type checker (front.ore field_type_any for at==4).
+        var sid = 0;
+        if (at.ty == 4) { sid = at.elem; }
+        if (at.ty >= 5) { sid = at.ty; }
+        var off = field_offset(c.structs, sid, f);
+        if (off < 0 && at.ty == 4) { off = field_offset_any(c.structs, f); }
+        if (off < 0) {
+            if (len(c.err) == 0) {
+                c.err = cat("fn '", cat(c.f.name, cat("': unknown field '", cat(f, "'"))));
+            }
+            var z = b_const(c, 0, 0);
+            return z;
+        }
+        var wo = b_const(c, off / 8, 0);
+        var r = b_vreg(c);
+        var ft = b_expr_ty(c, e);
+        b_setty(c, r, ft.ty, ft.elem);
+        b_emit(c, ILoad(r, va, wo));
+        return r;
+    }
+    if (tag == 9 || tag == 10) {
+        return b_const(c, 0, 4);
+    }
+    return b_const(c, 0, 0);
+}
+
+// ---------------- statement emission ----------------
+
+fn b_emit_stmt(c: ptr<Bctx>, s: Stmt) {
+    var tag = -1;
+    match (s) {
+        SSeq(h, t) => { tag = 0; }
+        SLet(n, e) => { tag = 1; }
+        SVarDecl(n, e) => { tag = 13; }
+        SAssign(n, e) => { tag = 2; }
+        SReturn(e) => { tag = 3; }
+        SExpr(e) => { tag = 4; }
+        SIf(cc, a, b) => { tag = 5; }
+        SWhile(cc, b) => { tag = 6; }
+        SBreak => { tag = 7; }
+        SContinue => { tag = 8; }
+        SIndexSet(a, i, v) => { tag = 10; }
+        SFieldSet(a, f, v) => { tag = 11; }
+        SMatch(e, arms) => { tag = 12; }
+        _ => { tag = 99; }
+    }
+    if (tag == 0) {
+        var h = SNop; var t = SNop;
+        match (s) { SSeq(x, y) => { h = x; t = y; } _ => {} }
+        b_emit_stmt(c, h);
+        // if h terminated the block, continue in a fresh (unreachable) block
+        if (b_closed(c.cur) == 1) {
+            b_set_cur(c, b_new_block(c));
+        }
+        b_emit_stmt(c, t);
+        return;
+    }
+    if (tag == 1) {
+        var n = ""; var e = ENull;
+        match (s) { SLet(x, y) => { n = x; e = y; } _ => {} }
+        // FZ-FRONT immutable-assign: a `let` name is immutable; record it so
+        // a later SAssign to it fails instead of silently reassigning.
+        c.imms = StrNode(n, c.imms);
+        var pt = b_expr_ty(c, e);
+        if (b_in_assigned(c.assigned, n) == 1) {
+            var v = b_emit_expr(c, e);
+            var slot = b_slot(c, pt.ty);
+            b_emit(c, IStore(-1, slot, v));
+            b_bind(c, n, slot, 1, pt.ty, pt.elem);
+            return;
+        }
+        var v = b_emit_expr(c, e);
+        b_bind(c, n, v, 0, pt.ty, pt.elem);
+        return;
+    }
+    if (tag == 13) {
+        // var: mutable binding, same lowering as let but NOT immutable.
+        var n = ""; var e = ENull;
+        match (s) { SVarDecl(x, y) => { n = x; e = y; } _ => {} }
+        var pt = b_expr_ty(c, e);
+        if (b_in_assigned(c.assigned, n) == 1) {
+            var v = b_emit_expr(c, e);
+            var slot = b_slot(c, pt.ty);
+            b_emit(c, IStore(-1, slot, v));
+            b_bind(c, n, slot, 1, pt.ty, pt.elem);
+            return;
+        }
+        var v = b_emit_expr(c, e);
+        b_bind(c, n, v, 0, pt.ty, pt.elem);
+        return;
+    }
+    if (tag == 2) {
+        var n = ""; var e = ENull;
+        match (s) { SAssign(x, y) => { n = x; e = y; } _ => {} }
+        var ent = b_lookup(c.env, n);
+        // FZ-FRONT-005: assignment to an undefined variable was silently
+        // dropped (no IR, RHS never evaluated). It must fail compilation.
+        if (ent == null) {
+            if (len(c.err) == 0) {
+                c.err = cat("fn '", cat(c.f.name, cat("': assignment to undefined variable '", cat(n, "'"))));
+            }
+            return;
+        }
+        // FZ-FRONT immutable-assign: assignment to a let-bound name must fail
+        // compilation, matching the Rust reference.
+        if (b_in_assigned(c.imms, n) == 1) {
+            if (len(c.err) == 0) {
+                c.err = cat("fn '", cat(c.f.name, cat("': cannot assign to immutable variable '", cat(n, "'"))));
+            }
+            return;
+        }
+        if (ent.is_slot == 1) {
+            var v = b_emit_expr(c, e);
+            // propagate the RHS element type into the slot binding so a later
+            // field access on this variable resolves (var p = null; p = ptr<IArg>)
+            var rt = b_expr_ty(c, e);
+            if (rt.ty == 4 && rt.elem != 0) { ent.elem = rt.elem; }
+            b_emit(c, IStore(-1, ent.v, v));
+        }
+        return;
+    }
+    if (tag == 3) {
+        var e = ENull;
+        match (s) { SReturn(x) => { e = x; } _ => {} }
+        var is_void = 0;
+        match (e) {
+            ENull => { is_void = 1; }
+            _ => {}
+        }
+        if (is_void == 1) {
+            b_emit(c, IRet(-1));
+        } else {
+            var v = b_emit_expr(c, e);
+            b_emit(c, IRet(v));
+        }
+        return;
+    }
+    if (tag == 4) {
+        var e = ENull;
+        match (s) { SExpr(x) => { e = x; } _ => {} }
+        // print statement: IPrint
+        var ptag = -1;
+        match (e) {
+            ECall(f, args) => {
+                if (strcmp(f, "print") == 0) { ptag = 0; }
+            }
+            _ => {}
+        }
+        if (ptag == 0) {
+            var args = ENull;
+            match (e) { ECall(_, y) => { args = y; } _ => {} }
+            var isnull = 0;
+            match (args) {
+                ENull => { isnull = 1; }
+                _ => { isnull = 0; }
+            }
+            if (isnull == 1) {
+                b_emit(c, IPrint(-1, 0));
+            } else {
+                var h = ENull;
+                match (args) { ECons(x, _) => { h = x; } _ => {} }
+                var hv = b_emit_expr(c, h);
+                var pt = b_expr_ty(c, h);
+                b_emit(c, IPrint(hv, pt.ty));
+            }
+            return;
+        }
+        var v = b_emit_expr(c, e);
+        return;
+    }
+    if (tag == 5) {
+        var cc = ENull; var a = SNop; var b = SNop;
+        match (s) { SIf(x, y, z) => { cc = x; a = y; b = z; } _ => {} }
+        var cond = b_emit_expr(c, cc);
+        // block order: ..., cur, else_blk, then_blk, end_blk (fallthrough of
+        // the conditional branch is else_blk)
+        var else_blk = b_new_block(c);
+        var then_blk = b_new_block(c);
+        var end_blk = b_new_block(c);
+        b_emit(c, IBr(cond, then_blk, else_blk));
+        var saved_head = c.env;
+        b_set_cur(c, else_blk);
+        b_emit_stmt(c, b);
+        if (b_closed(c.cur) == 0) {
+            b_emit(c, IBr(-1, end_blk, end_blk));
+        }
+        b_set_cur(c, then_blk);
+        b_emit_stmt(c, a);
+        if (b_closed(c.cur) == 0) {
+            b_emit(c, IBr(-1, end_blk, end_blk));
+        }
+        c.env = saved_head;
+        b_set_cur(c, end_blk);
+        return;
+    }
+    if (tag == 6) {
+        var cc = ENull; var b = SNop;
+        match (s) { SWhile(x, y) => { cc = x; b = y; } _ => {} }
+        // block order: ..., cur, cond_blk, end_blk, body_blk (fallthrough of
+        // the conditional branch is end_blk)
+        var cond_blk = b_new_block(c);
+        var end_blk = b_new_block(c);
+        var body_blk = b_new_block(c);
+        b_emit(c, IBr(-1, cond_blk, cond_blk));
+        var saved_br = c.lbreak;
+        var saved_ct = c.lcont;
+        c.lbreak = end_blk;
+        c.lcont = cond_blk;
+        var saved_head = c.env;
+        b_set_cur(c, cond_blk);
+        var cond = b_emit_expr(c, cc);
+        b_emit(c, IBr(cond, body_blk, end_blk));
+        b_set_cur(c, body_blk);
+        b_emit_stmt(c, b);
+        if (b_closed(c.cur) == 0) {
+            b_emit(c, IBr(-1, cond_blk, cond_blk));
+        }
+        c.env = saved_head;
+        c.lbreak = saved_br;
+        c.lcont = saved_ct;
+        b_set_cur(c, end_blk);
+        return;
+    }
+    if (tag == 7) {
+        // FZ-FRONT-006: break outside a loop was silently dropped.
+        if (c.lbreak == null) {
+            if (len(c.err) == 0) {
+                c.err = cat("fn '", cat(c.f.name, cat("': break outside a loop", "")));
+            }
+            return;
+        }
+        b_emit(c, IBr(-1, c.lbreak, c.lbreak));
+        return;
+    }
+    if (tag == 8) {
+        // FZ-FRONT-006: continue outside a loop was silently dropped.
+        if (c.lcont == null) {
+            if (len(c.err) == 0) {
+                c.err = cat("fn '", cat(c.f.name, cat("': continue outside a loop", "")));
+            }
+            return;
+        }
+        b_emit(c, IBr(-1, c.lcont, c.lcont));
+        return;
+    }
+    if (tag == 10) {
+        // a[i] = v : frontend stores the postfix EIndex as `a` with index
+        // field ENull; unwrap it.
+        var a = ENull; var i = ENull; var v = ENull;
+        match (s) { SIndexSet(x, y, z) => { a = x; i = y; v = z; } _ => {} }
+        var base = a;
+        var idx = i;
+        var isnull = 0;
+        match (i) {
+            ENull => { isnull = 1; }
+            _ => { isnull = 0; }
+        }
+        if (isnull == 1) {
+            match (a) {
+                EIndex(x, y) => { base = x; idx = y; }
+                _ => {}
+            }
+        }
+        var bv = b_emit_expr(c, base);
+        var iv = b_emit_expr(c, idx);
+        var vv = b_emit_expr(c, v);
+        b_emit(c, IStore(bv, iv, vv));
+        return;
+    }
+    if (tag == 11) {
+        var a = ENull; var f = ""; var v = ENull;
+        match (s) { SFieldSet(x, y, z) => { a = x; f = y; v = z; } _ => {} }
+        var av = b_emit_expr(c, a);
+        var vv = b_emit_expr(c, v);
+        var at = b_expr_ty(c, a);
+        // FZ-FRONT-002: same strict rule as the read path — unknown fields
+        // fail compilation instead of silently writing word 0 or a field of
+        // a different struct.
+        var sid = 0;
+        if (at.ty == 4) { sid = at.elem; }
+        if (at.ty >= 5) { sid = at.ty; }
+        var off = field_offset(c.structs, sid, f);
+        if (off < 0 && at.ty == 4) { off = field_offset_any(c.structs, f); }
+        if (off < 0) {
+            if (len(c.err) == 0) {
+                c.err = cat("fn '", cat(c.f.name, cat("': unknown field '", cat(f, "'"))));
+            }
+            return;
+        }
+        var wo = b_const(c, off / 8, 0);
+        b_emit(c, IStore(av, wo, vv));
+        return;
+    }
+    if (tag == 12) {
+        match (s) {
+            SMatch(subj, arms) => { b_emit_match(c, subj, arms); }
+            _ => {}
+        }
+        return;
+    }
+}
+
+// bind an arm's payload binds: chain position i -> payload declared index
+// (nb-1-i); payloads live at word offset 1 + declared index.
+fn b_emit_binds(c: ptr<Bctx>, binds: Expr, subj: int, ev: ptr<EnumVar>) {
+    var nb = 0;
+    var cur = binds;
+    while (true) {
+        var htag = -1;
+        match (cur) {
+            ECons(h, t) => { htag = 0; }
+            _ => { htag = 1; }
+        }
+        if (htag == 1) { break; }
+        var t = ENull;
+        match (cur) { ECons(_, tt) => { t = tt; } _ => {} }
+        nb = nb + 1;
+        cur = t;
+    }
+    var i = 0;
+    cur = binds;
+    while (i < nb) {
+        var h = ENull; var t = ENull;
+        match (cur) {
+            ECons(x, y) => { h = x; t = y; }
+            _ => { h = ENull; t = ENull; }
+        }
+        var di = nb - 1 - i;
+        var pt = b_var_payload(ev, di);
+        var pv = b_vreg(c);
+        b_setty(c, pv, pt.ty, pt.elem);
+        var wo = b_const(c, 1 + di, 0);
+        b_emit(c, ILoad(pv, subj, wo));
+        var nm = "";
+        match (h) { EStr(x) => { nm = x; } _ => {} }
+        b_bind(c, nm, pv, 0, pt.ty, pt.elem);
+        i = i + 1;
+        cur = t;
+    }
+}
+
+// match lowering: subject tag load, then per-arm compare blocks with
+// fallthrough chains, wildcard/unmatched fallthrough, bodies afterwards.
+// Block list order for a match after the current block pre:
+//   pre, cond0..cond(n-1), unmatched, end, body0..body(n-1), <rest>
+fn b_emit_match(c: ptr<Bctx>, subj: Expr, arms: ptr<MatchArm>) {
+    var sv = b_emit_expr(c, subj);
+    // tag load: tag_v = [subj + 0]
+    var tv = b_vreg(c);
+    b_setty(c, tv, 0, 0);
+    var zero = b_const(c, 0, 0);
+    b_emit(c, ILoad(tv, sv, zero));
+    // which enum? first non-wildcard arm's variant
+    var ed = null;
+    var arm = arms;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0) {
+            if (ed == null) {
+                ed = enum_with_variant(c.enums, arm.variant);
+            }
+        }
+        arm = arm.next;
+    }
+    // FZ-FRONT enum-badmatch: every non-wildcard arm variant must belong to
+    // the SAME enum as the subject. An arm whose variant lives in a different
+    // enum (or no enum at all) silently compares a wrong tag; that must be a
+    // LOWER-FAIL, matching the reference compiler.
+    arm = arms;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0) {
+            if (ed == null) {
+                if (len(c.err) == 0) {
+                    c.err = cat("fn '", cat(c.f.name, cat("': match arm variant '", cat(arm.variant, "' belongs to no enum"))));
+                }
+                return;
+            }
+            var aed = enum_with_variant(c.enums, arm.variant);
+            if (aed != ed) {
+                if (len(c.err) == 0) {
+                    c.err = cat("fn '", cat(c.f.name, cat("': match arm variant '", cat(arm.variant, "' belongs to a different enum"))));
+                }
+                return;
+            }
+        }
+        arm = arm.next;
+    }
+    // count concrete arms and find the wildcard body
+    var nconc = 0;
+    var wbody = SNop;
+    var any_wild = 0;
+    arm = arms;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") == 0) {
+            any_wild = 1;
+            wbody = arm.body;
+        } else {
+            nconc = nconc + 1;
+        }
+        arm = arm.next;
+    }
+    var saved_head = c.env;
+    var match_start = c.btail;
+    // create all blocks in list order: conds, unmatched, end, bodies
+    var i = 0;
+    while (i < nconc) {
+        var blk = b_new_block(c);
+        i = i + 1;
+    }
+    var unmatched_blk = b_new_block(c);
+    var end_blk = b_new_block(c);
+    i = 0;
+    while (i < nconc) {
+        var blk = b_new_block(c);
+        i = i + 1;
+    }
+    // pre-block jumps into the compare chain
+    var cond0 = b_skip(match_start, 1);
+    b_emit(c, IBr(-1, cond0, cond0));
+    // emit compare blocks: cond ci is block (1 + ci) after match_start
+    i = 0;
+    arm = arms;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0) {
+            var cond_blk = b_skip(match_start, 1 + i);
+            var body_blk = b_skip(match_start, nconc + 3 + i);
+            var next_blk = unmatched_blk;
+            if (i + 1 < nconc) { next_blk = b_skip(match_start, 2 + i); }
+            b_set_cur(c, cond_blk);
+            if (ed != null) {
+                var t = variant_tag(ed, arm.variant);
+                var tagc = b_const(c, t, 0);
+                var cc = b_vreg(c);
+                b_setty(c, cc, 2, 0);
+                b_emit(c, ICmp(12, cc, tv, tagc));
+                b_emit(c, IBr(cc, body_blk, next_blk));
+            } else {
+                var cc = b_const(c, 0, 2);
+                b_emit(c, IBr(cc, body_blk, next_blk));
+            }
+            i = i + 1;
+        }
+        arm = arm.next;
+    }
+    // unmatched fallthrough block (wildcard body, or a plain jump to end)
+    b_set_cur(c, unmatched_blk);
+    if (any_wild == 1) {
+        b_emit_stmt(c, wbody);
+        if (b_closed(c.cur) == 0) {
+            b_emit(c, IBr(-1, end_blk, end_blk));
+        }
+    } else {
+        b_emit(c, IBr(-1, end_blk, end_blk));
+    }
+    // body blocks in arm order
+    i = 0;
+    arm = arms;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0) {
+            var blk = b_skip(match_start, nconc + 3 + i);
+            b_set_cur(c, blk);
+            var ev = null;
+            if (ed != null) {
+                ev = enum_variant_by_name(ed, arm.variant);
+            }
+            b_emit_binds(c, arm.binds, sv, ev);
+            b_emit_stmt(c, arm.body);
+            if (b_closed(c.cur) == 0) {
+                b_emit(c, IBr(-1, end_blk, end_blk));
+            }
+            i = i + 1;
+        }
+        arm = arm.next;
+    }
+    c.env = saved_head;
+    b_set_cur(c, end_blk);
+}
+
+// ---------------- function / program lowering ----------------
+
+fn b_lower_fn(c: ptr<Bctx>, sig: ptr<FnSig>) -> ptr<IFn> {
+    var nparams = count_params(sig.params);
+    var f = IFn(sig.name, sig.ret, sig.retelem, nparams, nparams, 0,
+                new Arr(64), 0, new Arr(64), new Arr(64), new Arr(64),
+                null, 0, null);
+    var i0 = 0;
+    while (i0 < nparams) {
+        f.locs[i0] = -100;
+        i0 = i0 + 1;
+    }
+    c.f = f;
+    c.env = null;
+    c.lbreak = null;
+    c.lcont = null;
+    c.assigned = b_scan_assigned(sig.body, null);
+    c.vcap = 64;
+    c.scap = 64;
+    c.head = null;
+    c.btail = null;
+    c.tail = null;
+    c.cur = null;
+    var entry = b_new_block(c);
+    b_set_cur(c, entry);
+    // params: declared param i is chain position nparams-1-i (prepended)
+    var i = 0;
+    while (i < nparams) {
+        var pos = nparams - 1 - i;
+        var p = sig.params;
+        var k = 0;
+        while (p != null && k < pos) { p = p.next; k = k + 1; }
+        if (p != null) {
+            var pty = p.ty;
+            if (pty == 1) { pty = 0; }
+            f.vty[i] = pty;
+            f.velem[i] = p.elem;
+            if (b_in_assigned(c.assigned, p.name) == 1) {
+                // mutable param: copy arg vreg i into a slot
+                var slot = b_slot(c, p.ty);
+                b_emit(c, IStore(-1, slot, i));
+                b_bind(c, p.name, slot, 1, p.ty, p.elem);
+            } else {
+                b_bind(c, p.name, i, 0, p.ty, p.elem);
+            }
+        }
+        i = i + 1;
+    }
+    b_emit_stmt(c, sig.body);
+    if (b_closed(c.cur) == 0) {
+        b_emit(c, IRet(-1));
+    }
+    f.blocks = c.head;
+    return f;
+}
+
+fn lower_prog(p: Prog) -> IProg {
+    var out = null;
+    var s = p.fns;
+    var lerr = "";
+    while (s != null) {
+        if (s.isextern == 0) {
+            var c = Bctx(p.structs, p.enums, p.fns, null, null, null, null,
+                        null, null, null, null, null, null, "", 0, 0);
+            var f = b_lower_fn(c, s);
+            if (len(c.err) > 0 && len(lerr) == 0) { lerr = c.err; }
+            f.next = out;
+            out = f;
+        }
+        s = s.next;
+    }
+    return IProg(out, p.structs, p.enums, lerr);
+}
+

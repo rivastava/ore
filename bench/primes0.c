@@ -1,0 +1,11 @@
+int main() {
+    long long count = 0;
+    for (long long n = 2; n < 100000; n++) {
+        long long isprime = 1;
+        for (long long d = 2; d * d <= n; d++) {
+            if (n % d == 0) { isprime = 0; break; }
+        }
+        if (isprime) count++;
+    }
+    return (int)count;
+}

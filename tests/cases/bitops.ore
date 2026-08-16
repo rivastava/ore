@@ -1,0 +1,58 @@
+fn main() -> int {
+    // basic bitwise ops
+    print(12 & 10);
+    print(12 | 3);
+    print(12 ^ 10);
+    print(~5);
+    print(~0);
+    print(~-1);
+    // edge values
+    print(0 & 12345);
+    print(12345 & -1);
+    print(0 | 12345);
+    print(12345 | -1);
+    print(0 ^ 12345);
+    print(12345 ^ -1);
+    print(12345 ^ 12345);
+    // variables
+    var m = 255;
+    print(m & 15);
+    print(m | 240);
+    print(m ^ 170);
+    print(~m);
+    // shifts on non-negative values
+    print(1 << 0);
+    print(1 << 1);
+    print(1 << 10);
+    print(1 << 62);
+    print(1024 >> 1);
+    print(1024 >> 10);
+    print(255 >> 4);
+    print(4611686018427387904 >> 62);
+    var s = 3;
+    print(1024 >> s);
+    print(15 << s);
+    // negative operands for & | ^ ~
+    var n = -100;
+    print(n & 3);
+    print(n | 3);
+    print(n ^ 3);
+    print(~n);
+    // left shift of a negative value
+    print(-8 << 1);
+    // precedence: additive binds tighter than shifts
+    print(1 << 2 + 1);
+    print(16 >> 1 + 1);
+    // precedence: & binds tighter than ^, ^ tighter than |
+    print(1 | 2 & 3);
+    print(3 ^ 1 & 2);
+    print(1 << 2 | 4);
+    // shift-accumulator loop
+    var v = 1;
+    var k = 0;
+    while (k < 10) { v = v << 1; k = k + 1; }
+    print(v);
+    v = v >> 4;
+    print(v);
+    return 0;
+}

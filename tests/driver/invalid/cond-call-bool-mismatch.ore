@@ -1,0 +1,6 @@
+fn gt(a: int) -> int { return a; }
+fn main() -> int {
+    var i = 0;
+    while (gt(i)) { i = i + 1; }
+    return i;
+}

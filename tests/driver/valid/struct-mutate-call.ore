@@ -1,0 +1,11 @@
+struct Acc { s: int }
+fn main() -> int {
+    var a = Acc(0);
+    var i = 0;
+    while (i < 10) {
+        a.s = a.s + i;
+        i = i + 1;
+    }
+    print(a.s);
+    return 0;
+}

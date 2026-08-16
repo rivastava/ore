@@ -1,0 +1,10 @@
+fn triple(x: int) -> int { return x * 3; }
+fn main() -> int {
+    var i = 0;
+    var sum = 0;
+    while (i < 10) {
+        sum = sum + triple(i);
+        i = i + 1;
+    }
+    return sum;
+}

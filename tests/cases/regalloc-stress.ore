@@ -1,0 +1,93 @@
+fn busy(a: int, b: int) -> int {
+    return a * 31 + b;
+}
+
+fn stress(x: int) -> int {
+    // 24 simultaneously-live values crossing a nested call
+    var v0 = x + 0;
+    var v1 = x + 1;
+    var v2 = x + 2;
+    var v3 = x + 3;
+    var v4 = x + 4;
+    var v5 = x + 5;
+    var v6 = x + 6;
+    var v7 = x + 7;
+    var v8 = x + 8;
+    var v9 = x + 9;
+    var v10 = x + 10;
+    var v11 = x + 11;
+    var v12 = x + 12;
+    var v13 = x + 13;
+    var v14 = x + 14;
+    var v15 = x + 15;
+    var v16 = x + 16;
+    var v17 = x + 17;
+    var v18 = x + 18;
+    var v19 = x + 19;
+    var v20 = x + 20;
+    var v21 = x + 21;
+    var v22 = x + 22;
+    var v23 = x + 23;
+    var acc = busy(v0, v23);
+    acc = busy(acc, v1);
+    acc = busy(acc, v22);
+    acc = busy(acc, v2);
+    acc = busy(acc, v21);
+    acc = busy(acc, v3);
+    acc = busy(acc, v20);
+    acc = busy(acc, v4);
+    acc = busy(acc, v19);
+    acc = busy(acc, v5);
+    acc = busy(acc, v18);
+    acc = busy(acc, v6);
+    acc = busy(acc, v17);
+    acc = busy(acc, v7);
+    acc = busy(acc, v16);
+    acc = busy(acc, v8);
+    acc = busy(acc, v15);
+    acc = busy(acc, v9);
+    acc = busy(acc, v14);
+    acc = busy(acc, v10);
+    acc = busy(acc, v13);
+    acc = busy(acc, v11);
+    acc = busy(acc, v12);
+    // sum of all 24 values must still be observable
+    var total = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23;
+    return acc + total;
+}
+
+fn fp_stress(a: float, b: float) -> float {
+    var f0 = a + 0.5;
+    var f1 = a + 1.5;
+    var f2 = a + 2.5;
+    var f3 = a + 3.5;
+    var f4 = a + 4.5;
+    var f5 = a + 5.5;
+    var f6 = a + 6.5;
+    var f7 = a + 7.5;
+    var f8 = a + 8.5;
+    var f9 = a + 9.5;
+    var f10 = a + 10.5;
+    var f11 = a + 11.5;
+    var f12 = a + 12.5;
+    var f13 = a + 13.5;
+    var f14 = a + 14.5;
+    var f15 = a + 15.5;
+    var acc = (f0 * f15) + (f1 * f14) + (f2 * f13) + (f3 * f12);
+    acc = acc + (f4 * f11) + (f5 * f10) + (f6 * f9) + (f7 * f8);
+    return acc * b;
+}
+
+fn main() -> int {
+    var r = stress(3);
+    print(r);
+    r = stress(-4);
+    print(r);
+    r = stress(100);
+    print(r);
+    var fr = fp_stress(2.0, 3.0);
+    print(fr);
+    fr = fp_stress(-1.5, 0.5);
+    print(fr);
+    return 0;
+}

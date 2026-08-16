@@ -1,0 +1,5 @@
+fn tree(n: int) -> int {
+    if (n <= 0) { return 0; }
+    return tree(n - 1) + tree(n - 2);
+}
+fn main() -> int { return tree(8); }

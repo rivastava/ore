@@ -1,0 +1,55 @@
+enum Shape {
+    Circle(r: int),
+    Rect(w: int, h: int),
+    Point,
+}
+
+fn area(s: Shape) -> int {
+    var a = 0;
+    match (s) {
+        Circle(r) => {
+            a = 3 * r * r;
+        }
+        Rect(w, h) => {
+            a = w * h;
+        }
+        Point => {
+            a = 0;
+        }
+    }
+    return a;
+}
+
+enum Maybe {
+    None,
+    Some(v: int),
+}
+
+fn describe(m: Maybe) -> int {
+    match (m) {
+        None => {
+            print(-1);
+        }
+        Some(v) => {
+            print(v);
+        }
+    }
+    return 0;
+}
+
+fn main() -> int {
+    print(area(Circle(5)));
+    print(area(Circle(1)));
+    print(area(Rect(4, 6)));
+    print(area(Point));
+    describe(None);
+    describe(Some(42));
+    describe(Some(-7));
+    // enum with a float payload
+    var v = Circle(3);
+    print(area(v));
+    var r = Rect(2, 9);
+    print(area(r));
+    // match with float payload
+    return 0;
+}

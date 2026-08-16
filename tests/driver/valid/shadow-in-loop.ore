@@ -1,0 +1,9 @@
+fn main() -> int {
+    var i = 0;
+    while (i < 2) {
+        var j = 100;
+        i = i + 1;
+    }
+    var j = 7;
+    return j;
+}

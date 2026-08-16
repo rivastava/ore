@@ -1,0 +1,32 @@
+fn main() -> int {
+    // mul strength reduction: x*3, x*5, x*9, x*8, x*16
+    var x = 7;
+    print(x * 3);
+    print(x * 5);
+    print(x * 9);
+    print(x * 8);
+    print(x * 16);
+    print(x * 1024);
+    print(3 * x);
+    print(5 * x);
+    print(9 * x);
+    // shifts by constant amounts
+    print(x << 2);
+    print(x << 10);
+    print(x >> 1);
+    print(x >> 4);
+    print((x * 8) >> 3);
+    // strength reduction must wrap correctly for large values
+    var big = 4611686018427387904;
+    print(big * 3);
+    print(big * 5);
+    print(big * 9);
+    print(big * 2);
+    print(big * 4);
+    print((big * 3) >> 62);
+    // shift amounts near the register width
+    print(x << 62);
+    print(x << 0);
+    print(x >> 0);
+    return 0;
+}

@@ -1,0 +1,33 @@
+fn main() -> int {
+    var n = 300;
+    var a = new Arr(n * n);
+    var b = new Arr(n * n);
+    var c = new Arr(n * n);
+    var i = 0;
+    var v = 1;
+    while (i < n * n) {
+        a[i] = v;
+        v = (v * 1103515245 + 12345) & 0x7fffffff;
+        b[i] = v;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        var k = 0;
+        while (k < n) {
+            var sum = 0;
+            var j = 0;
+            while (j < n) {
+                sum = sum + a[i * n + j] * b[j * n + k];
+                j = j + 1;
+            }
+            c[i * n + k] = sum;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    print(c[0]);
+    print(c[n * n - 1]);
+    print(c[123]);
+    return 0;
+}

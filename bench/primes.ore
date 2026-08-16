@@ -1,0 +1,19 @@
+fn main() -> int {
+    var count = 0;
+    var n = 2;
+    while (n < 300000) {
+        var isprime = true;
+        var d = 2;
+        while (d * d <= n) {
+            if (n % d == 0) {
+                isprime = false;
+                break;
+            }
+            d = d + 1;
+        }
+        if (isprime) { count = count + 1; }
+        n = n + 1;
+    }
+    print(count);
+    return 0;
+}

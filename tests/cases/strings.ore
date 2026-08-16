@@ -1,0 +1,10 @@
+fn main() -> int {
+    print("hello");
+    print("");
+    print("tab\there");
+    print("quote\"inside");
+    print("back\\slash");
+    var s = "assigned";
+    print(s);
+    return 0;
+}

@@ -1,0 +1,61 @@
+// regalloc stress: 24 simultaneously-live ints spanning nested calls.
+// Exhausts the 10 callee-saved registers (x19..x28), forcing the
+// linear-scan allocator to spill and reload across every call.
+
+fn id(n: int) -> int {
+    return n;
+}
+
+fn sum4(a: int, b: int, c: int, d: int) -> int {
+    return a + b + c + d;
+}
+
+fn sum8(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> int {
+    return sum4(a, b, c, d) + sum4(e, f, g, h);
+}
+
+fn main() -> int {
+    var x1 = id(11);
+    var x2 = id(22);
+    var x3 = id(33);
+    var x4 = id(44);
+    var x5 = id(55);
+    var x6 = id(66);
+    var x7 = id(77);
+    var x8 = id(88);
+    var x9 = id(99);
+    var x10 = id(1010);
+    var x11 = id(1111);
+    var x12 = id(1212);
+    var x13 = id(1313);
+    var x14 = id(1414);
+    var x15 = id(1515);
+    var x16 = id(1616);
+    var x17 = id(1717);
+    var x18 = id(1818);
+    var x19 = id(1919);
+    var x20 = id(2020);
+    var x21 = id(2121);
+    var x22 = id(2222);
+    var x23 = id(2323);
+    var x24 = id(2424);
+    // x9..x24 (16 values) live across the first call; x1..x8 are its args.
+    var p1 = sum8(x1, x2, x3, x4, x5, x6, x7, x8);
+    var p2 = sum8(x9, x10, x11, x12, x13, x14, x15, x16);
+    var p3 = sum8(x17, x18, x19, x20, x21, x22, x23, x24);
+    // p1..p3 live across the nested sum4 calls inside the argument list.
+    var t = sum4(p1, p2, p3, sum4(x1, x24, x12, x13));
+    print(t);
+    print(p1);
+    print(p2);
+    print(p3);
+    var y1 = sum4(x1, x24, x12, x13);
+    var y2 = sum4(x2, x23, x11, x14);
+    var y3 = sum4(x3, x22, x10, x15);
+    var y4 = sum4(x4, x21, x9, x16);
+    var y5 = sum4(x5, x20, x8, x17);
+    var y6 = sum4(x6, x19, x7, x18);
+    var z = sum8(y1, y2, y3, y4, y5, y6, p1 + p2 - p3, t);
+    print(z);
+    return 0;
+}

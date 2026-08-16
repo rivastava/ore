@@ -1,0 +1,13 @@
+// optimizer regression: repeated pure subexpressions with identical operands
+// must produce identical results through the optimizer's rewrites.
+fn main() -> int {
+    var x = 21;
+    var y = x * 2;
+    var z = x * 2;
+    var w = y + z;
+    print(w);
+    var u = 6 * 7;
+    var v = 6 * 7;
+    print(u - v);
+    return 0;
+}

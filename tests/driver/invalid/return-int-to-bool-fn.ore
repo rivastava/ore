@@ -1,0 +1,2 @@
+fn f() -> bool { return 5; }
+fn main() -> int { return 0; }

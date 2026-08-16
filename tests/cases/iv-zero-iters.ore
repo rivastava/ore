@@ -1,0 +1,7 @@
+fn main() -> int {
+    var i = 5;
+    var s = 0;
+    while (i < 5) { s = s + i; i = i + 1; }
+    print(s);
+    return 0;
+}

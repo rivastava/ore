@@ -1,0 +1,148 @@
+// self-stringutil.ore — the string utilities from stdlib/stringutil.ore,
+// inlined (the harness compiles a single file), exercised end to end.
+
+fn str_len(s: str) -> int {
+    return len(s);
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if (len(a) != len(b)) {
+        return false;
+    }
+    var i = 0;
+    while (i < len(a)) {
+        if (code(a, i) != code(b, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn str_cmp(a: str, b: str) -> int {
+    var i = 0;
+    while (i < len(a) && i < len(b)) {
+        var ca = code(a, i);
+        var cb = code(b, i);
+        if (ca < cb) {
+            return -1;
+        }
+        if (ca > cb) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    if (len(a) < len(b)) {
+        return -1;
+    }
+    if (len(a) > len(b)) {
+        return 1;
+    }
+    return 0;
+}
+
+fn digit_char(d: int) -> str {
+    var digits = "0123456789";
+    return slice(digits, d, d + 1);
+}
+
+fn count_char(s: str, c: int) -> int {
+    var count = 0;
+    var i = 0;
+    while (i < len(s)) {
+        if (code(s, i) == c) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn print_itoa(n: int) -> int {
+    var buf = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    var m = n;
+    if (m < 0) {
+        print("-");
+        m = 0 - m;
+    }
+    var nd = 0;
+    while (m > 0 || nd == 0) {
+        buf[nd] = m % 10;
+        m = m / 10;
+        nd = nd + 1;
+    }
+    var i = nd - 1;
+    while (i >= 0) {
+        print(digit_char(buf[i]));
+        i = i - 1;
+    }
+    return nd;
+}
+
+fn print_reversed(s: str) -> int {
+    var i = len(s) - 1;
+    while (i >= 0) {
+        print(slice(s, i, i + 1));
+        i = i - 1;
+    }
+    return len(s);
+}
+
+fn tokenize(s: str) -> int {
+    var n = len(s);
+    var i = 0;
+    var count = 0;
+    while (i < n) {
+        while (i < n && code(s, i) == 32) {
+            i = i + 1;
+        }
+        if (i >= n) {
+            break;
+        }
+        var start = i;
+        while (i < n && code(s, i) != 32) {
+            i = i + 1;
+        }
+        print(slice(s, start, i));
+        count = count + 1;
+    }
+    return count;
+}
+
+fn main() -> int {
+    print(str_len("hello"));
+    print(str_len(""));
+    print(str_len("a b c"));
+    print(str_len("hello, ore"));
+    print(str_eq("abc", "abc"));
+    print(str_eq("abc", "abd"));
+    print(str_eq("abc", "ab"));
+    print(str_eq("", ""));
+    print(str_eq("", "x"));
+    print(str_cmp("a", "b"));
+    print(str_cmp("b", "a"));
+    print(str_cmp("abc", "abc"));
+    print(str_cmp("abc", "abcd"));
+    print(str_cmp("ab", "abc"));
+    print(str_cmp("abc", "ab"));
+    print_itoa(0);
+    print_itoa(7);
+    print_itoa(42);
+    print_itoa(-7);
+    print_itoa(-12345);
+    print_itoa(922337203685477580);
+    print_itoa(10);
+    print(count_char("hello", 108));
+    print(count_char("hello", 122));
+    print_reversed("abc");
+    print_reversed("ore");
+    var n = tokenize("the quick brown fox");
+    print(n);
+    n = tokenize("  leading and   trailing  ");
+    print(n);
+    n = tokenize("");
+    print(n);
+    n = tokenize("single");
+    print(n);
+    return 0;
+}

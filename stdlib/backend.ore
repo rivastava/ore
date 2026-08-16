@@ -1,0 +1,1880 @@
+// backend.ore — AArch64 code generation from the front.ore AST.
+// The ORE-written backend. Walks the Expr/Stmt tree from the ORE frontend
+// and emits GNU-style AArch64 assembly (.s) as a string.
+//
+// Design: stack-slot codegen. Every function gets a frame of 16 + 8*nlocals
+// bytes; slots (params first, then locals in declaration order) live at
+// [x29, #8*k]. Expression results are computed into x9/x10 scratch and stored
+// to a slot. No register allocation, no optimizer: correct > clever (ore1).
+//
+// ABI (mirrors src/codegen.rs): int/ptr/str args in x0..x7, return in x0;
+// print emits printf with Lfmt_i/Lfmt_s.
+//
+// Usage: emit_program(fns) -> str produces the whole .s text.
+
+#include "front.ore"
+
+// ---------------- codegen state ----------------
+struct LineNode {
+    s: str,
+    next: ptr<LineNode>,
+}
+
+struct Ctx {
+    out: str,
+    lhead: ptr<LineNode>, // emitted lines (linked list, O(1) append)
+    ltail: ptr<LineNode>,
+    label: int,
+    nlocals: int,     // current fn slot count (params + locals)
+    nparams: int,     // current fn param count
+    temp_base: int,   // first free slot for expression temporaries
+    ntemp: int,       // next temp index (increments within a statement)
+    mtemp: int,       // match subject/tag/bind slots (persist across arm bodies)
+    lbreak: str,      // enclosing loop's break label ("" if none)
+    lcont: str,       // enclosing loop's continue label ("" if none)
+    strcount: int,    // string literal counter
+    strdata: str,     // accumulated .asciz directives for string literals
+    structs: ptr<StructDecl>, // struct registry for field offsets
+    enums: ptr<EnumDecl>,     // enum registry for variant tags/payloads
+    fns: ptr<FnSig>,          // function registry for return-type lookup
+}
+
+fn new_ctx() -> Ctx { return Ctx("", null, null, 0, 0, 0, 0, 0, 0, "", "", 0, "", null, null, null); }
+
+// struct field byte offset: field at index k -> 8*k (fields stored reversed in
+// the registry, so find the field and count to the tail).
+fn field_offset(structs: ptr<StructDecl>, sid: int, fname: str) -> int {
+    var s = structs;
+    var i = 0;
+    while (s != null) {
+        if (5 + i == sid) {
+            var f = s.fields;
+            var idx = 0;
+            while (f != null) {
+                if (strcmp(f.name, fname) == 0) {
+                    // fields are prepended (reversed); true index = nfields-1-idx
+                    var nf = 0;
+                    var ff = s.fields;
+                    while (ff != null) { nf = nf + 1; ff = ff.next; }
+                    return 8 * (nf - 1 - idx);
+                }
+                idx = idx + 1;
+                f = f.next;
+            }
+            return -1;
+        }
+        i = i + 1;
+        s = s.next;
+    }
+    return -1;
+}
+
+// search every struct for a field (offset) by name; -1 if none.
+fn field_offset_any(structs: ptr<StructDecl>, fname: str) -> int {
+    var s = structs;
+    while (s != null) {
+        var f = s.fields;
+        var idx = 0;
+        while (f != null) {
+            if (strcmp(f.name, fname) == 0) {
+                var nf = 0;
+                var ff = s.fields;
+                while (ff != null) { nf = nf + 1; ff = ff.next; }
+                return 8 * (nf - 1 - idx);
+            }
+            idx = idx + 1;
+            f = f.next;
+        }
+        s = s.next;
+    }
+    return -1;
+}
+
+// the ptr<X> element struct type id recorded for struct sid's field fname,
+// or 0 if the field is not a pointer to a struct.
+fn field_elem_id(structs: ptr<StructDecl>, sid: int, fname: str) -> int {
+    var s = structs;
+    var i = 0;
+    while (s != null) {
+        if (5 + i == sid) {
+            var f = s.fields;
+            while (f != null) {
+                if (strcmp(f.name, fname) == 0) {
+                    return f.elem;
+                }
+                f = f.next;
+            }
+            return 0;
+        }
+        i = i + 1;
+        s = s.next;
+    }
+    return 0;
+}
+
+// is `name` a struct? returns its pointer or null.
+fn b_struct_by_name(structs: ptr<StructDecl>, name: str) -> ptr<StructDecl> {
+    var s = structs;
+    while (s != null) {
+        if (strcmp(s.name, name) == 0) {
+            return s;
+        }
+        s = s.next;
+    }
+    return null;
+}
+
+// byte size of a struct: 8 * nfields.
+fn struct_size(s: ptr<StructDecl>) -> int {
+    var n = 0;
+    var f = s.fields;
+    while (f != null) { n = n + 1; f = f.next; }
+    return 8 * n;
+}
+
+// ---------------- enum helpers ----------------
+// find the enum containing a variant; return its EnumDecl or null.
+fn enum_with_variant(enums: ptr<EnumDecl>, vname: str) -> ptr<EnumDecl> {
+    var e = enums;
+    while (e != null) {
+        var v = e.variants;
+        while (v != null) {
+            if (strcmp(v.name, vname) == 0) {
+                return e;
+            }
+            v = v.next;
+        }
+        e = e.next;
+    }
+    return null;
+}
+
+// variant tag (declaration index) for a variant name in enum e.
+// variants are stored reversed; chain position i has declaration index nv-1-i.
+fn variant_tag(e: ptr<EnumDecl>, vname: str) -> int {
+    if (e == null) { return 0; }
+    var nv = 0;
+    var v = e.variants;
+    while (v != null) { nv = nv + 1; v = v.next; }
+    var i = 0;
+    v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) {
+            return nv - 1 - i;
+        }
+        i = i + 1;
+        v = v.next;
+    }
+    return -1;
+}
+
+// max payload field count across all variants of enum e.
+fn enum_max_fields(e: ptr<EnumDecl>) -> int {
+    if (e == null) { return 0; }
+    var maxf = 0;
+    var v = e.variants;
+    while (v != null) {
+        var nf = 0;
+        var f = v.fields;
+        while (f != null) { nf = nf + 1; f = f.next; }
+        if (nf > maxf) { maxf = nf; }
+        v = v.next;
+    }
+    return maxf;
+}
+
+// enum value object size: 8 (tag) + 8 * max(2, maxfields)
+fn enum_size(e: ptr<EnumDecl>) -> int {
+    var m = enum_max_fields(e);
+    if (m < 2) { m = 2; }
+    return 8 + 8 * m;
+}
+
+// payload type of variant vname's declaration-index `declidx` field in enum e.
+// fields are prepended (reversed): chain position p = nf-1-declidx.
+fn variant_payload_ty(e: ptr<EnumDecl>, vname: str, declidx: int) -> int {
+    if (e == null) { return 0; }
+    var v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) {
+            var nf = 0;
+            var f = v.fields;
+            while (f != null) { nf = nf + 1; f = f.next; }
+            var i = 0;
+            f = v.fields;
+            while (f != null) {
+                if (nf - 1 - i == declidx) {
+                    return f.ty;
+                }
+                i = i + 1;
+                f = f.next;
+            }
+            return 0;
+        }
+        v = v.next;
+    }
+    return 0;
+}
+
+
+fn c_append_node(c: Ctx, n: ptr<LineNode>) -> Ctx {
+    var t = c.ltail;
+    if (t != null) { t.next = n; }
+    if (t == null) { c.lhead = n; }
+    c.ltail = n;
+    return c;
+}
+
+fn c_emit(c: Ctx, s: str) -> Ctx {
+    return c_append_node(c, LineNode(s, null));
+}
+
+fn c_emit_i(c: Ctx, v: int) -> Ctx {
+    return c_append_node(c, LineNode(itoa(v), null));
+}
+
+// join the line list into c.out: merge adjacent pairs in place until a single
+// node remains, so total copying is O(total * log lines) instead of O(n^2).
+fn c_join_pass(h: ptr<LineNode>) -> ptr<LineNode> {
+    var cur = h;
+    while (cur != null) {
+        var nxt = cur.next;
+        if (nxt != null) {
+            cur.s = cat(cur.s, nxt.s);
+            cur.next = nxt.next;
+            cur = cur.next;
+        }
+        if (nxt == null) { cur = null; }
+    }
+    return h;
+}
+
+fn c_finish(c: Ctx) -> Ctx {
+    var h = c.lhead;
+    var more = 0;
+    if (h != null) {
+        if (h.next != null) { more = 1; }
+    }
+    while (more == 1) {
+        h = c_join_pass(h);
+        more = 0;
+        if (h != null) {
+            if (h.next != null) { more = 1; }
+        }
+    }
+    if (h != null) { c.out = h.s; }
+    return c;
+}
+
+// fresh label: bumps the (by-ref) ctx counter and returns "L<n>_". The
+// trailing underscore keeps derived labels (cat(base, itoa(i))) unambiguous:
+// "L81_" + "0" = "L81_0" never collides with a later "L810_".
+fn c_fresh_label(c: Ctx) -> str {
+    var l = c.label;
+    c.label = l + 1;
+    return cat(cat("L", itoa(l)), "_");
+}
+// ---------------- local slot accounting ----------------
+fn count_locals(body: Stmt) -> int {
+    var tag = -1;
+    match (body) {
+        SSeq(h, t) => { tag = 0; }
+        SLet(n, e) => { tag = 1; }
+        SVarDecl(n, e) => { tag = 1; }
+        SIf(c, a, b) => { tag = 2; }
+        SWhile(c, b) => { tag = 3; }
+        SMatch(e, arms) => { tag = 6; }
+        _ => { tag = 9; }
+    }
+    if (tag == 0) {
+        var h = SNop; var t = SNop;
+        match (body) { SSeq(x, y) => { h = x; t = y; } _ => {} }
+        return count_locals(h) + count_locals(t);
+    }
+    if (tag == 1) { return 1; }
+    if (tag == 2) {
+        var a = SNop; var b = SNop;
+        match (body) { SIf(c, x, y) => { a = x; b = y; } _ => {} }
+        return count_locals(a) + count_locals(b);
+    }
+    if (tag == 3) {
+        var b = SNop;
+        match (body) { SWhile(c, x) => { b = x; } _ => {} }
+        return count_locals(b);
+    }
+    if (tag == 6) {
+        var arms = null;
+        match (body) { SMatch(e, a) => { arms = a; } _ => {} }
+        return count_arm_locals(arms);
+    }
+    return 0;
+}
+
+fn count_arm_locals(a: ptr<MatchArm>) -> int {
+    var n = 0;
+    var cur = a;
+    while (cur != null) {
+        n = n + count_locals(cur.body);
+        cur = cur.next;
+    }
+    return n;
+}
+
+// ---------------- name -> (slot, type) environment ----------------
+// The backend needs both the frame slot and the type of each variable.
+// Use a backend-local struct so front.ore's Entry semantics are untouched.
+struct VarInfo {
+    name: str,
+    slot: int,
+    ty: int,       // 0 int, 3 str, 4 ptr, 100+ enum, 5+ struct
+    elem: int,     // ptr vars: element struct type id (5+i), else 0
+    next: ptr<VarInfo>,
+}
+
+// by-ref holder so env.head mutation propagates to callers (structs are by-ref)
+struct VarEnv {
+    head: ptr<VarInfo>,
+}
+
+fn ve_lookup_slot(v: VarEnv, name: str) -> int {
+    var cur = v.head;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur.slot;
+        }
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn ve_lookup_ty(v: VarEnv, name: str) -> int {
+    var cur = v.head;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur.ty;
+        }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn ve_lookup_elem(v: VarEnv, name: str) -> int {
+    var cur = v.head;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur.elem;
+        }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn ve_add(v: VarEnv, name: str, slot: int, ty: int, elem: int) {
+    v.head = VarInfo(name, slot, ty, elem, v.head);
+}
+
+fn env_lookup_slot(env: ptr<VarInfo>, name: str) -> int {
+    var cur = env;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur.slot;
+        }
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn env_lookup_ty(env: ptr<VarInfo>, name: str) -> int {
+    var cur = env;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            return cur.ty;
+        }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn env_add_var(env: ptr<VarInfo>, name: str, slot: int, ty: int) -> ptr<VarInfo> {
+    return VarInfo(name, slot, ty, 0, env);
+}
+
+fn env_from_params(pp: ptr<Param>) -> VarEnv {
+    var env = VarEnv(null);
+    var n = count_params(pp);
+    var cur = pp;
+    var i = 0;
+    while (cur != null) {
+        // front.ore PREPENDS params, so the list is reversed: list index i is
+        // the (n-1-i)th source param. emit_fn stores x0..x{n-1} into slots
+        // 0..n-1 (slot 0 = first source param), so assign slot n-1-i.
+        ve_add(env, cur.name, n - 1 - i, cur.ty, cur.elem);
+        i = i + 1;
+        cur = cur.next;
+    }
+    return env;
+}
+
+// lightweight type inference for print format selection: 1 if str, else 0.
+// Does evaluating e produce a str value? Used to pick the print format and to
+// type locals. Struct-aware and function-aware: a struct field with str type
+// counts, and a call to a user fn whose return type is str counts.
+fn expr_is_str(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) -> int {
+    var tag = -1;
+    match (e) {
+        EStr(s) => { tag = 6; }
+        EVar(n) => { tag = 2; }
+        ECall(f, args) => { tag = 4; }
+        EFieldGet(a, f) => { tag = 9; }
+        _ => { tag = 99; }
+    }
+    if (tag == 6) { return 1; }
+    if (tag == 2) {
+        var n = "";
+        match (e) { EVar(x) => { n = x; } _ => {} }
+        var t = ve_lookup_ty(env, n);
+        if (t == 3) { return 1; }
+        return 0;
+    }
+    if (tag == 9) {
+        var a2 = ENull; var fn2 = "";
+        match (e) { EFieldGet(x, y) => { a2 = x; fn2 = y; } _ => {} }
+        // field's type within the base's struct type, not a name-wide search
+        var sid = expr_type_id(a2, env, structs, fns);
+        if (sid > 0) {
+            if (field_type(structs, sid, fn2) == 3) { return 1; }
+        } else if (field_type_any(structs, fn2) == 3) {
+            return 1;
+        }
+        return 0;
+    }
+    if (tag == 4) {
+        var fname = "";
+        match (e) { ECall(f, a) => { fname = f; } _ => {} }
+        if (strcmp(fname, "cat") == 0) { return 1; }
+        if (strcmp(fname, "slice") == 0) { return 1; }
+        if (strcmp(fname, "itoa") == 0) { return 1; }
+        if (strcmp(fname, "ore_arg") == 0) { return 1; }
+        if (strcmp(fname, "ore_read_file") == 0) { return 1; }
+        var sig = lookup_fn(fns, fname);
+        if (sig == null) { return 0; }
+        if (sig.ret == 3) { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+// FZ-FRONT-010: does evaluating e produce a bool? Mirrors expr_is_str.
+fn expr_is_bool(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) -> int {
+    var tag = -1;
+    match (e) {
+        EBool(v) => { tag = 1; }
+        EVar(n) => { tag = 2; }
+        ECall(f, args) => { tag = 4; }
+        EBin(o, a, b) => { tag = 8; }
+        EFieldGet(a, f) => { tag = 9; }
+        _ => { tag = 99; }
+    }
+    if (tag == 1) { return 1; }
+    if (tag == 2) {
+        var nm = "";
+        match (e) { EVar(x) => { nm = x; } _ => {} }
+        if (ve_lookup_ty(env, nm) == 2) { return 1; }
+        return 0;
+    }
+    if (tag == 4) {
+        // comparisons / logic return bool; user fns with bool return type too
+        var fname = "";
+        match (e) { ECall(f, a) => { fname = f; } _ => {} }
+        var sig = lookup_fn(fns, fname);
+        if (sig == null) { return 0; }
+        if (sig.ret == 2) { return 1; }
+        return 0;
+    }
+    if (tag == 8) {
+        var op = -1;
+        match (e) { EBin(o, _, _) => { op = o; } _ => {} }
+        if (op == 7) { return 1; }            // unary !
+        if (op >= 10 && op <= 21) { return 1; }  // comparisons and logic
+        return 0;
+    }
+    if (tag == 9) {
+        var a2 = ENull; var fn2 = "";
+        match (e) { EFieldGet(x, y) => { a2 = x; fn2 = y; } _ => {} }
+        var sid = expr_type_id(a2, env, structs, fns);
+        if (sid > 0) {
+            if (field_type(structs, sid, fn2) == 2) { return 1; }
+        } else if (field_type_any(structs, fn2) == 2) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// The struct type id (5+i) of expression e, or 0 if e is not a struct value.
+// Variables carry their type in the env; struct constructions resolve by name;
+// user calls resolve their callee's return type.
+fn expr_type_id(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) -> int {    var tag = -1;
+    match (e) {
+        EVar(n) => { tag = 2; }
+        ECall(f, args) => { tag = 4; }
+        EFieldGet(a, f) => { tag = 9; }
+        _ => { tag = 99; }
+    }
+    if (tag == 2) {
+        var n = "";
+        match (e) { EVar(x) => { n = x; } _ => {} }
+        var t = ve_lookup_ty(env, n);
+        if (t >= 5 && t < 100) { return t; }
+        if (t == 4) {
+            var el = ve_lookup_elem(env, n);
+            if (el >= 5 && el < 100) { return el; }
+        }
+        return 0;
+    }
+    if (tag == 4) {
+        var fname = "";
+        match (e) { ECall(f, a) => { fname = f; } _ => {} }
+        var sreg = b_struct_by_name(structs, fname);
+        if (sreg != null) {
+            return struct_type_id(structs, fname);
+        }
+        var sig = lookup_fn(fns, fname);
+        if (sig == null) { return 0; }
+        if (sig.ret >= 5 && sig.ret < 100) {
+            return sig.ret;
+        }
+        if (sig.ret == 4) {
+            if (sig.retelem >= 5 && sig.retelem < 100) { return sig.retelem; }
+        }
+        return 0;
+    }
+    if (tag == 9) {
+        // a.f where a is a struct: the field's type is the resulting type;
+        // ptr<X> fields carry the element struct id (recorded at parse time)
+        var a = ENull; var f = "";
+        match (e) { EFieldGet(x, y) => { a = x; f = y; } _ => {} }
+        var sid = expr_type_id(a, env, structs, fns);
+        if (sid > 0) {
+            var ft = field_type(structs, sid, f);
+            if (ft == 4) {
+                var el = field_elem_id(structs, sid, f);
+                if (el >= 5 && el < 100) { return el; }
+            }
+            if (ft >= 5 && ft < 100) { return ft; }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+
+
+
+// ---------------- expression codegen ----------------
+// emit_expr(e, c, slot): compute e's value into [x29, #16+8*slot].
+// Binop codes: 0 add 1 sub 2 mul 3 div 6 neg 7 not 10..15 cmp 20 and 21 or.
+// Slice 1: int literals, bool literals, binops. Variables/calls/strings are
+// handled by the statement emitter assigning slots; slice 2 extends this.
+
+fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
+    var c2 = c;
+    var tag = -1;
+    match (e) {
+        EInt(v) => { tag = 0; }
+        EBool(v) => { tag = 1; }
+        EVar(n) => { tag = 2; }
+        EBin(op, a, b) => { tag = 3; }
+        ECall(f, args) => { tag = 4; }
+        ENullPtr => { tag = 5; }
+        EStr(s) => { tag = 6; }
+        EArrNew(x) => { tag = 7; }
+        EIndex(a, i) => { tag = 8; }
+        EFieldGet(a, f) => { tag = 9; }
+        _ => { tag = 99; }
+    }
+    if (tag == 9) {
+        // a.f : load [a + off] where off is the field's byte offset
+        var a = ENull; var f = "";
+        match (e) { EFieldGet(x, y) => { a = x; f = y; } _ => {} }
+        var off = field_offset_any(c2.structs, f);
+        // The historical silent off<0 -> off=0 fallback is REMOVED.
+        // Unknown fields are rejected by the frontend (parse) and by the IR
+        // lowering (LOWER-FAIL) before this emitter runs; if either ever
+        // regresses, emit an instruction the assembler rejects so the build
+        // fails loudly instead of silently reading word 0 (FZ-FRONT-001).
+        if (off < 0) {
+            c2 = c_emit(c2, ".fzerr unknown field '");
+            c2 = c_emit(c2, f);
+            c2 = c_emit(c2, "'\n");
+            return c2;
+        }
+        var sid = expr_type_id(a, env, c2.structs, c2.fns);
+        if (sid > 0) {
+            var off2 = field_offset(c2.structs, sid, f);
+            if (off2 >= 0) { off = off2; }
+        }
+        var t0 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(a, c2, t0, env);
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t0);
+        c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n    str x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    if (tag == 7) {
+        // new Arr(n): malloc(n*8) bytes
+        var sz = ENull;
+        match (e) { EArrNew(x) => { sz = x; } _ => {} }
+        var t0 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(sz, c2, t0, env);
+        c2 = c_emit(c2, "    ldr x0, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t0);
+        c2 = c_emit(c2, "]\n    lsl x0, x0, #3\n    bl _malloc\n    str x0, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    if (tag == 8) {
+        // a[i]: load [a + 8*i]
+        var a = ENull; var i = ENull;
+        match (e) { EIndex(x, y) => { a = x; i = y; } _ => {} }
+        var t0 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        var t1 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(a, c2, t0, env);
+        c2 = emit_expr(i, c2, t1, env);
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t0);
+        c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t1);
+        c2 = c_emit(c2, "]\n    lsl x10, x10, #3\n    ldr x9, [x9, x10]\n    str x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    if (tag == 6) {
+        var s = "";
+        match (e) { EStr(x) => { s = x; } _ => {} }
+        var l = cat("Lstr", itoa(c2.strcount));
+        c2.strcount = c2.strcount + 1;
+        // collect the .asciz into strdata; emit all in a __const section at the end
+        var d = cat(c2.strdata, l);
+        d = cat(d, ": .asciz \"");
+        d = cat(d, s);
+        d = cat(d, "\"\n");
+        c2.strdata = d;
+        c2 = c_emit(c2, "    adrp x9, ");
+        c2 = c_emit(c2, l);
+        c2 = c_emit(c2, "@PAGE\n    add x9, x9, ");
+        c2 = c_emit(c2, l);
+        c2 = c_emit(c2, "@PAGEOFF\n    str x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    if (tag == 0) {
+        var v = 0;
+        match (e) { EInt(x) => { v = x; } _ => {} }
+        return emit_load_int(c2, slot, v);
+    }
+    if (tag == 1) {
+        var v = 0;
+        match (e) { EBool(x) => { if (x) { v = 1; } } _ => {} }
+        return emit_load_int(c2, slot, v);
+    }
+    if (tag == 5) {
+        return emit_load_int(c2, slot, 0);
+    }
+    if (tag == 2) {
+        var n = "";
+        match (e) { EVar(x) => { n = x; } _ => {} }
+        var vslot = ve_lookup_slot(env, n);
+        if (vslot < 0) {
+            // not a variable: maybe a zero-field enum variant used as a value
+            var ereg = enum_with_variant(c2.enums, n);
+            if (ereg != null) {
+                var sz = enum_size(ereg);
+                var tag = variant_tag(ereg, n);
+                var fb = c2.temp_base + 8 + c2.ntemp;
+                c2.ntemp = c2.ntemp + 1;
+                c2 = emit_mov_imm(c2, "x0", sz);
+                c2 = c_emit(c2, "    bl _malloc\n    str x0, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * fb);
+                c2 = c_emit(c2, "]\n    ldr x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * fb);
+                c2 = c_emit(c2, "]\n");
+                c2 = emit_mov_imm(c2, "x10", tag);
+                c2 = c_emit(c2, "    str x10, [x9]\n    ldr x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * fb);
+                c2 = c_emit(c2, "]\n    str x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * slot);
+                c2 = c_emit(c2, "]\n");
+                return c2;
+            }
+            // undefined variable: load zero (frontend should have caught it)
+            return emit_load_int(c2, slot, 0);
+        }
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * vslot);
+        c2 = c_emit(c2, "]\n    str x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    if (tag == 3) {
+        var op = -1; var a = ENull; var b = ENull;
+        match (e) { EBin(o, x, y) => { op = o; a = x; b = y; } _ => {} }
+        if (op == 6) {
+            // unary minus: -b
+            c2 = emit_expr(b, c2, slot, env);
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n    neg x9, x9\n    str x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        if (op == 7) {
+            // unary not: !b
+            c2 = emit_expr(b, c2, slot, env);
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n    eor x9, x9, #1\n    str x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        if (op == 28) {
+            // unary bitnot: ~b
+            c2 = emit_expr(b, c2, slot, env);
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n    mvn x9, x9\n    str x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        var t1 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        var t2 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(a, c2, t1, env);
+        c2 = emit_expr(b, c2, t2, env);
+        // string ==/!= is CONTENT equality (ABI.md): call _strcmp then compare
+        // the int result against 0 (matches the IR pipeline's lowering).
+        if ((op == 12 || op == 13) && expr_is_str(a, env, c2.structs, c2.fns) == 1
+            && expr_is_str(b, env, c2.structs, c2.fns) == 1) {
+            c2 = c_emit(c2, "    ldr x0, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * t1);
+            c2 = c_emit(c2, "]\n    ldr x1, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * t2);
+            c2 = c_emit(c2, "]\n    bl _strcmp\n    cmp x0, xzr\n    cset x0, ");
+            if (op == 12) { c2 = c_emit(c2, "eq"); } else { c2 = c_emit(c2, "ne"); }
+            c2 = c_emit(c2, "\n    str x0, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        return emit_int_op(c2, op, slot, t1, t2);
+    }
+    if (tag == 4) {
+        var fname = "";
+        var args = ENull;
+        match (e) { ECall(f, a) => { fname = f; args = a; } _ => {} }
+        // count args first so nested calls reserve slots ABOVE this call's
+        // arg region (avoids nested-call arg-slot collisions)
+        var ai = 0;
+        var cur = args;
+        var argc = 0;
+        while (true) {
+            var htag = -1;
+            match (cur) {
+                ECons(h, t) => { htag = 0; }
+                _ => { htag = 1; }
+            }
+            if (htag == 1) { break; }
+            var h = ENull; var t = ENull;
+            match (cur) {
+                ECons(x, y) => { h = x; t = y; }
+                _ => { h = ENull; t = ENull; }
+            }
+            argc = argc + 1;
+            cur = t;
+        }
+        var argbase = c2.temp_base + 32 + c2.ntemp;
+        c2.ntemp = c2.ntemp + argc;
+        ai = 0;
+        cur = args;
+        while (ai < argc) {
+            var h = ENull; var t = ENull;
+            match (cur) {
+                ECons(x, y) => { h = x; t = y; }
+                _ => { h = ENull; t = ENull; }
+            }
+            c2 = emit_expr(h, c2, argbase + ai, env);
+            ai = ai + 1;
+            cur = t;
+        }
+        var j = 0;
+        while (j < argc) {
+            c2 = c_emit(c2, "    ldr x");
+            c2 = c_emit_i(c2, j);
+            c2 = c_emit(c2, ", [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * (argbase + j));
+            c2 = c_emit(c2, "]\n");
+            j = j + 1;
+        }
+        // int()/float() are identity casts (floats are int-backed): copy the
+        // single arg slot to the result slot directly, no call emitted.
+        if ((strcmp(fname, "int") == 0 || strcmp(fname, "float") == 0) && argc == 1) {
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * argbase);
+            c2 = c_emit(c2, "]\n    str x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        // enum variant construction: name is a variant; malloc enum_size,
+        // str tag@0, str payloads at 8+8*i (args in source order)
+        var ereg = enum_with_variant(c2.enums, fname);
+        if (ereg != null) {
+            var sz = enum_size(ereg);
+            var tag = variant_tag(ereg, fname);
+            var fb = c2.temp_base + 8 + c2.ntemp;
+            c2.ntemp = c2.ntemp + 1;
+            c2 = emit_mov_imm(c2, "x0", sz);
+            c2 = c_emit(c2, "    bl _malloc\n    str x0, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "]\n    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "]\n");
+            c2 = emit_mov_imm(c2, "x10", tag);
+            c2 = c_emit(c2, "    str x10, [x9]\n");
+            var ei = 0;
+            while (ei < argc) {
+                c2 = c_emit(c2, "    ldr x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * fb);
+                c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * (argbase + ei));
+                c2 = c_emit(c2, "]\n    str x10, [x9, #");
+                c2 = c_emit_i(c2, 8 + 8 * ei);
+                c2 = c_emit(c2, "]\n");
+                ei = ei + 1;
+            }
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "]\n    str x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        // struct construction: name is a struct; malloc size, store fields at
+        // 8*index (declaration order; args were parsed in source order)
+        var sreg = b_struct_by_name(c2.structs, fname);
+        if (sreg != null) {
+            var sz = struct_size(sreg);
+            var fb = c2.temp_base + 8 + c2.ntemp;
+            c2.ntemp = c2.ntemp + 1;
+            c2 = emit_mov_imm(c2, "x0", sz);
+            c2 = c_emit(c2, "    bl _malloc\n    str x0, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "]\n");
+            var fi = 0;
+            var fac = args;
+            while (fi < argc) {
+                // field index fi -> byte offset 8*fi (declaration order)
+                c2 = c_emit(c2, "    ldr x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * fb);
+                c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * (argbase + fi));
+                c2 = c_emit(c2, "]\n    str x10, [x9, #");
+                c2 = c_emit_i(c2, 8 * fi);
+                c2 = c_emit(c2, "]\n");
+                fi = fi + 1;
+            }
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "]\n    str x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        // print is a builtin: printf with Lfmt based on arg type.
+        // AAPCS64 variadic: printf on Apple reads varargs from the caller's stack
+        // argument area at [sp], so the value must be stored there as well as in x1
+        // (mirrors emit_print_move in src/codegen.rs).
+        if (strcmp(fname, "print") == 0) {
+            // FZ-ABI-009: print() with no args prints an empty line (the
+            // interpreter oracle's bare "\n"). A NULL %s arg used to fault
+            // on the freestanding path and print "(null)" hosted.
+            if (argc == 0) {
+                c2 = c_emit(c2, "    adrp x1, Lstr_empty@PAGE\n");
+                c2 = c_emit(c2, "    add x1, x1, Lstr_empty@PAGEOFF\n");
+                c2 = c_emit(c2, "    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+                return c2;
+            }
+            var isstr = expr_is_str(nth_arg(args, 0), env, c2.structs, c2.fns);
+            // FZ-FRONT-010: print(bool) emits "true"/"false".
+            var isbool = expr_is_bool(nth_arg(args, 0), env, c2.structs, c2.fns);
+            c2 = c_emit(c2, "    mov x1, x0\n    str x1, [sp]\n");
+            if (isbool == 1) {
+                // select Lstr_true/Lstr_false by the value in x1
+                var lbl = c_fresh_label(c2);
+                c2 = c_emit(c2, "    cmp x1, xzr\n");
+                c2 = c_emit(c2, "    adrp x1, Lstr_false@PAGE\n    add x1, x1, Lstr_false@PAGEOFF\n");
+                c2 = c_emit(c2, "    b.eq ");
+                c2 = c_emit(c2, lbl);
+                c2 = c_emit(c2, "\n");
+                c2 = c_emit(c2, "    adrp x1, Lstr_true@PAGE\n    add x1, x1, Lstr_true@PAGEOFF\n");
+                c2 = c_emit(c2, lbl);
+                c2 = c_emit(c2, ":\n    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+            } else if (isstr == 1) {
+                c2 = c_emit(c2, "    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
+            } else {
+                c2 = c_emit(c2, "    adrp x0, Lfmt_i@PAGE\n    add x0, x0, Lfmt_i@PAGEOFF\n    bl _printf\n");
+            }
+        } else if (strcmp(fname, "cat") == 0) {
+            c2 = c_emit(c2, "    bl _ore_cat\n");
+        } else if (strcmp(fname, "itoa") == 0) {
+            c2 = c_emit(c2, "    bl _ore_itoa\n");
+        } else if (strcmp(fname, "len") == 0) {
+            c2 = c_emit(c2, "    bl _strlen\n");
+        } else if (strcmp(fname, "strcmp") == 0) {
+            c2 = c_emit(c2, "    bl _strcmp\n");
+        } else if (strcmp(fname, "code") == 0) {
+            // code(s, i) -> s[i] (byte): ldrb from [x0 + x1]
+            c2 = c_emit(c2, "    ldrb w0, [x0, x1]\n");
+        } else if (strcmp(fname, "slice") == 0) {
+            c2 = c_emit(c2, "    bl _ore_slice\n");
+        } else {
+            c2 = c_emit(c2, "    bl _");
+            c2 = c_emit(c2, fname);
+            c2 = c_emit(c2, "\n");
+        }
+        c2 = c_emit(c2, "    str x0, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    return c2;
+}
+
+// emit a 64-bit immediate (two's complement, may be negative — hex literals
+// like 0xffffffffffff8000 parse to negative ints) into reg via movz/movk
+// chains. Chunks extracted with bitwise ops so negative values wrap to their
+// unsigned 16-bit fields (0..65535).
+fn emit_mov_imm(c: Ctx, reg: str, v: int) -> Ctx {
+    var c2 = c;
+    var c0 = v & 65535;
+    var c1 = (v >> 16) & 65535;
+    var c2v = (v >> 32) & 65535;
+    var c3 = (v >> 48) & 65535;
+    c2 = c_emit(c2, "    movz ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", #");
+    c2 = c_emit_i(c2, c0);
+    c2 = c_emit(c2, "\n");
+    if (c1 != 0) {
+        c2 = c_emit(c2, "    movk ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", #");
+        c2 = c_emit_i(c2, c1);
+        c2 = c_emit(c2, ", lsl #16\n");
+    }
+    if (c2v != 0) {
+        c2 = c_emit(c2, "    movk ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", #");
+        c2 = c_emit_i(c2, c2v);
+        c2 = c_emit(c2, ", lsl #32\n");
+    }
+    if (c3 != 0) {
+        c2 = c_emit(c2, "    movk ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", #");
+        c2 = c_emit_i(c2, c3);
+        c2 = c_emit(c2, ", lsl #48\n");
+    }
+    return c2;
+}
+
+fn emit_load_int(c: Ctx, slot: int, v: int) -> Ctx {
+    var c2 = c;
+    c2 = emit_mov_imm(c2, "x9", v);
+    c2 = c_emit(c2, "    str x9, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * slot);
+    c2 = c_emit(c2, "]\n");
+    return c2;
+}
+
+fn emit_int_op(c: Ctx, op: int, slot: int, a: int, b: int) -> Ctx {
+    var c2 = c;
+    c2 = c_emit(c2, "    ldr x9, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * a);
+    c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * b);
+    c2 = c_emit(c2, "]\n");
+    if (op == 0) { c2 = c_emit(c2, "    add x9, x9, x10\n"); }
+    if (op == 1) { c2 = c_emit(c2, "    sub x9, x9, x10\n"); }
+    if (op == 2) { c2 = c_emit(c2, "    mul x9, x9, x10\n"); }
+    if (op == 3) { c2 = c_emit(c2, "    sdiv x9, x9, x10\n"); }
+    if (op == 6) { c2 = c_emit(c2, "    neg x9, x9\n"); }
+    if (op == 7) { c2 = c_emit(c2, "    eor x9, x9, #1\n"); }
+    if (op == 20) { c2 = c_emit(c2, "    and x9, x9, x10\n"); }
+    if (op == 21) { c2 = c_emit(c2, "    orr x9, x9, x10\n"); }
+    if (op == 22) { c2 = c_emit(c2, "    and x9, x9, x10\n"); }
+    if (op == 23) { c2 = c_emit(c2, "    orr x9, x9, x10\n"); }
+    if (op == 24) { c2 = c_emit(c2, "    eor x9, x9, x10\n"); }
+    if (op == 25) { c2 = c_emit(c2, "    lsl x9, x9, x10\n"); }
+    if (op == 26) { c2 = c_emit(c2, "    asr x9, x9, x10\n"); }
+    if (op == 27) { c2 = c_emit(c2, "    sdiv x11, x9, x10\n    msub x9, x10, x11, x9\n"); }
+    if (op == 12) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, eq\n"); }
+    if (op == 13) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ne\n"); }
+    if (op == 10) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, lt\n"); }
+    if (op == 11) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, gt\n"); }
+    if (op == 14) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, le\n"); }
+    if (op == 15) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ge\n"); }
+    c2 = c_emit(c2, "    str x9, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * slot);
+    c2 = c_emit(c2, "]\n");
+    return c2;
+}
+
+// ---------------- statement codegen ----------------
+// emit_stmt(s, c, next_slot) emits code; returns updated ctx. `next_slot` is
+// the next free local slot (locals allocated in order).
+
+fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
+    var c2 = c;
+    // Temps are only live within a single statement: reset the per-statement
+    // temp counter here so a function with many statements never overruns its
+    // temp region (nlocals + 256 frame budget). Match subject/tag/bind slots
+    // live in a separate persistent region (see emit_match / mtemp).
+    c2.ntemp = 0;
+    var env = env;
+    var tag = -1;
+    match (s) {
+        SSeq(h, t) => { tag = 0; }
+        SLet(n, e) => { tag = 1; }
+        SVarDecl(n, e) => { tag = 1; }
+        SAssign(n, e) => { tag = 2; }
+        SReturn(e) => { tag = 3; }
+        SExpr(e) => { tag = 4; }
+        SIf(c2, a, b) => { tag = 5; }
+        SWhile(c2, b) => { tag = 6; }
+        SIndexSet(a, i, v) => { tag = 10; }
+        SFieldSet(a, f, v) => { tag = 11; }
+        SMatch(e, arms) => { tag = 12; }
+        SBreak => { tag = 7; }
+        SContinue => { tag = 8; }
+        SNop => { tag = 9; }
+        _ => { tag = 9; }
+    }
+    if (tag == 0) {
+        var h = SNop; var t = SNop;
+        match (s) { SSeq(x, y) => { h = x; t = y; } _ => {} }
+        c2 = emit_stmt(h, c2, next_slot, env, epi);
+        // locals declared in h consumed next_slot..; find how many
+        var nl = count_locals(h);
+        c2 = emit_stmt(t, c2, next_slot + nl, env, epi);
+        return c2;
+    }
+    if (tag == 1) {
+        var n = "";
+        var e = ENull;
+        match (s) { SLet(x, y) => { n = x; e = y; } _ => {} }
+        match (s) { SVarDecl(x, y) => { n = x; e = y; } _ => {} }
+        c2 = emit_expr(e, c2, next_slot, env);
+        // record the local's slot and type so EVar/print can resolve it:
+        // 2 = bool, 3 = str, 5+ = struct type id
+        var ty = 0;
+        if (expr_is_bool(e, env, c2.structs, c2.fns) == 1) { ty = 2; }
+        if (expr_is_str(e, env, c2.structs, c2.fns) == 1) { ty = 3; }
+        var stid = expr_type_id(e, env, c2.structs, c2.fns);
+        if (stid > 0) { ty = stid; }
+        ve_add(env, n, next_slot, ty, 0);
+        return c2;
+    }
+    if (tag == 2) {
+        var n = "";
+        var e = ENull;
+        match (s) { SAssign(x, y) => { n = x; e = y; } _ => {} }
+        var vslot = ve_lookup_slot(env, n);
+        if (vslot < 0) { vslot = next_slot; }
+        c2 = emit_expr(e, c2, vslot, env);
+        return c2;
+    }
+    if (tag == 3) {
+        var e = ENull;
+        match (s) { SReturn(x) => { e = x; } _ => {} }
+        var rslot = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(e, c2, rslot, env);
+        c2 = c_emit(c2, "    ldr x0, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * rslot);
+        c2 = c_emit(c2, "]\n    b ");
+        c2 = c_emit(c2, epi);
+        c2 = c_emit(c2, "\n");
+        return c2;
+    }
+    if (tag == 4) {
+        var e = ENull;
+        match (s) { SExpr(x) => { e = x; } _ => {} }
+        var eslot = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        return emit_expr(e, c2, eslot, env);
+    }
+    if (tag == 5) {
+        var cc = ENull; var a = SNop; var b = SNop;
+        match (s) { SIf(x, y, z) => { cc = x; a = y; b = z; } _ => {} }
+        var ltrue = c_fresh_label(c2);
+        var lend = c_fresh_label(c2);
+        // eval cond into a fresh temp slot (never a local's slot), branch
+        var cslot = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(cc, c2, cslot, env);
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * cslot);
+        c2 = c_emit(c2, "]\n    cbnz x9, ");
+        c2 = c_emit(c2, ltrue);
+        c2 = c_emit(c2, "\n");
+        var nl = count_locals(a);
+        // branch locals are scoped: restore the env head afterwards
+        var saved_head5 = env.head;
+        c2 = emit_stmt(b, c2, next_slot + 1, env, epi);
+        c2 = c_emit(c2, "    b ");
+        c2 = c_emit(c2, lend);
+        c2 = c_emit(c2, "\n");
+        c2 = c_emit(c2, ltrue);
+        c2 = c_emit(c2, ":\n");
+        c2 = emit_stmt(a, c2, next_slot + 1, env, epi);
+        env.head = saved_head5;
+        c2 = c_emit(c2, lend);
+        c2 = c_emit(c2, ":\n");
+        return c2;
+    }
+    if (tag == 6) {
+        var cc = ENull; var b = SNop;
+        match (s) { SWhile(x, y) => { cc = x; b = y; } _ => {} }
+        var ltop = c_fresh_label(c2);
+        var lend = c_fresh_label(c2);
+        // thread loop labels so SBreak/SContinue in the body can target them;
+        // restore the enclosing loop's labels afterwards
+        var saved_br = c2.lbreak;
+        var saved_ct = c2.lcont;
+        c2.lbreak = lend;
+        c2.lcont = ltop;
+        c2 = c_emit(c2, ltop);
+        c2 = c_emit(c2, ":\n");
+        var cslot = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(cc, c2, cslot, env);
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * cslot);
+        c2 = c_emit(c2, "]\n    cbz x9, ");
+        c2 = c_emit(c2, lend);
+        c2 = c_emit(c2, "\n");
+        // body locals are scoped to the loop body: restore the env head after
+        var saved_head6 = env.head;
+        c2 = emit_stmt(b, c2, next_slot + 1, env, epi);
+        env.head = saved_head6;
+        c2 = c_emit(c2, "    b ");
+        c2 = c_emit(c2, ltop);
+        c2 = c_emit(c2, "\n");
+        c2 = c_emit(c2, lend);
+        c2 = c_emit(c2, ":\n");
+        c2.lbreak = saved_br;
+        c2.lcont = saved_ct;
+        return c2;
+    }
+    if (tag == 7) {
+        // SBreak: jump to the enclosing loop's end label
+        if (len(c2.lbreak) > 0) {
+            c2 = c_emit(c2, "    b ");
+            c2 = c_emit(c2, c2.lbreak);
+            c2 = c_emit(c2, "\n");
+        }
+        return c2;
+    }
+    if (tag == 8) {
+        // SContinue: jump to the enclosing loop's top label
+        if (len(c2.lcont) > 0) {
+            c2 = c_emit(c2, "    b ");
+            c2 = c_emit(c2, c2.lcont);
+            c2 = c_emit(c2, "\n");
+        }
+        return c2;
+    }
+    if (tag == 10) {
+        // a[i] = v : [a + 8*i] = v. The frontend stores the full postfix as
+        // `a` (an EIndex node) with the index field ENull; extract base/idx.
+        var a = ENull; var i = ENull; var v = ENull;
+        match (s) { SIndexSet(x, y, z) => { a = x; i = y; v = z; } _ => {} }
+        var base = a;
+        var idx = i;
+        var isnull = 0;
+        match (i) {
+            ENull => { isnull = 1; }
+            _ => { isnull = 0; }
+        }
+        if (isnull == 1) {
+            // unwrap EIndex(base, idx)
+            var b2 = ENull; var i2 = ENull;
+            match (a) {
+                EIndex(x, y) => { b2 = x; i2 = y; }
+                _ => { b2 = a; i2 = ENull; }
+            }
+            base = b2;
+            idx = i2;
+        }
+        var t0 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        var t1 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        var t2 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(base, c2, t0, env);
+        c2 = emit_expr(idx, c2, t1, env);
+        c2 = emit_expr(v, c2, t2, env);
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t0);
+        c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t1);
+        c2 = c_emit(c2, "]\n    ldr x11, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t2);
+        c2 = c_emit(c2, "]\n    lsl x10, x10, #3\n    str x11, [x9, x10]\n");
+        return c2;
+    }
+    if (tag == 11) {
+        // a.f = v : [a + off] = v
+        var a = ENull; var f = ""; var v = ENull;
+        match (s) { SFieldSet(x, y, z) => { a = x; f = y; v = z; } _ => {} }
+        var off = field_offset_any(c2.structs, f);
+        // See the EFieldGet note — the silent off=0 fallback for
+        // unknown fields is removed; reject loudly if the frontend ever
+        // regresses (FZ-FRONT-002).
+        if (off < 0) {
+            c2 = c_emit(c2, ".fzerr unknown field '");
+            c2 = c_emit(c2, f);
+            c2 = c_emit(c2, "'\n");
+            return c2;
+        }
+        var sid = expr_type_id(a, env, c2.structs, c2.fns);
+        if (sid > 0) {
+            var off2 = field_offset(c2.structs, sid, f);
+            if (off2 >= 0) { off = off2; }
+        }
+        var t0 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        var t1 = c2.temp_base + 8 + c2.ntemp;
+        c2.ntemp = c2.ntemp + 1;
+        c2 = emit_expr(a, c2, t0, env);
+        c2 = emit_expr(v, c2, t1, env);
+        c2 = c_emit(c2, "    ldr x9, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t0);
+        c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * t1);
+        c2 = c_emit(c2, "]\n    str x10, [x9, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    if (tag == 12) {
+        // SMatch: match(subj) { V1(b1,..) => {..} _ => {..} }
+        var subj = ENull; var arms = null;
+        match (s) { SMatch(e, a) => { subj = e; arms = a; } _ => {} }
+        return emit_match(c2, subj, arms, next_slot, env, epi);
+    }
+    return c2;
+}
+
+// ---------------- function codegen ----------------
+// emit_fn(f: FnSig, c) emits a whole function. Params: params are the first
+// nparams slots. Locals follow.
+
+fn count_params(p: ptr<Param>) -> int {
+    var n = 0;
+    var cur = p;
+    while (cur != null) { n = n + 1; cur = cur.next; }
+    return n;
+}
+
+// match statement codegen: arms is a typed ptr<MatchArm> so field access works.
+fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarEnv, epi: str) -> Ctx {
+    var c2 = c;
+    // binds are scoped to the match arms: snapshot the env head and restore it
+    // at the end so arm bind names never shadow outer locals/params afterwards
+    // (mirrors the Rust backend's per-arm push_scope/pop_scope).
+    var saved_head = env.head;
+    // Subject, tag and payload binds must survive the arm bodies, which reset
+    // the per-statement temp counter (ntemp). Use the monotonic mtemp region.
+    var s0 = c2.temp_base + 8 + c2.mtemp;
+    c2.mtemp = c2.mtemp + 1;
+    var st = c2.temp_base + 8 + c2.mtemp;
+    c2.mtemp = c2.mtemp + 1;
+    c2 = emit_expr(subj, c2, s0, env);
+    c2 = c_emit(c2, "    ldr x9, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * s0);
+    c2 = c_emit(c2, "]\n    ldr x9, [x9]\n    str x9, [x29, #");
+    c2 = c_emit_i(c2, 16 + 8 * st);
+    c2 = c_emit(c2, "]\n");
+    // which enum is the subject? derive from the first non-wildcard arm's variant
+    var ed = null;
+    var arm = arms;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0 && ed == null) {
+            ed = enum_with_variant(c2.enums, arm.variant);
+        }
+        arm = arm.next;
+    }
+    var lend = c_fresh_label(c2);
+    // arm labels derived deterministically from a match-unique base so any
+    // number of arms works: arm ci's label is <base><ci>, recomputed identically
+    // in the compare pass and the body pass.
+    var lbase = c_fresh_label(c2);
+    // first pass: compares for non-wildcard arms
+    arm = arms;
+    var ci = 0;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0) {
+            var t = variant_tag(ed, arm.variant);
+            c2 = c_emit(c2, "    ldr x9, [x29, #");
+            c2 = c_emit_i(c2, 16 + 8 * st);
+            c2 = c_emit(c2, "]\n    movz x10, #");
+            c2 = c_emit_i(c2, t);
+            c2 = c_emit(c2, "\n    cmp x9, x10\n    b.eq ");
+            c2 = c_emit(c2, cat(lbase, itoa(ci)));
+            c2 = c_emit(c2, "\n");
+            ci = ci + 1;
+        }
+        arm = arm.next;
+    }
+    // second pass part 1: emit the wildcard arm body as a fallthrough (the
+    // unmatched path lands here), then jump past the concrete bodies.
+    // (arms are prepended, so walk the whole list; the wildcard's body runs
+    // once, unconditionally, after all compares)
+    arm = arms;
+    var any_wild = 0;
+    var wbody = SNop;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") == 0) {
+            any_wild = 1;
+            // bind payloads then emit body (wildcard has none, but be safe)
+            // binds were prepended while parsing (reversed): chain position i
+            // maps to payload offset 8+8*(count-1-i)
+            var wbinds = arm.binds;
+            var wnb = 0;
+            var wc = wbinds;
+            while (true) {
+                var wt2 = -1;
+                match (wc) {
+                    ECons(h, t) => { wt2 = 0; }
+                    _ => { wt2 = 1; }
+                }
+                if (wt2 == 1) { break; }
+                wnb = wnb + 1;
+                var wtt = ENull;
+                match (wc) {
+                    ECons(x, y) => { wtt = y; }
+                    _ => { wtt = ENull; }
+                }
+                wc = wtt;
+            }
+            var wfi = wnb - 1;
+            wbinds = arm.binds;
+            while (true) {
+                var wt = -1;
+                match (wbinds) {
+                    ECons(h, t) => { wt = 0; }
+                    _ => { wt = 1; }
+                }
+                if (wt == 1) { break; }
+                var wh = ENull; var wtl = ENull;
+                match (wbinds) {
+                    ECons(x, y) => { wh = x; wtl = y; }
+                    _ => { wh = ENull; wtl = ENull; }
+                }
+                var wbn = "";
+                match (wh) { EStr(s2) => { wbn = s2; } _ => { wbn = ""; } }
+                var wslot = c2.temp_base + 8 + c2.mtemp;
+                c2.mtemp = c2.mtemp + 1;
+                c2 = c_emit(c2, "    ldr x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * s0);
+                c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
+                c2 = c_emit_i(c2, 8 + 8 * wfi);
+                c2 = c_emit(c2, "]\n    str x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * wslot);
+                c2 = c_emit(c2, "]\n");
+                ve_add(env, wbn, wslot, 0, 0);
+                wfi = wfi - 1;
+                wbinds = wtl;
+            }
+            c2 = emit_stmt(arm.body, c2, next_slot, env, epi);
+            c2 = c_emit(c2, "    b ");
+            c2 = c_emit(c2, lend);
+            c2 = c_emit(c2, "\n");
+        }
+        arm = arm.next;
+    }
+    if (any_wild == 0) {
+        // no wildcard: unmatched tags fall to the end
+        c2 = c_emit(c2, "    b ");
+        c2 = c_emit(c2, lend);
+        c2 = c_emit(c2, "\n");
+    }
+    // second pass part 2: emit concrete arm bodies at their labels
+    arm = arms;
+    var bi = 0;
+    while (arm != null) {
+        if (strcmp(arm.variant, "_") != 0) {
+            c2 = c_emit(c2, cat(lbase, itoa(bi)));
+            c2 = c_emit(c2, ":\n");
+            // bind payloads: binds is ECons chain of EStr names; payload fi at [s0+8+8*fi].
+            // binds were prepended while parsing (reversed): chain position i
+            // maps to payload offset 8+8*(count-1-i)
+            var binds = arm.binds;
+            var nb = 0;
+            var bc2 = binds;
+            while (true) {
+                var bt2 = -1;
+                match (bc2) {
+                    ECons(h, t) => { bt2 = 0; }
+                    _ => { bt2 = 1; }
+                }
+                if (bt2 == 1) { break; }
+                nb = nb + 1;
+                var btt = ENull;
+                match (bc2) {
+                    ECons(x, y) => { btt = y; }
+                    _ => { btt = ENull; }
+                }
+                bc2 = btt;
+            }
+            var fi = nb - 1;
+            binds = arm.binds;
+            while (true) {
+                var btag = -1;
+                match (binds) {
+                    ECons(h, t) => { btag = 0; }
+                    _ => { btag = 1; }
+                }
+                if (btag == 1) { break; }
+                var h = ENull; var t = ENull;
+                match (binds) {
+                    ECons(x, y) => { h = x; t = y; }
+                    _ => { h = ENull; t = ENull; }
+                }
+                var bn = "";
+                match (h) { EStr(s2) => { bn = s2; } _ => { bn = ""; } }
+                var bslot = c2.temp_base + 8 + c2.mtemp;
+                c2.mtemp = c2.mtemp + 1;
+                c2 = c_emit(c2, "    ldr x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * s0);
+                c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
+                c2 = c_emit_i(c2, 8 + 8 * fi);
+                c2 = c_emit(c2, "]\n    str x9, [x29, #");
+                c2 = c_emit_i(c2, 16 + 8 * bslot);
+                c2 = c_emit(c2, "]\n");
+                ve_add(env, bn, bslot, variant_payload_ty(ed, arm.variant, fi), 0);
+                fi = fi - 1;
+                binds = t;
+            }
+            c2 = emit_stmt(arm.body, c2, next_slot, env, epi);
+            c2 = c_emit(c2, "    b ");
+            c2 = c_emit(c2, lend);
+            c2 = c_emit(c2, "\n");
+            bi = bi + 1;
+        }
+        arm = arm.next;
+    }
+    c2 = c_emit(c2, lend);
+    c2 = c_emit(c2, ":\n");
+    env.head = saved_head;
+    return c2;
+}
+
+fn emit_fn(f: FnSig, c: Ctx) -> Ctx {
+    var c2 = c;
+    var nparams = count_params(f.params);
+    var nlocals = nparams + count_locals(f.body);
+    c2.temp_base = nlocals;
+    c2.ntemp = 0;
+    c2.mtemp = 0;
+    // Temps accumulate per statement across the whole function (ntemp is never
+    // reset between statements; slots are reused only within one expression),
+    // so budget generously: 16 + 8*(nlocals + 256). Frames stay small for the
+    // compiler itself (largest fn ~90 locals) but a deeply nested statement can
+    // use a few dozen temps.
+    var frame = 16 + 8 * (nlocals + 256);
+    // align the frame to 16 bytes (required before bl to libc); use
+    // div/mul since the ORE frontend has no % token
+    var rem = frame - (frame / 16) * 16;
+    if (rem != 0) { frame = frame + 8; }
+    c2 = c_emit(c2, ".p2align 2\n.globl _");
+    c2 = c_emit(c2, f.name);
+    c2 = c_emit(c2, "\n_");
+    c2 = c_emit(c2, f.name);
+    c2 = c_emit(c2, ":\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+    // allocate frame
+    c2 = emit_mov_imm(c2, "x16", frame);
+    c2 = c_emit(c2, "    sub sp, sp, x16\n");
+    // store params x0..x7 into slots 0..nparams-1
+    var i = 0;
+    while (i < nparams) {
+        c2 = c_emit(c2, "    str x");
+        c2 = c_emit_i(c2, i);
+        c2 = c_emit(c2, ", [x29, #");
+        c2 = c_emit_i(c2, 16 + 8 * i);
+        c2 = c_emit(c2, "]\n");
+        i = i + 1;
+    }
+    var e2 = env_from_params(f.params);
+    var epi = c_fresh_label(c2);
+    c2 = emit_stmt(f.body, c2, nparams, e2, epi);
+    c2 = c_emit(c2, epi);
+    c2 = c_emit(c2, ":\n");
+    c2 = emit_mov_imm(c2, "x16", frame);
+    c2 = c_emit(c2, "    add sp, sp, x16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n    ret\n");
+    return c2;
+}
+
+// ---------------- program codegen ----------------
+// emit_program(fns) -> the whole .s file. Only emits functions; sections and
+// runtime helpers are appended by the caller (or slice 2 adds them).
+
+fn emit_runtime(c: Ctx) -> Ctx {
+    var c2 = c;
+    c2 = c_emit(c2, "_ore_slice:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x29, sp\n");
+    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x21, x22, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x23, x24, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x19, x0\n");
+    c2 = c_emit(c2, "    mov x21, x1\n");
+    c2 = c_emit(c2, "    mov x22, x2\n");
+    // FZ-ABI-002: slice(s,a,b) = s[a..b), and bounds are enforced exactly
+    // like the interpreter oracle: reject a<0 || b<a || b>len(s) BEFORE any
+    // memory is touched. len = strlen(src) (all ORE strings are NUL-
+    // terminated). Rejection is deterministic (message + exit) and can
+    // never corrupt memory — the malformed lengths never reach _malloc.
+    c2 = c_emit(c2, "    mov x0, x19\n");
+    c2 = c_emit(c2, "    bl _strlen\n");
+    c2 = c_emit(c2, "    mov x20, x0\n");      // x20 = n = len(src)
+    c2 = c_emit(c2, "    cmp x21, xzr\n");
+    c2 = c_emit(c2, "    b.lt Lslice_trap\n"); // a < 0
+    c2 = c_emit(c2, "    cmp x22, x21\n");
+    c2 = c_emit(c2, "    b.lt Lslice_trap\n"); // b < a
+    c2 = c_emit(c2, "    cmp x22, x20\n");
+    c2 = c_emit(c2, "    b.gt Lslice_trap\n"); // b > n
+    c2 = c_emit(c2, "    sub x23, x22, x21\n");// len = b - a (>= 0 now)
+    c2 = c_emit(c2, "    add x4, x23, #1\n");
+    c2 = c_emit(c2, "    mov x0, x4\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    mov x20, x0\n");
+    c2 = c_emit(c2, "    mov x24, xzr\n");
+    c2 = c_emit(c2, "Lslice_loop:\n");
+    c2 = c_emit(c2, "    cmp x24, x23\n");
+    c2 = c_emit(c2, "    b.ge Lslice_done\n");
+    c2 = c_emit(c2, "    add x7, x21, x24\n");
+    c2 = c_emit(c2, "    add x7, x19, x7\n");
+    c2 = c_emit(c2, "    ldrb w8, [x7]\n");
+    c2 = c_emit(c2, "    add x10, x20, x24\n");
+    c2 = c_emit(c2, "    strb w8, [x10]\n");
+    c2 = c_emit(c2, "    add x24, x24, #1\n");
+    c2 = c_emit(c2, "    b Lslice_loop\n");
+    c2 = c_emit(c2, "Lslice_done:\n");
+    c2 = c_emit(c2, "    add x10, x20, x23\n");
+    c2 = c_emit(c2, "    strb wzr, [x10]\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    ldp x23, x24, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, "Lslice_trap:\n");
+    c2 = c_emit(c2, "    adrp x0, Lslice_err@PAGE\n");
+    c2 = c_emit(c2, "    add x0, x0, Lslice_err@PAGEOFF\n");
+    c2 = c_emit(c2, "    bl _printf\n");
+    c2 = c_emit(c2, "    mov x0, #1\n");
+    c2 = c_emit(c2, "    bl _exit\n");
+    c2 = c_emit(c2, "    b Lslice_trap\n");
+    c2 = c_emit(c2, ".p2align 2\n");
+    c2 = c_emit(c2, "_ore_cat:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x29, sp\n");
+    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x21, x22, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x23, x24, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x19, x0\n");
+    c2 = c_emit(c2, "    mov x20, x1\n");
+    c2 = c_emit(c2, "    mov x0, x19\n");
+    c2 = c_emit(c2, "    bl _strlen\n");
+    c2 = c_emit(c2, "    mov x21, x0\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    bl _strlen\n");
+    c2 = c_emit(c2, "    mov x22, x0\n");
+    c2 = c_emit(c2, "    add x4, x21, x22\n");
+    c2 = c_emit(c2, "    add x4, x4, #1\n");
+    c2 = c_emit(c2, "    mov x0, x4\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    mov x23, x0\n");
+    c2 = c_emit(c2, "    mov x24, xzr\n");
+    c2 = c_emit(c2, "Lcat_a:\n");
+    c2 = c_emit(c2, "    cmp x24, x21\n");
+    c2 = c_emit(c2, "    b.ge Lcat_cp_b\n");
+    c2 = c_emit(c2, "    ldrb w8, [x19, x24]\n");
+    c2 = c_emit(c2, "    strb w8, [x23, x24]\n");
+    c2 = c_emit(c2, "    add x24, x24, #1\n");
+    c2 = c_emit(c2, "    b Lcat_a\n");
+    c2 = c_emit(c2, "Lcat_cp_b:\n");
+    c2 = c_emit(c2, "    mov x24, xzr\n");
+    c2 = c_emit(c2, "Lcat_b:\n");
+    c2 = c_emit(c2, "    cmp x24, x22\n");
+    c2 = c_emit(c2, "    b.ge Lcat_end\n");
+    c2 = c_emit(c2, "    add x11, x23, x21\n");
+    c2 = c_emit(c2, "    add x11, x11, x24\n");
+    c2 = c_emit(c2, "    ldrb w8, [x20, x24]\n");
+    c2 = c_emit(c2, "    strb w8, [x11]\n");
+    c2 = c_emit(c2, "    add x24, x24, #1\n");
+    c2 = c_emit(c2, "    b Lcat_b\n");
+    c2 = c_emit(c2, "Lcat_end:\n");
+    c2 = c_emit(c2, "    add x10, x23, x21\n");
+    c2 = c_emit(c2, "    add x10, x10, x22\n");
+    c2 = c_emit(c2, "    strb wzr, [x10]\n");
+    c2 = c_emit(c2, "    mov x0, x23\n");
+    c2 = c_emit(c2, "    ldp x23, x24, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n");
+    c2 = c_emit(c2, "_ore_itoa:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x29, sp\n");
+    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x21, x22, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x23, x24, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x19, x0\n");
+    c2 = c_emit(c2, "    mov x20, xzr\n");
+    c2 = c_emit(c2, "    cmp x19, xzr\n");
+    c2 = c_emit(c2, "    b.ge Litoa_pos\n");
+    c2 = c_emit(c2, "    mov x20, #1\n");
+    c2 = c_emit(c2, "    neg x19, x19\n");
+    c2 = c_emit(c2, "Litoa_pos:\n");
+    c2 = c_emit(c2, "    mov x0, #24\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    mov x23, x0\n");
+    c2 = c_emit(c2, "    mov x24, xzr\n");
+    c2 = c_emit(c2, "Litoa_loop:\n");
+    c2 = c_emit(c2, "    mov x0, x19\n");
+    c2 = c_emit(c2, "    mov x1, #10\n");
+    // FZ-ABI-001: udiv (unsigned) so INT64_MIN's wrapped magnitude
+    // (2^63, still negative in signed view) extracts the correct digits —
+    // sdiv produced garbage for it (and the old code's digit loop only
+    // converged to 0 by accident of signed truncation).
+    c2 = c_emit(c2, "    udiv x21, x0, x1\n");
+    c2 = c_emit(c2, "    msub x22, x21, x1, x19\n");
+    c2 = c_emit(c2, "    mov x19, x21\n");
+    c2 = c_emit(c2, "    add x22, x22, #48\n");
+    c2 = c_emit(c2, "    add x10, x23, x24\n");
+    c2 = c_emit(c2, "    strb w22, [x10]\n");
+    c2 = c_emit(c2, "    add x24, x24, #1\n");
+    c2 = c_emit(c2, "    cmp x19, xzr\n");
+    c2 = c_emit(c2, "    b.ne Litoa_loop\n");
+    c2 = c_emit(c2, "    cmp x20, xzr\n");
+    c2 = c_emit(c2, "    b.eq Litoa_noneg\n");
+    c2 = c_emit(c2, "    add x10, x23, x24\n");
+    c2 = c_emit(c2, "    mov w8, #45\n");
+    c2 = c_emit(c2, "    strb w8, [x10]\n");
+    c2 = c_emit(c2, "    add x24, x24, #1\n");
+    c2 = c_emit(c2, "Litoa_noneg:\n");
+    c2 = c_emit(c2, "    mov x21, xzr\n");
+    c2 = c_emit(c2, "    sub x22, x24, #1\n");
+    c2 = c_emit(c2, "Litoa_rev:\n");
+    c2 = c_emit(c2, "    cmp x21, x22\n");
+    c2 = c_emit(c2, "    b.ge Litoa_revdone\n");
+    c2 = c_emit(c2, "    add x10, x23, x21\n");
+    c2 = c_emit(c2, "    ldrb w8, [x10]\n");
+    c2 = c_emit(c2, "    add x11, x23, x22\n");
+    c2 = c_emit(c2, "    ldrb w9, [x11]\n");
+    c2 = c_emit(c2, "    strb w9, [x10]\n");
+    c2 = c_emit(c2, "    strb w8, [x11]\n");
+    c2 = c_emit(c2, "    add x21, x21, #1\n");
+    c2 = c_emit(c2, "    sub x22, x22, #1\n");
+    c2 = c_emit(c2, "    b Litoa_rev\n");
+    c2 = c_emit(c2, "Litoa_revdone:\n");
+    c2 = c_emit(c2, "    add x10, x23, x24\n");
+    c2 = c_emit(c2, "    strb wzr, [x10]\n");
+    c2 = c_emit(c2, "    mov x0, x23\n");
+    c2 = c_emit(c2, "    ldp x23, x24, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n");
+    c2 = c_emit(c2, "_ore_argc:\n");
+    c2 = c_emit(c2, "    adrp x0, _ore_argc_data@PAGE\n");
+    c2 = c_emit(c2, "    ldr x0, [x0, _ore_argc_data@PAGEOFF]\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n");
+    c2 = c_emit(c2, "_ore_arg:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x29, sp\n");
+    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x21, x22, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x19, x0\n");
+    c2 = c_emit(c2, "    adrp x2, _ore_argc_data@PAGE\n");
+    c2 = c_emit(c2, "    ldr x2, [x2, _ore_argc_data@PAGEOFF]\n");
+    // FZ-ABI-012: bound the index against argc; out-of-range (or a missing
+    // argv array / NULL entry) returns the empty string — the same failure
+    // contract as _ore_read_file. Unchecked indexing used to read past the
+    // argv array (or address 0 on the default kernel boot, where argv=0).
+    c2 = c_emit(c2, "    cmp x19, xzr\n");
+    c2 = c_emit(c2, "    b.lt Larg_empty\n");
+    c2 = c_emit(c2, "    cmp x19, x2\n");
+    c2 = c_emit(c2, "    b.ge Larg_empty\n");
+    c2 = c_emit(c2, "    adrp x2, _ore_argv_data@PAGE\n");
+    c2 = c_emit(c2, "    ldr x2, [x2, _ore_argv_data@PAGEOFF]\n");
+    c2 = c_emit(c2, "    cbz x2, Larg_empty\n");
+    c2 = c_emit(c2, "    ldr x22, [x2, x19, lsl #3]\n");
+    c2 = c_emit(c2, "    cbz x22, Larg_empty\n");
+    c2 = c_emit(c2, "    mov x0, x22\n");
+    c2 = c_emit(c2, "    bl _strlen\n");
+    c2 = c_emit(c2, "    mov x19, x0\n");
+    c2 = c_emit(c2, "    add x0, x19, #1\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    mov x20, x0\n");
+    c2 = c_emit(c2, "    mov x21, xzr\n");
+    c2 = c_emit(c2, "Larg_loop:\n");
+    c2 = c_emit(c2, "    cmp x21, x19\n");
+    c2 = c_emit(c2, "    b.ge Larg_nul\n");
+    c2 = c_emit(c2, "    ldrb w5, [x22, x21]\n");
+    c2 = c_emit(c2, "    strb w5, [x20, x21]\n");
+    c2 = c_emit(c2, "    add x21, x21, #1\n");
+    c2 = c_emit(c2, "    b Larg_loop\n");
+    c2 = c_emit(c2, "Larg_nul:\n");
+    c2 = c_emit(c2, "    strb wzr, [x20, x19]\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, "Larg_empty:\n");
+    c2 = c_emit(c2, "    mov x0, #1\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    mov x20, x0\n");
+    // FZ-ABI-012 (adversarial review): x19 still holds the out-of-range
+    // index here — Larg_nul's NUL store is [x20, x19], so a huge index was
+    // a wild write (verified SIGSEGV for ore_arg(1000000000)). Zero it.
+    c2 = c_emit(c2, "    mov x19, xzr\n");
+    c2 = c_emit(c2, "    strb wzr, [x20]\n");
+    c2 = c_emit(c2, "    b Larg_nul\n");
+    c2 = c_emit(c2, ".p2align 2\n");
+    c2 = c_emit(c2, "_ore_read_file:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x29, sp\n");
+    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x21, x22, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x19, x0\n");
+    c2 = c_emit(c2, "    mov x0, x19\n");
+    c2 = c_emit(c2, "    mov x1, xzr\n");
+    c2 = c_emit(c2, "    bl _open\n");
+    c2 = c_emit(c2, "    mov x20, x0\n");
+    c2 = c_emit(c2, "    cmp x20, xzr\n");
+    c2 = c_emit(c2, "    b.lt Lrf_fail\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    mov x1, xzr\n");
+    c2 = c_emit(c2, "    mov x2, #2\n");
+    c2 = c_emit(c2, "    bl _lseek\n");
+    c2 = c_emit(c2, "    mov x21, x0\n");
+    // FZ-ABI-014: a failed size-seek (x21 < 0) must take the failure path —
+    // malloc(size+1) with size=-1 would allocate 0 bytes and the read-size
+    // check below could then pass on -1.
+    c2 = c_emit(c2, "    cmp x21, xzr\n");
+    c2 = c_emit(c2, "    b.lt Lrf_fail\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    mov x1, xzr\n");
+    c2 = c_emit(c2, "    mov x2, xzr\n");
+    c2 = c_emit(c2, "    bl _lseek\n");
+    c2 = c_emit(c2, "    add x0, x21, #1\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    mov x22, x0\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    mov x1, x22\n");
+    c2 = c_emit(c2, "    mov x2, x21\n");
+    c2 = c_emit(c2, "    bl _read\n");
+    // FZ-ABI-014: a short/failed read would leave garbage before the NUL —
+    // treat it as the documented failure contract (empty string) instead of
+    // returning a partially-initialized buffer.
+    c2 = c_emit(c2, "    cmp x0, x21\n");
+    c2 = c_emit(c2, "    b.ne Lrf_fail\n");
+    c2 = c_emit(c2, "    strb wzr, [x22, x21]\n");
+    c2 = c_emit(c2, "    mov x0, x20\n");
+    c2 = c_emit(c2, "    bl _close\n");
+    c2 = c_emit(c2, "    mov x0, x22\n");
+    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, "Lrf_fail:\n");
+    c2 = c_emit(c2, "    mov x0, #1\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    strb wzr, [x0]\n");
+    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n");
+    c2 = c_emit(c2, ".section __DATA,__data\n");
+    c2 = c_emit(c2, "_ore_argc_data: .quad 0\n");
+    c2 = c_emit(c2, "_ore_argv_data: .quad 0\n");
+    return c2;
+}
+
+fn emit_program(fns: ptr<FnSig>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> str {
+    var c = new_ctx();
+    c.structs = structs;
+    c.enums = enums;
+    c.fns = fns;
+    // _start stashes argc/argv for ore_argc/ore_arg, then calls main/exit.
+    c = c_emit(c, ".section __TEXT,__text\n");
+    c = c_emit(c, ".globl _start\n_start:\n");
+    c = c_emit(c, "    adrp x2, _ore_argc_data@PAGE\n");
+    c = c_emit(c, "    str x0, [x2, _ore_argc_data@PAGEOFF]\n");
+    c = c_emit(c, "    adrp x2, _ore_argv_data@PAGE\n");
+    c = c_emit(c, "    str x1, [x2, _ore_argv_data@PAGEOFF]\n");
+    c = c_emit(c, "    bl _main\n");
+    c = c_emit(c, "    bl _exit\n");
+    var cur = fns;
+    while (cur != null) {
+        if (cur.isextern == 1) {
+            // extern fn: provided by libc, declare not define
+            c = c_emit(c, ".extern _");
+            c = c_emit(c, cur.name);
+            c = c_emit(c, "\n");
+        } else {
+            c = emit_fn(cur, c);
+        }
+        cur = cur.next;
+    }
+    c = emit_runtime(c);
+    c = c_finish(c);
+    var out = c.out;
+    out = cat(out, "\n.section __TEXT,__const\nLfmt_i: .asciz \"%lld\\n\"\n");
+    out = cat(out, "Lfmt_f: .asciz \"%.10g\\n\"\nLfmt_s: .asciz \"%s\\n\"\n");
+    out = cat(out, "Lstr_empty: .asciz \"\"\nLslice_err: .asciz \"slice out of range\\n\"\nLstr_true: .asciz \"true\"\nLstr_false: .asciz \"false\"\n");
+    if (len(c.strdata) > 0) {
+        out = cat(out, c.strdata);
+    }
+    return out;
+}

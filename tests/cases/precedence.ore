@@ -1,0 +1,24 @@
+fn main() -> int {
+    // FZ-FRONT-003 regression: && must bind tighter than ||.
+    // true || false && false  ==  true || (false && false)  ==  true
+    var a = 0;
+    if (1 == 1 || 2 == 3 && 4 == 5) { a = 1; }
+    print(a);
+    // false || true && true   ==  true
+    var b = 0;
+    if (2 == 3 || 2 == 2 && 3 == 3) { b = 1; }
+    print(b);
+    // (false || true) && false  ==  false  (grouping still works)
+    var c = 1;
+    if ((2 == 3 || 2 == 2) && 4 == 5) { c = 0; }
+    print(c);
+    // left assoc within same precedence: false && true && true == false
+    var d = 1;
+    if (2 == 3 && 2 == 2 && 3 == 3) { d = 0; }
+    print(d);
+    // true || true || false == true
+    var e = 0;
+    if (1 == 1 || 2 == 2 || 3 == 4) { e = 1; }
+    print(e);
+    return 0;
+}

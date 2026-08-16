@@ -1,0 +1,99 @@
+// ra_check.ore — permanent dev harness for the ORE-written register
+// allocator (stdlib/regalloc.ore). Builds a hand-made 2-block IFn with a
+// loop and a call inside (the iv-across-call shape), runs ra_allocate,
+// prints the locs array, and re-checks the crossing rule.
+//
+// Run with the stage0:  ./target/release/ore tests/ra_check.ore --run
+//
+// The IR under test (text form):
+//   b0:   call itoa(%5)      ; arg %5 is DEFINED in b1 -> loop-carried
+//         br -1 -> b1
+//   b1:   %1 = const 0       ; iv
+//         %2 = const 1       ; step
+//         %3 = %1 + %2
+//         %4 = %3 + %0       ; %0 = param (the limit)
+//         %5 = %4 + %1       ; loop-carried, lives across the call
+//         %7 = const 42
+//         %8 = %7 + %2
+//         %9 = %8 + %3
+//         br %9 -> b0, b0    ; self-loop
+//
+// Crossing vregs: %0 (param, live across the call) and %5 (loop-carried
+// value whose live range contains the call). Both must land in x19..x28
+// (locs <= -8) or a spill slot (locs >= 0). Everything else is
+// non-crossing and may use x9..x15 too.
+#include "../stdlib/front.ore"
+#include "../stdlib/ir.ore"
+#include "../stdlib/regalloc.ore"
+
+// crossing-rule check for one location: callee-saved or spill
+fn rc_loc_ok(lv: int) -> int {
+    var ok = 1;
+    if (lv < 0) {
+        if (lv > -8) { ok = 0; }
+        if (lv < -17) { ok = 0; }
+    }
+    return ok;
+}
+
+fn main() -> int {
+    var b0 = IBlock(0, null, null);
+    var b1 = IBlock(1, null, null);
+    b0.next = b1;
+    // block 1 insts, built back to front
+    var n10 = INode(IBr(9, b0, b0), null);
+    var n9 = INode(IBin(0, 9, 8, 3), n10);
+    var n8 = INode(IBin(0, 8, 7, 2), n9);
+    var n7 = INode(IConst(7, 0, 42), n8);
+    var n6 = INode(IBin(0, 5, 4, 1), n7);
+    var n5 = INode(IBin(0, 4, 3, 0), n6);
+    var n4 = INode(IBin(0, 3, 1, 2), n5);
+    var n3 = INode(IConst(2, 0, 1), n4);
+    var n2 = INode(IConst(1, 0, 0), n3);
+    b1.insts = n2;
+    // block 0 insts
+    var a0 = IArg(5, null);
+    var m0 = INode(IBr(-1, b1, b1), null);
+    var m1 = INode(ICall(-1, "itoa", a0), m0);
+    b0.insts = m1;
+    // function: 1 param (%0 = limit), 10 vregs (vreg 6 deliberately
+    // unused: exercises the no-interval (0,0) path), 0 frame slots
+    var vty = new Arr(10);
+    var velem = new Arr(10);
+    var slty = new Arr(4);
+    var locs0 = new Arr(10);
+    var i = 0;
+    while (i < 10) {
+        vty[i] = 0;
+        velem[i] = 0;
+        locs0[i] = -100;
+        i = i + 1;
+    }
+    slty[0] = 0;
+    var f = IFn("h", 0, 0, 1, 10, 0, locs0, 0, vty, velem, slty, b0, 2, null);
+    var p = IProg(f, null, null);
+    var rc = ra_allocate(f);
+    print("ra rc=");
+    print(itoa(rc));
+    print("\n");
+    print("nspills=");
+    print(itoa(f.nspills));
+    print("\n");
+    print("locs:");
+    var v = 0;
+    while (v < 10) {
+        print(" ");
+        print(itoa(f.locs[v]));
+        v = v + 1;
+    }
+    print("\n");
+    // crossing rule: vregs 0 and 5 must be callee-saved or spilled
+    var ok = rc_loc_ok(f.locs[0]);
+    if (rc_loc_ok(f.locs[5]) == 0) { ok = 0; }
+    if (ok == 1) {
+        print("CROSSING-OK\n");
+    } else {
+        print("CROSSING-FAIL\n");
+    }
+    return 0;
+}

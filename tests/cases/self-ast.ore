@@ -1,0 +1,466 @@
+// ore's AST: parsed programs as enum trees, written in ore.
+// self-ast.ore lexes, parses, serializes and type-checks a sample program.
+
+enum Expr {
+    EInt(v: int),
+    EFloat(v: float),
+    EBool(v: bool),
+    EStr(s: str),
+    EVar(n: str),
+    EBin(op: int, a: Expr, b: Expr),
+    ENull,
+}
+
+enum Stmt {
+    SSeq(h: Stmt, t: Stmt),
+    SLet(n: str, e: Expr),
+    SAssign(n: str, e: Expr),
+    SReturn(e: Expr),
+    SExpr(e: Expr),
+    SIf(c: Expr, a: Stmt, b: Stmt),
+    SWhile(c: Expr, b: Stmt),
+    SNop,
+}
+
+// ---------------- lexer ----------------
+
+fn is_digit(c: int) -> bool { return c >= 48 && c <= 57; }
+fn is_alpha(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+fn is_space(c: int) -> bool { return c == 32 || c == 10 || c == 9 || c == 13; }
+
+fn is_op_char(c: int) -> bool {
+    return c == 43 || c == 45 || c == 42 || c == 47 || c == 61 || c == 40 || c == 41
+        || c == 123 || c == 125 || c == 59 || c == 44 || c == 58 || c == 60 || c == 62
+        || c == 46;
+}
+
+extern fn strcmp(a: str, b: str) -> int;
+
+fn ident_kind(src: str, s: int, e: int) -> int {
+    var w = slice(src, s, e);
+    if (strcmp(w, "fn") == 0) { return 5; }
+    if (strcmp(w, "let") == 0) { return 6; }
+    if (strcmp(w, "var") == 0) { return 7; }
+    if (strcmp(w, "if") == 0) { return 8; }
+    if (strcmp(w, "else") == 0) { return 9; }
+    if (strcmp(w, "while") == 0) { return 10; }
+    if (strcmp(w, "return") == 0) { return 11; }
+    if (strcmp(w, "true") == 0) { return 30; }
+    if (strcmp(w, "false") == 0) { return 31; }
+    return 0;
+}
+
+fn lex_all(src: str, kinds: ptr, starts: ptr, ends: ptr, n: int) -> int {
+    var i = 0;
+    var ns = len(src);
+    var count = 0;
+    while (i < ns) {
+        var c = code(src, i);
+        if (is_space(c)) { i = i + 1; continue; }
+        var start = i;
+        if (is_alpha(c)) {
+            while (i < ns && is_alpha(code(src, i))) { i = i + 1; }
+            kinds[count] = ident_kind(src, start, i);
+            starts[count] = start;
+            ends[count] = i;
+            count = count + 1;
+            continue;
+        }
+        if (is_digit(c)) {
+            while (i < ns && is_digit(code(src, i))) { i = i + 1; }
+            kinds[count] = 1;
+            starts[count] = start;
+            ends[count] = i;
+            count = count + 1;
+            continue;
+        }
+        var k2 = -1;
+        if (i + 1 < ns) {
+            var c1 = code(src, i);
+            var c2 = code(src, i + 1);
+            if (c1 == 61 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 33 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 60 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 62 && c2 == 61) { k2 = 4; i = i + 2; }
+            if (c1 == 45 && c2 == 62) { k2 = 12; i = i + 2; }
+            if (c1 == 38 && c2 == 38) { k2 = 4; i = i + 2; }
+            if (c1 == 124 && c2 == 124) { k2 = 4; i = i + 2; }
+        }
+        if (k2 >= 0) {
+            kinds[count] = k2;
+            starts[count] = start;
+            ends[count] = i;
+            count = count + 1;
+            continue;
+        }
+        if (is_op_char(c)) {
+            var k = 4;
+            if (c == 40) { k = 15; }
+            if (c == 41) { k = 16; }
+            if (c == 123) { k = 13; }
+            if (c == 125) { k = 14; }
+            if (c == 59) { k = 17; }
+            if (c == 58) { k = 18; }
+            if (c == 44) { k = 19; }
+            if (c == 61) { k = 20; }
+            kinds[count] = k;
+            starts[count] = start;
+            ends[count] = i + 1;
+            count = count + 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    kinds[count] = 21;
+    starts[count] = ns;
+    ends[count] = ns;
+    return count + 1;
+}
+
+// ---------------- parser -> AST ----------------
+
+struct Parser {
+    src: str,
+    kinds: ptr,
+    starts: ptr,
+    ends: ptr,
+    n: int,
+    pos: int,
+}
+
+struct PRes {
+    p: Parser,
+    e: Expr,
+}
+
+struct SRes {
+    p: Parser,
+    s: Stmt,
+}
+
+fn tok_is(p: Parser, k: int) -> bool { return p.kinds[p.pos] == k; }
+fn tok_kind(p: Parser) -> int { return p.kinds[p.pos]; }
+fn tok_text(p: Parser) -> str {
+    return slice(p.src, p.starts[p.pos], p.ends[p.pos]);
+}
+
+fn bump(p: Parser) -> Parser {
+    var q = p;
+    q.pos = p.pos + 1;
+    return q;
+}
+fn expect(p: Parser, k: int) -> Parser {
+    var q = p;
+    if (tok_is(p, k)) {
+        q.pos = p.pos + 1;
+    } else {
+        print("PARSE ERROR at token ");
+        print(p.kinds[p.pos]);
+        print("\n");
+    }
+    return q;
+}
+
+fn is_arith_op(p: Parser) -> bool {
+    var k = tok_kind(p);
+    if (k == 4) { return true; }
+    return false;
+}
+
+// parse an integer from a digit-only string (no negatives)
+fn parse_int_str(s: str) -> int {
+    var v = 0;
+    var i = 0;
+    var n = len(s);
+    while (i < n) {
+        v = v * 10 + (code(s, i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn parse_primary(p: Parser) -> PRes {
+    var q = p;
+    var k = tok_kind(p);
+    if (k == 1) {
+        var v = parse_int_str(tok_text(p));
+        q = bump(p);
+        return PRes(q, EInt(v));
+    }
+    if (k == 30) {
+        q = bump(p);
+        return PRes(q, EBool(true));
+    }
+    if (k == 31) {
+        q = bump(p);
+        return PRes(q, EBool(false));
+    }
+    if (k == 0) {
+        var name = tok_text(p);
+        q = bump(p);
+        return PRes(q, EVar(name));
+    }
+    if (k == 15) {
+        q = bump(p);
+        var r = parse_expr(q);
+        q = expect(r.p, 16);
+        return PRes(q, r.e);
+    }
+    q = bump(p);
+    return PRes(q, ENull);
+}
+
+fn parse_unary(p: Parser) -> PRes {
+    if (is_arith_op(p)) {
+        var q = bump(p);
+        var r = parse_unary(q);
+        return PRes(r.p, EBin(6, ENull, r.e));
+    }
+    return parse_primary(p);
+}
+
+fn parse_mul(p: Parser) -> PRes {
+    var r = parse_unary(p);
+    var q = r.p;
+    while (is_arith_op(q)) {
+        var q2 = bump(q);
+        var rhs = parse_unary(q2);
+        q = rhs.p;
+        r = PRes(q, EBin(1, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_add(p: Parser) -> PRes {
+    var r = parse_mul(p);
+    var q = r.p;
+    while (is_arith_op(q)) {
+        var q2 = bump(q);
+        var rhs = parse_mul(q2);
+        q = rhs.p;
+        r = PRes(q, EBin(0, r.e, rhs.e));
+    }
+    return r;
+}
+
+fn parse_expr(p: Parser) -> PRes {
+    return parse_add(p);
+}
+
+fn parse_block(p: Parser) -> SRes {
+    var q = expect(p, 13);
+    var seq = SNop;
+    while (!tok_is(q, 14)) {
+        var r = parse_stmt(q);
+        q = r.p;
+        seq = append_stmt(seq, r.s);
+        if (tok_is(q, 21)) { break; }
+    }
+    q = expect(q, 14);
+    return SRes(q, seq);
+}
+
+// append `s` to the end of the SNop-terminated statement chain
+fn append_stmt(seq: Stmt, s: Stmt) -> Stmt {
+    var tag = 0;
+    match (seq) {
+        SNop => { tag = 0; }
+        SSeq(h, t) => { tag = 1; }
+        _ => { tag = 2; }
+    }
+    if (tag == 0) {
+        return SSeq(s, SNop);
+    }
+    if (tag == 1) {
+        var h = SNop;
+        var t = SNop;
+        match (seq) {
+            SSeq(a, b) => { h = a; t = b; }
+            _ => { h = SNop; t = SNop; }
+        }
+        return SSeq(h, append_stmt(t, s));
+    }
+    return seq;
+}
+
+fn parse_stmt(p: Parser) -> SRes {
+    var q = p;
+    var k = tok_kind(p);
+    if (k == 8) { // if
+        q = bump(p);
+        q = expect(q, 15);
+        var cond = parse_expr(q);
+        q = expect(cond.p, 16);
+        var then = parse_block(q);
+        q = then.p;
+        var els = SNop;
+        if (tok_is(q, 9)) { // else
+            q = bump(q);
+            var eb = parse_block(q);
+            q = eb.p;
+            els = eb.s;
+        }
+        return SRes(q, SIf(cond.e, then.s, els));
+    }
+    if (k == 10) { // while
+        q = bump(p);
+        q = expect(q, 15);
+        var cond = parse_expr(q);
+        q = expect(cond.p, 16);
+        var body = parse_block(q);
+        q = body.p;
+        return SRes(q, SWhile(cond.e, body.s));
+    }
+    if (k == 11) { // return
+        q = bump(p);
+        var e = parse_expr(q);
+        q = expect(e.p, 17);
+        return SRes(q, SReturn(e.e));
+    }
+    if (k == 6 || k == 7) { // let / var
+        q = bump(p);
+        var n = tok_text(q);
+        q = bump(q);
+        q = expect(q, 20);
+        var e = parse_expr(q);
+        q = expect(e.p, 17);
+        return SRes(q, SLet(n, e.e));
+    }
+    // assignment or expr stmt
+    if (k == 0 && p.kinds[p.pos + 1] == 20) {
+        var n = tok_text(p);
+        q = bump(p);
+        q = expect(q, 20);
+        var e = parse_expr(q);
+        q = expect(e.p, 17);
+        return SRes(q, SAssign(n, e.e));
+    }
+    var e = parse_expr(p);
+    q = expect(e.p, 17);
+    return SRes(q, SExpr(e.e));
+}
+
+fn parse_fn(p: Parser) -> SRes {
+    var q = expect(p, 5); // fn
+    q = bump(q); // name
+    q = expect(q, 15);
+    while (!tok_is(q, 16)) {
+        q = bump(q); // param name
+        q = expect(q, 18); // :
+        q = bump(q); // param type
+        if (tok_is(q, 19)) { q = bump(q); }
+    }
+    q = expect(q, 16);
+    if (tok_is(q, 12)) { q = bump(q); q = bump(q); }
+    var b = parse_block(q);
+    return SRes(b.p, b.s);
+}
+
+fn parse_program(p: Parser) -> Stmt {
+    var q = p;
+    var last = SNop;
+    while (!tok_is(q, 21)) {
+        if (tok_is(q, 5)) {
+            var r = parse_fn(q);
+            q = r.p;
+            last = r.s;
+        } else {
+            q = bump(q);
+        }
+    }
+    return last;
+}
+
+// ---------------- serializer ----------------
+
+fn indent(n: int) {
+    var i = 0;
+    while (i < n) { print("  "); i = i + 1; }
+}
+
+fn type_name(t: int) -> str {
+    if (t == 0) { return "int"; }
+    if (t == 1) { return "float"; }
+    if (t == 2) { return "bool"; }
+    if (t == 3) { return "str"; }
+    return "unknown";
+}
+
+fn print_expr(e: Expr, d: int) {
+    indent(d);
+    match (e) {
+        EInt(v) => { print("Int "); print(v); print("\n"); }
+        EFloat(v) => { print("Float "); print(v); print("\n"); }
+        EBool(v) => { print("Bool "); if (v) { print("true\n"); } else { print("false\n"); } }
+        EStr(s) => { print("Str "); print(s); print("\n"); }
+        EVar(n) => { print("Var "); print(n); print("\n"); }
+        EBin(op, a, b) => {
+            print("Bin");
+            print(op);
+            print("\n");
+            print_expr(a, d + 1);
+            print_expr(b, d + 1);
+        }
+        ENull => { print("Null\n"); }
+    }
+}
+
+fn print_stmt(s: Stmt, d: int) {
+    indent(d);
+    match (s) {
+        SSeq(h, t) => {
+            print("Seq\n");
+            print_stmt(h, d + 1);
+            print_stmt(t, d + 1);
+        }
+        SLet(n, e) => {
+            print("Let ");
+            print(n);
+            print("\n");
+            print_expr(e, d + 1);
+        }
+        SAssign(n, e) => {
+            print("Assign ");
+            print(n);
+            print("\n");
+            print_expr(e, d + 1);
+        }
+        SReturn(e) => {
+            print("Return\n");
+            print_expr(e, d + 1);
+        }
+        SExpr(e) => {
+            print("Expr\n");
+            print_expr(e, d + 1);
+        }
+        SIf(c, a, b) => {
+            print("If\n");
+            print_expr(c, d + 1);
+            print_stmt(a, d + 1);
+            print_stmt(b, d + 1);
+        }
+        SWhile(c, b) => {
+            print("While\n");
+            print_expr(c, d + 1);
+            print_stmt(b, d + 1);
+        }
+        SNop => { print("Nop\n"); }
+    }
+}
+
+fn main() -> int {
+    var src = "fn add(a: int, b: int) -> int { var x = 10; if (x > 3) { x = x + 2; } else { x = x - 1; } while (x < 20) { x = x + 1; } return x; }";
+    var n = 512;
+    var kinds = new Arr(n);
+    var starts = new Arr(n);
+    var ends = new Arr(n);
+    var ntoks = lex_all(src, kinds, starts, ends, n);
+    var p = Parser(src, kinds, starts, ends, ntoks, 0);
+    var body = parse_program(p);
+    print_stmt(body, 0);
+    print("DONE\n");
+    return 0;
+}

@@ -1,0 +1,6 @@
+struct P { x: int }
+fn main() -> int {
+    var p = P(1);
+    var q = p.x.y;
+    return 0;
+}

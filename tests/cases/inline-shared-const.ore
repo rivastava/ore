@@ -1,0 +1,12 @@
+// optimizer regression: inline a small pure callee multiple times, incl.
+// shared constant args (const dedup + folding after the splice).
+fn addn(a: int, b: int) -> int {
+    return a + b;
+}
+
+fn main() -> int {
+    print(addn(1, 2));
+    print(addn(1, 2));
+    print(addn(addn(3, 4), 5));
+    return 0;
+}

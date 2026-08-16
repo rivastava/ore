@@ -1,0 +1,9 @@
+fn f(x: int) -> int {
+    var v = 0;
+    while (v < 2) {
+        print(x * v);
+        v = v + 1;
+    }
+    return x;
+}
+fn main() -> int { return f(-870); }

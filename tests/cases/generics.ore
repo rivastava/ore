@@ -1,0 +1,42 @@
+fn max<T>(a: T, b: T) -> T {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+fn sum3<T>(a: T, b: T, c: T) -> T {
+    return a + b + c;
+}
+
+fn abs<T>(x: T) -> T {
+    if (x < 0) {
+        return -x;
+    }
+    return x;
+}
+
+fn first<T>(arr: ptr<T>, n: int) -> T {
+    return arr[0];
+}
+
+fn apply_twice<T>(f: fn(T) -> T, x: T) -> T {
+    return f(f(x));
+}
+
+fn main() -> int {
+    print(max(3, 7));
+    print(max<int>(10, 5));
+    print(max(2.5, 1.5));
+    print(sum3(1, 2, 3));
+    print(sum3(1.5, 2.5, 3.0));
+    print(abs(-5));
+    print(abs(-2.5));
+    var farr = [1.5, 2.5];
+    print(first(farr, 2));
+    var iarr = [10, 20];
+    print(first(iarr, 2));
+    var double = fn(x: int) -> int { return x * 2; };
+    print(apply_twice(double, 3));
+    return 0;
+}

@@ -1,0 +1,4 @@
+fn f1(x: int) -> int { return x + 1; }
+fn f2(x: int) -> int { return f1(x) + f1(x); }
+fn f3(x: int) -> int { return f2(f2(x)); }
+fn main() -> int { return f3(1); }

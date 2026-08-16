@@ -1,0 +1,10 @@
+// filetest2.ore — isolate: print a marker BEFORE and AFTER the file read.
+extern fn ore_read_file(path: str) -> str;
+
+fn main() -> int {
+    print("start");
+    var src = ore_read_file("tests/filetest2.ore");
+    print(len(src));
+    print("end");
+    return 0;
+}

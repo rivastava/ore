@@ -1,0 +1,6 @@
+struct Name { id: int }
+fn main() -> int {
+    var n = Name(3);
+    print(n.id);
+    return 0;
+}

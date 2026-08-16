@@ -1,0 +1,4 @@
+fn main() -> int {
+    var y = 2;
+    return z;
+}

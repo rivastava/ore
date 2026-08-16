@@ -1,0 +1,12 @@
+// filetest.ore — the ORE program reads ITS OWN SOURCE FILE from
+// the kernel ramdisk via ore_read_file (which lowers to _open/_lseek/_read/
+// _close svc syscalls), then prints the file's byte length. The kernel serves
+// the ramdisk from its own image; the file bytes land in the EL0 task's heap.
+// Expected: prints a number (the ramdisk's filetest.ore length).
+extern fn ore_read_file(path: str) -> str;
+
+fn main() -> int {
+    var src = ore_read_file("tests/filetest.ore");
+    print(len(src));
+    return 0;
+}

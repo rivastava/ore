@@ -1,0 +1,8 @@
+struct Flag { on: bool, id: int }
+fn main() -> int {
+    var f = Flag(true, 7);
+    if (f.on) { print(f.id); } else { print(0); }
+    f.on = false;
+    if (f.on) { print(1); } else { print(0); }
+    return 0;
+}

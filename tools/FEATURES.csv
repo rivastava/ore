@@ -1,0 +1,54 @@
+feature,rust_support,ore_frontend,bootstrap_required,differential_test,fuzz_generator,status
+lexer,full,full,true,false,false,ore lexer: strings, keywords, ops, OOB-guarded 65536 buffer
+parser,full,full,true,false,false,ore parser: enums, match, else-if, postfix, ptr<X>
+ast,full,full,true,false,false,ore Expr/Stmt enums + MatchArm
+type_checker,full,full,true,false,false,ore typechecker: enums, match, ptr deref, builtins; front.ore self-typechecks
+monomorphizer,full,no,true,false,false,rust only
+ir_lowering,full,full,true,false,false,stdlib/lower.ore: AST -> three-address IR (the obec-ir pipeline)
+optimizer,full,full,true,false,false,"stdlib/opt.ore: const/copy propagation, DCE, folding, loop opts"
+liveness,full,full,true,false,false,stdlib/regalloc.ore: CFG liveness for linear scan
+regalloc,full,full,true,false,false,stdlib/regalloc.ore: linear-scan allocation (the DEFAULT backend)
+codegen,full,full,true,false,false,stdlib/backend_reg.ore reg codegen is default; backend.ore stack-slot oracle
+object_emission,no,no,true,false,false,emits .s not .o
+driver,full,full,true,true,false,orec.ore; 136/136 verdict differential; front.ore ACCEPTED
+int_literals,full,full,true,true,true,"decimal + hex (0x/0X, two's complement) in both backends"
+float_literals,full,no,true,false,false,EFloat node exists; no float lexing in ore
+bool_literals,full,full,true,true,true,true/false
+string_literals,full,full,true,false,false,lexed kind 3; content stored; escapes skipped
+arithmetic_ops,full,full,true,true,true,+ - * /
+modulo,full,full,true,true,true,% token k=44 in the ore lexer
+bitwise_ops,full,full,true,true,true,& | ^ ~ << >> lexed + compiled (bitops case in the gate)
+comparisons,full,full,true,true,true,< > <= >= == !=
+logic_ops,full,full,true,true,true,&& ||
+unary_minus,full,full,true,true,true,-
+unary_not,full,full,true,false,false,! token 57; EBin(7); bool->bool
+let_var_assign,full,full,true,true,true,let/var/assign + struct<->ptr/null coercions
+if_else,full,full,true,true,true,else-if chains supported
+while,full,full,true,true,true,-
+for,full,no,true,false,false,rust only
+break,full,full,true,false,false,SBreak statement
+continue,full,full,true,false,false,SContinue statement
+return,full,full,true,true,true,-
+function_calls,full,full,true,true,false,recursion works; fixed reversed-param-order latent bug
+recursion,full,full,true,true,false,fact/fib verified
+print,full,full,true,true,false,builtin in ore typechecker
+extern_functions,full,full,true,false,false,extern fn signatures parsed+registered, no body
+arrays,full,full,true,true,true,"new Arr, index, a[i]=v, ptr params", index)
+structs,full,full,true,true,true,decl/construct/a.x/a.x=v + type checks
+self_referential_structs,full,full,true,false,false,ptr<Self> fields parse+resolve
+enums,full,full,true,false,true,enum decls + zero-field variant values
+enum_payloads,full,full,true,false,false,payload typing + construction checks
+match,full,full,true,false,false,match stmts with binds, wildcard, payloads
+closures,full,no,true,false,true,rust only
+boxed_captures,full,no,true,false,false,rust only
+generics,full,no,true,false,true,rust only
+monomorphization,full,no,true,false,false,rust only
+function_pointers,no,no,true,false,false,not implemented
+string_builtins,full,full,true,false,false,len/code/slice typed in ore typechecker
+ffi_types,full,no,true,false,false,rust only
+ assembler,aarch64,full,true,true,false,"tools/ore_asm.py two-pass AArch64 assembler; byte-verified vs host `as`. The exact counts are reported dynamically by tests/asm_diff.py; last verified: 393/393 instruction words identical + 186 deterministic rejections"
+assembler_families,aarch64,full,true,true,false,"Supported families: movz/movk/movn, mov alias, add/sub/adds/subs reg+imm, cmp/cmn, and/orr/eor/tst (reg, imm-bitmask, shifts incl ror), mvn, neg, mul/madd/msub/sdiv/udiv, lsl/lsr/asr (imm+var), sxtw/uxtw, cset/csel, cbz/cbnz, b/bl/b.cond, adr/adrp, ldr/str/ldrb/strb/ldrsw/strs (unsigned, unscaled, pre/post, register-indexed lsl/uxtw/sxtw/sxtx), ldp/stp (X+W, off/pre/post), svc, mrs/msr, br, dsb/dmb/isb, eret/ret/nop, tlbi/ic"
+assembler_w_forms,aarch64,full,true,true,false,"FZ-ASM-001 closed: every ALU/load/store/branch family emits the sf-correct W encoding (differential-verified)"
+assembler_ranges,aarch64,full,true,true,false,"FZ-ASM-005 closed: all constrained immediates validated (imm12 shift, logical bitmask, imm16/hw, imm9, imm7 pairs, shift amounts, branch offsets, svc/daif, adr/adrp); illegal operands -> deterministic error, nonzero exit"
+assembler_encoding_purity,encoders,full,true,true,false,"FZ-ASM-006 closed: enc_adrp split fixed (imm21 two's complement first); nonzero-page REFs in encoder_test (0,+1,-1,+/-0x7FFFF)"
+encoder_ore_coverage,encoders,partial,true,true,false,"stdlib/encoder.ore implements the assembler's core families (mov/add/sub/cmp/ldr/str/ldrb/strb/b/bl/bcond/cbz/cbnz/ret/cset/and/orr/eor/sdiv/mul/neg/lsl/asr/adrp/stp/ldp/msub/csel); remaining families (ldrsw, register-indexed, branches reg forms) live only in tools/ore_asm.py — FZ-ASM-007 tracks this delta"

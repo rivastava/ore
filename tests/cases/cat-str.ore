@@ -1,0 +1,17 @@
+extern fn strcmp(a: str, b: str) -> int;
+
+fn main() -> int {
+    var a = "foo";
+    var b = "bar";
+    var c = cat(a, b);
+    if (strcmp(c, "foobar") == 0) {
+        print("cat ok");
+    } else {
+        print("cat bad");
+    }
+    var d = cat("x", cat("y", "z"));
+    if (strcmp(d, "xyz") == 0) {
+        print("cat nested ok");
+    }
+    return 0;
+}

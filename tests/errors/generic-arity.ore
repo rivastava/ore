@@ -1,0 +1,7 @@
+fn pair<T, U>(a: T, b: U) -> T {
+    return a;
+}
+fn main() -> int {
+    print(pair<int>(1, 2));
+    return 0;
+}

@@ -1,0 +1,12 @@
+fn main() -> int {
+    var k = 0;
+    while (k < 3) {
+        var inner = 0;
+        while (inner < 2) {
+            print(k * 10 + inner);
+            inner = inner + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}

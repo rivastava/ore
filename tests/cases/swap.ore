@@ -1,0 +1,9 @@
+fn main() -> int {
+    var a = 5;
+    var b = 9;
+    var t = a;
+    a = b;
+    b = t;
+    print(a * 10 + b);
+    return 0;
+}

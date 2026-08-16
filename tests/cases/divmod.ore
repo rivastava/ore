@@ -1,0 +1,51 @@
+fn check(x: int) -> int {
+    print(x / 2);
+    print(x / 4);
+    print(x / 8);
+    print(x / 16);
+    print(x / 64);
+    print(x / 1024);
+    print(x / 1);
+    print(x / -1);
+    print(x / -2);
+    print(x / -8);
+    print(x % 2);
+    print(x % 4);
+    print(x % 8);
+    print(x % 16);
+    print(x % 64);
+    print(x % -2);
+    print(x % -8);
+    print(x % 2 * 0 + 1); // keep divisor small for random checks
+    return 0;
+}
+
+fn main() -> int {
+    check(0);
+    check(1);
+    check(-1);
+    check(7);
+    check(-7);
+    check(1000000);
+    check(-1000000);
+    check(9223372036854775807);
+    check(-9223372036854775807);
+    check(-9223372036854775807 - 1);
+    check(3);
+    check(-3);
+    check(1025);
+    check(-1025);
+    check(1073741824);
+    check(-1073741824);
+    check(123456789);
+    check(-123456789);
+    check(999999999);
+    check(-999999999);
+    var i = -100;
+    while (i <= 100) {
+        if (i % 8 == 0) { print(i / 16); }
+        if (i % 64 == 0) { print(i / -32); }
+        i = i + 1;
+    }
+    return 0;
+}

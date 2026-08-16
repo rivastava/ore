@@ -1,0 +1,6 @@
+fn max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+fn main() -> int {
+    var x = max(10, 20);
+    var y = max(x, 5);
+    return max(y, max(1, 2));
+}

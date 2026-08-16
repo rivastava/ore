@@ -1,0 +1,7 @@
+fn first(a: int, b: int) -> int { return a - b; }
+fn second(x: int) -> int { return x + first(x, 2); }
+
+fn main() -> int {
+    var r = second(10);
+    return r;
+}
