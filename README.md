@@ -169,6 +169,34 @@ environment:
 This is a compiler fixed point: the ORE-written compiler, running inside the
 ORE environment, rebuilds itself to a byte-identical image.
 
+## The third self-hosting loop — whole-machine construction
+
+`tools/machine_loop.sh` extends the compiler fixed point to a whole-machine
+construction fixed point. The machine is described declaratively in
+`machine/machine.conf` — one deterministic, validated file naming every
+construction-critical constant (memory regions, ownership boundaries, task
+layout, ramdisk, syscall numbers, construction inputs). `tools/build_machine.sh`
+is the single construction entry point: it validates the description, then
+derives every address from it, assembles the task and kernel images, patches
+the declared slots, and combines them into the complete bootable image plus a
+deterministic provenance manifest.
+
+The loop proves:
+
+1. the seed rebuilds the compiler (C1);
+2. the compiler task runs inside the constructed machine M1 and recompiles
+   itself from its declared sources — byte-identical to the seed's output;
+3. the same declared machine is reconstructed as M2 with the in-machine
+   rebuild as the compiler task;
+4. M1 and M2 are byte-identical (image, task, kernel, and provenance
+   manifest);
+5. M2 boots and reproduces.
+
+Two independent constructions of the same declared machine are byte-identical,
+so image equality is a construction fixed point, not a capture artifact.
+`tools/machine_desc.py validate` rejects an invalid description (region
+overlap, ownership violations, unresolved inputs) before any construction.
+
 ## Tests and gates
 
 ```
@@ -177,6 +205,8 @@ ORE environment, rebuilds itself to a byte-identical image.
                         #   encoder gate, KORE (EL0 file syscalls),
                         #   STRESS (register preservation), kernel gates
 ./tools/bootstrap       # 13 self-hosting gates (seed rebuild, fixed points)
+./tools/machine_loop.sh # the third loop: declared machine -> M1 -> boot ->
+                        #   in-machine rebuild -> M2 -> M1==M2 -> M2 boots
 ```
 
 `test.sh` is de-Rustified: the seed compiler runs everything; Rust is an
@@ -193,6 +223,9 @@ Implemented:
   ORE program as an EL0 task
 - the second self-hosting loop (compiler inside ORE, byte-identical rebuild,
   fixed-point image, reboot proof)
+- the third loop: a declared machine description drives whole-machine
+  construction; the reconstructed machine reproduces the machine that built
+  it (M1 == M2 byte-identical, determinism gate, M2 boots)
 
 In progress / planned:
 
@@ -200,7 +233,8 @@ In progress / planned:
   `stdlib/encoder.ore`-backed pipeline
 - kernel hardening: physical memory discovery, more syscalls, userspace
   stability under load
-- the third loop: the rebuilt compiler rebuilding the rebuilt kernel
+- making the machine description ORE-native (page-table generation, image
+  layout, and ownership policy derived directly from it)
 
 ## Documents
 

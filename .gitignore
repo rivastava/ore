@@ -21,6 +21,11 @@ bench/*.s.bin
 # benchmark generated material
 bench_gen/
 
+# whole-machine construction outputs (tools/build_machine.sh, machine_loop.sh)
+# — generated images and manifests, not sources. machine/machine.conf is the
+# checked-in declarative input.
+build/
+
 # seed/ is INTENTIONALLY committed: seed/obecir is the self-hosted seed
 # compiler (a Mach-O binary) that rebuilds itself and is the no-Rust bootstrap
 # entry point. Keep .s/.o build products out of seed/ — the SHA256SUMS file
