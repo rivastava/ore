@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: Apache-2.0
+// machine.ore — ORE-native machine semantic authority.
+//
+// ORE parses the schema-v1 machine description (machine/machine.conf), builds
+// a typed Machine model, validates the machine invariants, and emits a
+// deterministic ConstructionPlan. ORE, not Python, decides what the machine is.
+//
+// Usage:
+//   machine <file.conf> validate    exit 0 if the description is a valid
+//                                   construction of the ORE machine; errors on
+//                                   stderr; 1 otherwise.
+//   machine <file.conf> dump        emit the typed model as key=value lines
+//                                   (the build consumes this).
+//   machine <file.conf> plan        validate + emit the full construction plan
+//                                   (derived layout, page plan, ownership,
+//                                   provenance inputs) on stdout.
+//
+// The model is explicit: every int-valued schema key lives in a fixed-index
+// Arr(int) (indexed by the constants below), and every string/list key is a
+// named struct field. Values are coerced at parse time to their declared type;
+// unknown keys, duplicate keys, and malformed values are rejected before any
+// derived fact is trusted.
+
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+extern fn ore_read_file(path: str) -> str;
+extern fn strcmp(a: str, b: str) -> int;
+extern fn write(fd: int, buf: str, n: int) -> int;
+
+fn diag(s: str) {
+    write(2, s, len(s));
+}
+
+// ---------------------------------------------------------------------------
+// int-key index space (fixed schema; order is stable)
+// ---------------------------------------------------------------------------
+fn K_SCHEMA() -> int { return 0; }
+fn K_RAM_SIZE() -> int { return 1; }
+fn K_PAGE_SIZE() -> int { return 2; }
+fn K_BLOCK_GRAN() -> int { return 3; }
+fn K_IMAGE_BASE() -> int { return 4; }
+fn K_KERNEL_BASE() -> int { return 5; }
+fn K_TASK_BASE() -> int { return 6; }
+fn K_ALLOC_BASE() -> int { return 7; }
+fn K_ALLOC_SIZE() -> int { return 8; }
+fn K_HEAP_BASE() -> int { return 9; }
+fn K_HEAP_END() -> int { return 10; }
+fn K_STACK_TOP() -> int { return 11; }
+fn K_STACK_FLOOR() -> int { return 12; }
+fn K_RAM_TOP() -> int { return 13; }
+fn K_IDENTITY_TOP() -> int { return 14; }
+fn K_UART() -> int { return 15; }
+fn K_GIC_DIST() -> int { return 16; }
+fn K_GIC_CPU() -> int { return 17; }
+fn K_KERNEL_MAX() -> int { return 18; }
+fn K_KERNEL_PAD() -> int { return 19; }
+fn K_TASK_ARGC() -> int { return 20; }
+fn K_SYS_VERSION() -> int { return 21; }
+fn K_SYS_OPEN() -> int { return 22; }
+fn K_SYS_LSEEK() -> int { return 23; }
+fn K_SYS_READ() -> int { return 24; }
+fn K_SYS_CLOSE() -> int { return 25; }
+fn NINTS() -> int { return 26; }
+
+// The typed model. Int-valued keys are indexed in `iv`; string/list keys are
+// explicit fields. `argv` is stored raw (comma list); `boot` is the boot
+// order list raw. The Machine is deterministic: same conf -> same model.
+struct Machine {
+    iv: ptr,          // Arr(int), NINTS entries, indexed by K_*
+    name: str,
+    arch: str,
+    cpu: str,
+    board: str,
+    task_name: str,
+    task_entry: str,
+    task_privilege: str,
+    task_argv: str,
+    ramdisk_format: str,
+    ramdisk_owner: str,
+    ramdisk_root: str,
+    boot_order: str,
+    build_compiler: str,
+    build_backend: str,
+    build_kernel_source: str,
+    build_runtime_source: str,
+    build_loader_source: str,
+    build_assembler: str,
+    build_qemu: str,
+}
+
+fn new_machine() -> Machine {
+    return Machine(new Arr(NINTS()), "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "");
+}
+
+fn set_int(m: Machine, k: int, v: int) -> Machine {
+    m.iv[k] = v;
+    return m;
+}
+
+fn set_str(m: Machine, field: int, v: str) -> Machine {
+    if (field == 0) { m.name = v; }
+    if (field == 1) { m.arch = v; }
+    if (field == 2) { m.cpu = v; }
+    if (field == 3) { m.board = v; }
+    if (field == 4) { m.task_name = v; }
+    if (field == 5) { m.task_entry = v; }
+    if (field == 6) { m.task_privilege = v; }
+    if (field == 7) { m.task_argv = v; }
+    if (field == 8) { m.ramdisk_format = v; }
+    if (field == 9) { m.ramdisk_owner = v; }
+    if (field == 10) { m.ramdisk_root = v; }
+    if (field == 11) { m.boot_order = v; }
+    if (field == 12) { m.build_compiler = v; }
+    if (field == 13) { m.build_backend = v; }
+    if (field == 14) { m.build_kernel_source = v; }
+    if (field == 15) { m.build_runtime_source = v; }
+    if (field == 16) { m.build_loader_source = v; }
+    if (field == 17) { m.build_assembler = v; }
+    if (field == 18) { m.build_qemu = v; }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// string utilities
+// ---------------------------------------------------------------------------
+
+fn is_space(c: int) -> bool { return c == 32 || c == 10 || c == 9 || c == 13; }
+fn is_digit(c: int) -> bool { return c >= 48 && c <= 57; }
+fn is_hexdigit(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+fn trim(s: str) -> str {
+    var a = 0;
+    var b = len(s);
+    while (a < b) {
+        if (is_space(code(s, a)) == false) { break; }
+        a = a + 1;
+    }
+    // ORE && is eager: guard the code() index with control flow, never &&.
+    while (b > a) {
+        if (is_space(code(s, b - 1)) == false) { break; }
+        b = b - 1;
+    }
+    if (b <= a) { return ""; }
+    return slice(s, a, b);
+}
+
+// parse a 0x-prefixed hex or decimal int. Returns 0 on failure via ok flag
+// (ORE has no options; the caller checks `ok`).
+fn parse_int_chk(s: str, ok: ptr) -> int {
+    var v = 0;
+    var i = 0;
+    var n = len(s);
+    var hex = 0;
+    var bad = 0;
+    if (n == 0) { bad = 1; }
+    if (bad == 0) {
+        if (code(s, 0) == 48) {
+            var c1 = -1;
+            if (n >= 2) { c1 = code(s, 1); }
+            if (c1 == 120 || c1 == 88) {
+                hex = 1;
+                i = 2;
+                if (n == 2) { bad = 1; }
+            }
+        }
+    }
+    while (i < n && bad == 0) {
+        var c = code(s, i);
+        if (hex == 1) {
+            if (is_hexdigit(c)) {
+                if (c >= 48 && c <= 57) { v = v * 16 + (c - 48); }
+                else if (c >= 65 && c <= 70) { v = v * 16 + (c - 55); }
+                else { v = v * 16 + (c - 87); }
+            } else { bad = 1; }
+        } else {
+            if (is_digit(c)) { v = v * 10 + (c - 48); }
+            else { bad = 1; }
+        }
+        i = i + 1;
+    }
+    ok[0] = 1 - bad;
+    return v;
+}
+
+fn hexdig(d: int) -> str {
+    if (d < 10) { return slice("0123456789", d, d + 1); }
+    return slice("abcdef", d - 10, d - 10 + 1);
+}
+
+fn itoh(v: int) -> str {
+    var s = "";
+    var i = 15;
+    while (i >= 0) {
+        var d = (v >> (i * 4)) & 15;
+        s = cat(s, hexdig(d));
+        i = i - 1;
+    }
+    var t = "";
+    var j = 0;
+    var lead = 1;
+    while (j < 16) {
+        var c = code(s, j);
+        if (lead == 1 && c == 48 && j < 15) { j = j + 1; }
+        else { lead = 0; t = cat(t, slice(s, j, j + 1)); j = j + 1; }
+    }
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// key dispatch: every schema key maps to either an int slot or a string field
+// ---------------------------------------------------------------------------
+// Returns: 0 unknown, 1 int slot, 2 string field, 3 list (string field but
+// must be a non-empty comma list). `idx` receives the slot / field number.
+
+fn key_kind(key: str, idx: ptr) -> int {
+    // int keys
+    if (strcmp(key, "meta.schema") == 0) { idx[0] = K_SCHEMA(); return 1; }
+    if (strcmp(key, "machine.ram_size") == 0) { idx[0] = K_RAM_SIZE(); return 1; }
+    if (strcmp(key, "machine.page_size") == 0) { idx[0] = K_PAGE_SIZE(); return 1; }
+    if (strcmp(key, "machine.block_granularity") == 0) { idx[0] = K_BLOCK_GRAN(); return 1; }
+    if (strcmp(key, "memory.image_base") == 0) { idx[0] = K_IMAGE_BASE(); return 1; }
+    if (strcmp(key, "memory.kernel_base") == 0) { idx[0] = K_KERNEL_BASE(); return 1; }
+    if (strcmp(key, "memory.task_base") == 0) { idx[0] = K_TASK_BASE(); return 1; }
+    if (strcmp(key, "memory.allocator_base") == 0) { idx[0] = K_ALLOC_BASE(); return 1; }
+    if (strcmp(key, "memory.allocator_size") == 0) { idx[0] = K_ALLOC_SIZE(); return 1; }
+    if (strcmp(key, "memory.heap_base") == 0) { idx[0] = K_HEAP_BASE(); return 1; }
+    if (strcmp(key, "memory.heap_end") == 0) { idx[0] = K_HEAP_END(); return 1; }
+    if (strcmp(key, "memory.stack_top") == 0) { idx[0] = K_STACK_TOP(); return 1; }
+    if (strcmp(key, "memory.stack_floor") == 0) { idx[0] = K_STACK_FLOOR(); return 1; }
+    if (strcmp(key, "memory.ram_top") == 0) { idx[0] = K_RAM_TOP(); return 1; }
+    if (strcmp(key, "memory.identity_top") == 0) { idx[0] = K_IDENTITY_TOP(); return 1; }
+    if (strcmp(key, "device.uart_base") == 0) { idx[0] = K_UART(); return 1; }
+    if (strcmp(key, "device.gic_dist") == 0) { idx[0] = K_GIC_DIST(); return 1; }
+    if (strcmp(key, "device.gic_cpu") == 0) { idx[0] = K_GIC_CPU(); return 1; }
+    if (strcmp(key, "image.kernel_max") == 0) { idx[0] = K_KERNEL_MAX(); return 1; }
+    if (strcmp(key, "image.kernel_pad") == 0) { idx[0] = K_KERNEL_PAD(); return 1; }
+    if (strcmp(key, "task.argc") == 0) { idx[0] = K_TASK_ARGC(); return 1; }
+    if (strcmp(key, "syscall.version") == 0) { idx[0] = K_SYS_VERSION(); return 1; }
+    if (strcmp(key, "syscall.open") == 0) { idx[0] = K_SYS_OPEN(); return 1; }
+    if (strcmp(key, "syscall.lseek") == 0) { idx[0] = K_SYS_LSEEK(); return 1; }
+    if (strcmp(key, "syscall.read") == 0) { idx[0] = K_SYS_READ(); return 1; }
+    if (strcmp(key, "syscall.close") == 0) { idx[0] = K_SYS_CLOSE(); return 1; }
+    // string keys
+    if (strcmp(key, "machine.name") == 0) { idx[0] = 0; return 2; }
+    if (strcmp(key, "machine.arch") == 0) { idx[0] = 1; return 2; }
+    if (strcmp(key, "machine.cpu") == 0) { idx[0] = 2; return 2; }
+    if (strcmp(key, "machine.board") == 0) { idx[0] = 3; return 2; }
+    if (strcmp(key, "task.name") == 0) { idx[0] = 4; return 2; }
+    if (strcmp(key, "task.entry") == 0) { idx[0] = 5; return 2; }
+    if (strcmp(key, "task.privilege") == 0) { idx[0] = 6; return 2; }
+    if (strcmp(key, "ramdisk.format") == 0) { idx[0] = 8; return 2; }
+    if (strcmp(key, "ramdisk.owner") == 0) { idx[0] = 9; return 2; }
+    if (strcmp(key, "ramdisk.root") == 0) { idx[0] = 10; return 2; }
+    if (strcmp(key, "build.compiler") == 0) { idx[0] = 12; return 2; }
+    if (strcmp(key, "build.backend") == 0) { idx[0] = 13; return 2; }
+    if (strcmp(key, "build.kernel_source") == 0) { idx[0] = 14; return 2; }
+    if (strcmp(key, "build.runtime_source") == 0) { idx[0] = 15; return 2; }
+    if (strcmp(key, "build.loader_source") == 0) { idx[0] = 16; return 2; }
+    if (strcmp(key, "build.assembler") == 0) { idx[0] = 17; return 2; }
+    if (strcmp(key, "build.qemu") == 0) { idx[0] = 18; return 2; }
+    // list keys
+    if (strcmp(key, "task.argv") == 0) { idx[0] = 7; return 3; }
+    if (strcmp(key, "boot.order") == 0) { idx[0] = 11; return 3; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// parser
+// ---------------------------------------------------------------------------
+// Machine + error count returned through out-params (ORE has no tuples).
+
+// parse the whole conf text into a Machine. errs is an Arr(int) [err count].
+// Deterministic: lines are processed in file order; duplicates are rejected.
+fn parse_conf(src: str, errs: ptr) -> Machine {
+    var m = new_machine();
+    var n = len(src);
+    var i = 0;
+    var line_no = 0;
+    var seen_int = new Arr(NINTS());
+    var seen_str = new Arr(32);
+    while (i <= n) {
+        var e = i;
+        while (e < n && code(src, e) != 10) { e = e + 1; }
+        var line = slice(src, i, e);
+        i = e + 1;
+        line_no = line_no + 1;
+        var t = trim(line);
+        if (len(t) == 0) { continue; }
+        if (code(t, 0) == 35) { continue; }  // '#'
+        // inline comment: strip from the FIRST '#' preceded by whitespace
+        var hash_i = -1;
+        var ci = 0;
+        while (ci < len(t)) {
+            // ORE && is eager: guard the code() index with control flow.
+            if (code(t, ci) == 35 && ci > 0) {
+                if (is_space(code(t, ci - 1))) { hash_i = ci; break; }
+            }
+            ci = ci + 1;
+        }
+        if (hash_i >= 0) { t = trim(slice(t, 0, hash_i)); }
+        if (len(t) == 0) { continue; }
+        // split on '='
+        var eq = -1;
+        ci = 0;
+        while (ci < len(t)) {
+            if (code(t, ci) == 61) { eq = ci; }
+            ci = ci + 1;
+        }
+        if (eq < 0) {
+            diag("MACHINE-PARSE line ");
+            diag(itoa(line_no));
+            diag(": expected 'key = value'\n");
+            errs[0] = errs[0] + 1;
+            continue;
+        }
+        var key = trim(slice(t, 0, eq));
+        var val = trim(slice(t, eq + 1, len(t)));
+        var idx = new Arr(1);
+        var kind = key_kind(key, idx);
+        if (kind == 0) {
+            diag("MACHINE-PARSE line ");
+            diag(itoa(line_no));
+            diag(": unknown key '");
+            diag(key);
+            diag("'\n");
+            errs[0] = errs[0] + 1;
+            continue;
+        }
+        if (kind == 1) {
+            if (seen_int[idx[0]] != 0) {
+                diag("MACHINE-PARSE line ");
+                diag(itoa(line_no));
+                diag(": duplicate key '");
+                diag(key);
+                diag("'\n");
+                errs[0] = errs[0] + 1;
+                continue;
+            }
+            seen_int[idx[0]] = 1;
+            var ok = new Arr(1);
+            ok[0] = 0;
+            var v = parse_int_chk(val, ok);
+            if (ok[0] == 0) {
+                diag("MACHINE-PARSE line ");
+                diag(itoa(line_no));
+                diag(": '");
+                diag(key);
+                diag("' not an integer: '");
+                diag(val);
+                diag("'\n");
+                errs[0] = errs[0] + 1;
+                continue;
+            }
+            m = set_int(m, idx[0], v);
+        } else if (kind == 3) {
+            if (seen_str[idx[0]] != 0) {
+                diag("MACHINE-PARSE line ");
+                diag(itoa(line_no));
+                diag(": duplicate key '");
+                diag(key);
+                diag("'\n");
+                errs[0] = errs[0] + 1;
+                continue;
+            }
+            seen_str[idx[0]] = 1;
+            if (count_char(val, 44) == 0) {  // ','
+                diag("MACHINE-PARSE line ");
+                diag(itoa(line_no));
+                diag(": list value must contain ',' for '");
+                diag(key);
+                diag("'\n");
+                errs[0] = errs[0] + 1;
+                continue;
+            }
+            m = set_str(m, idx[0], val);
+        } else {
+            if (seen_str[idx[0]] != 0) {
+                diag("MACHINE-PARSE line ");
+                diag(itoa(line_no));
+                diag(": duplicate key '");
+                diag(key);
+                diag("'\n");
+                errs[0] = errs[0] + 1;
+                continue;
+            }
+            seen_str[idx[0]] = 1;
+            m = set_str(m, idx[0], val);
+        }
+    }
+    // missing keys: every int slot and every string field must be present
+    var mk = 0;
+    while (mk < NINTS()) {
+        if (seen_int[mk] == 0) {
+            diag("MACHINE-PARSE: missing int key index ");
+            diag(itoa(mk));
+            diag("\n");
+            errs[0] = errs[0] + 1;
+        }
+        mk = mk + 1;
+    }
+    mk = 0;
+    while (mk < 19) {
+        if (seen_str[mk] == 0) {
+            diag("MACHINE-PARSE: missing string key index ");
+            diag(itoa(mk));
+            diag("\n");
+            errs[0] = errs[0] + 1;
+        }
+        mk = mk + 1;
+    }
+    return m;
+}
+
+fn count_char(s: str, c: int) -> int {
+    var n = 0;
+    var i = 0;
+    while (i < len(s)) {
+        if (code(s, i) == c) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// validator
+// ---------------------------------------------------------------------------
+
+fn region(name: str, base: int, end: int, errs: ptr) {
+    // regions must be [base,end) with base < end (callers check overlap)
+    if (base >= end) {
+        diag("MACHINE-INVALID: region '");
+        diag(name);
+        diag("' is empty or inverted\n");
+        errs[0] = errs[0] + 1;
+    }
+}
+
+fn addr_in(addr: int, base: int, end: int) -> bool {
+    return (addr >= base) && (addr < end);
+}
+
+// validate the machine invariants. Returns a Machine + err count (via errs).
+fn validate_machine(m: Machine, errs: ptr) -> Machine {
+    var schema = m.iv[K_SCHEMA()];
+    if (schema != 1) {
+        diag("MACHINE-INVALID: meta.schema must be 1\n");
+        errs[0] = errs[0] + 1;
+    }
+    if (strcmp(m.arch, "aarch64") != 0) {
+        diag("MACHINE-INVALID: machine.arch must be aarch64\n");
+        errs[0] = errs[0] + 1;
+    }
+    var page = m.iv[K_PAGE_SIZE()];
+    var block = m.iv[K_BLOCK_GRAN()];
+    if (page != 0x1000) { diag("MACHINE-INVALID: page_size must be 0x1000\n"); errs[0] = errs[0] + 1; }
+    if (block != 0x200000) { diag("MACHINE-INVALID: block_granularity must be 0x200000\n"); errs[0] = errs[0] + 1; }
+
+    var kb = m.iv[K_KERNEL_BASE()];
+    var kmax = m.iv[K_KERNEL_MAX()];
+    var ab = m.iv[K_ALLOC_BASE()];
+    var asz = m.iv[K_ALLOC_SIZE()];
+    var tb = m.iv[K_TASK_BASE()];
+    var sf = m.iv[K_STACK_FLOOR()];
+    var st = m.iv[K_STACK_TOP()];
+    var hb = m.iv[K_HEAP_BASE()];
+    var he = m.iv[K_HEAP_END()];
+    var rt = m.iv[K_RAM_TOP()];
+    var idtop = m.iv[K_IDENTITY_TOP()];
+    var uart = m.iv[K_UART()];
+    var gd = m.iv[K_GIC_DIST()];
+    var gc = m.iv[K_GIC_CPU()];
+    var kpad = m.iv[K_KERNEL_PAD()];
+
+    // region bases
+    region("kernel", kb, kb + kmax, errs);
+    region("allocator", ab, ab + asz, errs);
+    region("task-image", tb, sf, errs);
+    region("stack", sf, st, errs);
+    region("heap", hb, he, errs);
+
+    // pairwise non-overlap (kernel, allocator, task-image, stack, heap)
+    if (kb + kmax > ab) { diag("MACHINE-INVALID: kernel image overlaps allocator\n"); errs[0] = errs[0] + 1; }
+    if (ab + asz != tb) { diag("MACHINE-INVALID: allocator_base+size must equal task_base\n"); errs[0] = errs[0] + 1; }
+    if (ab <= kb + kmax) { diag("MACHINE-INVALID: allocator must lie above the kernel image\n"); errs[0] = errs[0] + 1; }
+    if ((tb % block) != 0) { diag("MACHINE-INVALID: task_base must be block-aligned\n"); errs[0] = errs[0] + 1; }
+    if (sf != tb + block) { diag("MACHINE-INVALID: stack_floor must equal the task-image block end\n"); errs[0] = errs[0] + 1; }
+    if (st > hb) { diag("MACHINE-INVALID: stack_top must be at or below heap_base\n"); errs[0] = errs[0] + 1; }
+    if (((st - sf) % block) != 0) { diag("MACHINE-INVALID: stack region must span whole 2 MiB blocks\n"); errs[0] = errs[0] + 1; }
+    if (hb < tb) { diag("MACHINE-INVALID: heap_base must be above the task image\n"); errs[0] = errs[0] + 1; }
+    if (he > idtop) { diag("MACHINE-INVALID: heap_end must be <= identity_top (the EL0 identity window ends there)\n"); errs[0] = errs[0] + 1; }
+    if (idtop > rt) { diag("MACHINE-INVALID: identity_top must be <= ram_top\n"); errs[0] = errs[0] + 1; }
+    if (hb >= he) { diag("MACHINE-INVALID: heap region empty\n"); errs[0] = errs[0] + 1; }
+    if (tb + block > rt) { diag("MACHINE-INVALID: task image extends beyond ram_top\n"); errs[0] = errs[0] + 1; }
+    if (kpad <= kmax) { diag("MACHINE-INVALID: kernel_pad must exceed kernel_max\n"); errs[0] = errs[0] + 1; }
+
+    // EL0-owned regions must not contain kernel/device memory
+    if (addr_in(kb, tb, sf)) { diag("MACHINE-INVALID: kernel base inside task image\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(uart, tb, sf)) { diag("MACHINE-INVALID: UART inside task image\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(gd, tb, sf)) { diag("MACHINE-INVALID: GIC dist inside task image\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(gc, tb, sf)) { diag("MACHINE-INVALID: GIC cpu inside task image\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(uart, sf, st)) { diag("MACHINE-INVALID: UART inside stack\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(uart, hb, he)) { diag("MACHINE-INVALID: UART inside heap\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(gd, sf, st)) { diag("MACHINE-INVALID: GIC dist inside stack\n"); errs[0] = errs[0] + 1; }
+    if (addr_in(gc, hb, he)) { diag("MACHINE-INVALID: GIC cpu inside heap\n"); errs[0] = errs[0] + 1; }
+
+    // device uniqueness
+    if (uart == gd || uart == gc || gd == gc) { diag("MACHINE-INVALID: device bases not unique\n"); errs[0] = errs[0] + 1; }
+
+    // task identity + privilege
+    if (strcmp(m.task_name, "compiler") != 0) { diag("MACHINE-INVALID: task.name must be 'compiler'\n"); errs[0] = errs[0] + 1; }
+    if (strcmp(m.task_privilege, "EL0") != 0) { diag("MACHINE-INVALID: task.privilege must be EL0\n"); errs[0] = errs[0] + 1; }
+    if (strcmp(m.boot_order, "loader,kernel,runtime,task") != 0) {
+        diag("MACHINE-INVALID: boot.order must be loader,kernel,runtime,task\n");
+        errs[0] = errs[0] + 1;
+    }
+    // argc must equal the number of argv tokens
+    var ntok = count_char(m.task_argv, 44) + 1;  // ','
+    if (ntok != m.iv[K_TASK_ARGC()]) {
+        diag("MACHINE-INVALID: task.argc ");
+        diag(itoa(m.iv[K_TASK_ARGC()]));
+        diag(" != task.argv token count ");
+        diag(itoa(ntok));
+        diag("\n");
+        errs[0] = errs[0] + 1;
+    }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// construction-plan emission
+// ---------------------------------------------------------------------------
+// Prints the typed model and the derived facts the host consumes. The host
+// must not independently derive machine policy: it reads this plan.
+
+// emit_dump — the typed model as key=value lines. One line per key, matching
+// the machine_desc.py dump contract so the build consumes identical input.
+// print() appends a newline, so each line is built with cat() and printed once.
+fn emit_dump(m: Machine) {
+    print(cat("meta_schema=", itoa(m.iv[K_SCHEMA()])));
+    print(cat(cat("machine_name='", m.name), "'"));
+    print(cat(cat("machine_arch='", m.arch), "'"));
+    print(cat(cat("machine_cpu='", m.cpu), "'"));
+    print(cat(cat("machine_board='", m.board), "'"));
+    print(cat("machine_ram_size=", itoa(m.iv[K_RAM_SIZE()])));
+    print(cat("machine_page_size=", itoa(m.iv[K_PAGE_SIZE()])));
+    print(cat("machine_block_granularity=", itoa(m.iv[K_BLOCK_GRAN()])));
+    print(cat("memory_image_base=", itoa(m.iv[K_IMAGE_BASE()])));
+    print(cat("memory_kernel_base=", itoa(m.iv[K_KERNEL_BASE()])));
+    print(cat("memory_task_base=", itoa(m.iv[K_TASK_BASE()])));
+    print(cat("memory_allocator_base=", itoa(m.iv[K_ALLOC_BASE()])));
+    print(cat("memory_allocator_size=", itoa(m.iv[K_ALLOC_SIZE()])));
+    print(cat("memory_heap_base=", itoa(m.iv[K_HEAP_BASE()])));
+    print(cat("memory_heap_end=", itoa(m.iv[K_HEAP_END()])));
+    print(cat("memory_stack_top=", itoa(m.iv[K_STACK_TOP()])));
+    print(cat("memory_stack_floor=", itoa(m.iv[K_STACK_FLOOR()])));
+    print(cat("memory_ram_top=", itoa(m.iv[K_RAM_TOP()])));
+    print(cat("memory_identity_top=", itoa(m.iv[K_IDENTITY_TOP()])));
+    print(cat("device_uart_base=", itoa(m.iv[K_UART()])));
+    print(cat("device_gic_dist=", itoa(m.iv[K_GIC_DIST()])));
+    print(cat("device_gic_cpu=", itoa(m.iv[K_GIC_CPU()])));
+    print(cat("image_kernel_max=", itoa(m.iv[K_KERNEL_MAX()])));
+    print(cat("image_kernel_pad=", itoa(m.iv[K_KERNEL_PAD()])));
+    print(cat(cat("task_name='", m.task_name), "'"));
+    print(cat(cat("task_entry='", m.task_entry), "'"));
+    print(cat(cat("task_privilege='", m.task_privilege), "'"));
+    print(cat("task_argc=", itoa(m.iv[K_TASK_ARGC()])));
+    print(cat("task_argv=", m.task_argv));
+    print(cat(cat("ramdisk_format='", m.ramdisk_format), "'"));
+    print(cat(cat("ramdisk_owner='", m.ramdisk_owner), "'"));
+    print(cat(cat("ramdisk_root='", m.ramdisk_root), "'"));
+    print(cat("syscall_version=", itoa(m.iv[K_SYS_VERSION()])));
+    print(cat("syscall_open=", itoa(m.iv[K_SYS_OPEN()])));
+    print(cat("syscall_lseek=", itoa(m.iv[K_SYS_LSEEK()])));
+    print(cat("syscall_read=", itoa(m.iv[K_SYS_READ()])));
+    print(cat("syscall_close=", itoa(m.iv[K_SYS_CLOSE()])));
+    print(cat("boot_order=", m.boot_order));
+    print(cat(cat("build_compiler='", m.build_compiler), "'"));
+    print(cat(cat("build_backend='", m.build_backend), "'"));
+    print(cat(cat("build_kernel_source='", m.build_kernel_source), "'"));
+    print(cat(cat("build_runtime_source='", m.build_runtime_source), "'"));
+    print(cat(cat("build_loader_source='", m.build_loader_source), "'"));
+    print(cat(cat("build_assembler='", m.build_assembler), "'"));
+    print(cat(cat("build_qemu='", m.build_qemu), "'"));
+}
+
+fn emit_plan(m: Machine) {
+    // derived layout — the host must consume these rather than recompute them
+    var kb = m.iv[K_KERNEL_BASE()];
+    var kmax = m.iv[K_KERNEL_MAX()];
+    var ab = m.iv[K_ALLOC_BASE()];
+    var asz = m.iv[K_ALLOC_SIZE()];
+    var tb = m.iv[K_TASK_BASE()];
+    var sf = m.iv[K_STACK_FLOOR()];
+    var st = m.iv[K_STACK_TOP()];
+    var hb = m.iv[K_HEAP_BASE()];
+    var he = m.iv[K_HEAP_END()];
+    var rt = m.iv[K_RAM_TOP()];
+    print("# ORE construction plan (machine.ore) — derived facts");
+    print(cat(cat("plan.region.kernel=0x", itoh(kb)), cat(",0x", itoh(kb + kmax))));
+    print(cat(cat("plan.region.allocator=0x", itoh(ab)), cat(",0x", itoh(ab + asz))));
+    print(cat(cat("plan.region.task_image=0x", itoh(tb)), cat(",0x", itoh(sf))));
+    print(cat(cat("plan.region.stack=0x", itoh(sf)), cat(",0x", itoh(st))));
+    print(cat(cat("plan.region.heap=0x", itoh(hb)), cat(",0x", itoh(he))));
+    print(cat("plan.ram_top=0x", itoh(rt)));
+    print(cat("plan.identity_window_top=0x", itoh(m.iv[K_IDENTITY_TOP()])));
+    // page-plan: the EL0 mapping policy derived from the model.
+    // task2 sees identity blocks [tb, identity_top) (its image block, stack
+    // blocks, heap blocks) writable; the kernel/allocator/devices are never
+    // EL0-writable.
+    print(cat("plan.page.granularity=0x", itoh(m.iv[K_BLOCK_GRAN()])));
+    print(cat("plan.page.task_low=0x", itoh(tb)));
+    print(cat("plan.page.task_high=0x", itoh(m.iv[K_IDENTITY_TOP()])));
+    print(cat("plan.page.el0_block=0x", itoh(sf)));
+    // kernel-declared constants: the handwritten kernel.s hard-codes
+    // the allocator range and image base as movk immediates. The build
+    // cross-checks those declarations against these ORE-derived values so a
+    // description/kernel disagreement is rejected, not silently trusted.
+    print(cat("plan.kernel.allocator_base=0x", itoh(ab)));
+    print(cat("plan.kernel.allocator_end=0x", itoh(tb)));
+    print(cat("plan.kernel.image_base=0x", itoh(kb)));
+    // provenance inputs: ORE defines what constitutes the machine
+    print("# provenance inputs");
+    print(cat("provenance.input=", m.build_compiler));
+    print(cat("provenance.input=", m.build_kernel_source));
+    print(cat("provenance.input=", m.build_runtime_source));
+    print(cat("provenance.input=", m.build_loader_source));
+    print(cat("provenance.input=", m.build_assembler));
+    print("provenance.input=machine/machine.conf");
+}
+
+fn main() -> int {
+    var argc = ore_argc();
+    if (argc < 3) {
+        diag("usage: machine <file.conf> validate|dump|plan\n");
+        return 1;
+    }
+    var path = ore_arg(1);
+    var mode = ore_arg(2);
+    var src = ore_read_file(path);
+    if (len(src) == 0) {
+        diag("MACHINE-PARSE: cannot read '");
+        diag(path);
+        diag("'\n");
+        return 1;
+    }
+    var errs = new Arr(1);
+    errs[0] = 0;
+    var m = parse_conf(src, errs);
+    if (errs[0] > 0) {
+        diag("MACHINE-INVALID: parse rejected the description\n");
+        return 1;
+    }
+    m = validate_machine(m, errs);
+    if (errs[0] > 0) {
+        diag("MACHINE-INVALID: validation rejected the description\n");
+        return 1;
+    }
+    if (strcmp(mode, "validate") == 0) {
+        print("MACHINE-VALID\n");
+        return 0;
+    }
+    if (strcmp(mode, "dump") == 0) {
+        emit_dump(m);
+        return 0;
+    }
+    if (strcmp(mode, "plan") == 0) {
+        emit_dump(m);
+        emit_plan(m);
+        return 0;
+    }
+    diag("MACHINE: unknown mode\n");
+    return 1;
+}

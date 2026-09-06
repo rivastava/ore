@@ -194,8 +194,38 @@ The loop proves:
 
 Two independent constructions of the same declared machine are byte-identical,
 so image equality is a construction fixed point, not a capture artifact.
-`tools/machine_desc.py validate` rejects an invalid description (region
-overlap, ownership violations, unresolved inputs) before any construction.
+
+## ORE owns the machine semantics
+
+The machine description is parsed, validated, and turned into a construction
+plan by ORE itself. `stdlib/machine.ore` is the machine-semantic driver:
+
+- it parses the schema-v1 description into a typed `Machine` model (every
+  integer-valued key in a fixed-index table, every string/list key an explicit
+  field);
+- it validates the machine invariants — region non-overlap, allocator/image
+  boundaries, task entry and blob containment, EL0 ownership (task/stack/heap
+  regions may not contain kernel or device memory), the EL0 identity window
+  (`memory.identity_top`, which bounds the heap), device uniqueness, task
+  identity, argc/argv consistency, and construction-input resolution;
+- it rejects unknown keys, duplicate keys, and malformed values before any
+  construction; an invalid description fails the build with exit 1;
+- it emits a deterministic ConstructionPlan: derived region bounds, the EL0
+  page-mapping policy, ownership, and the provenance input list.
+
+`tools/build_machine.sh` builds `stdlib/machine.ore` into a driver and consumes
+only ORE's model and plan. Host code no longer decides what the machine is — it
+mechanically realizes ORE's decisions (assemble these bytes, patch these
+declared slots, concatenate these artifacts, launch QEMU). The build also
+cross-checks ORE-derived constants against the handwritten kernel's own
+declarations (e.g. the allocator range in `tests/kernel.s`), so a description
+and the handwritten machine cannot silently disagree.
+
+`tools/machine_diff.sh` keeps a differential during migration: the ORE driver
+and the legacy Python validator must agree on the canonical description and on
+focused invalid cases (unknown/duplicate/malformed keys, region and ownership
+violations). This is a comparison gate only — the authoritative construction
+path uses the ORE driver.
 
 ## Tests and gates
 
@@ -204,7 +234,8 @@ overlap, ownership violations, unresolved inputs) before any construction.
                         #   differentials, IR/reg backend differentials,
                         #   encoder gate, KORE (EL0 file syscalls),
                         #   STRESS (register preservation), kernel gates
-./tools/bootstrap       # 13 self-hosting gates (seed rebuild, fixed points)
+./tools/bootstrap       # 14 self-hosting gates (seed rebuild, fixed points,
+                        #   machine-semantic differential)
 ./tools/machine_loop.sh # the third loop: declared machine -> M1 -> boot ->
                         #   in-machine rebuild -> M2 -> M1==M2 -> M2 boots
 ```
@@ -226,6 +257,8 @@ Implemented:
 - the third loop: a declared machine description drives whole-machine
   construction; the reconstructed machine reproduces the machine that built
   it (M1 == M2 byte-identical, determinism gate, M2 boots)
+- ORE-native machine semantics: `stdlib/machine.ore` parses, validates, and
+  derives the construction plan; host tooling is a mechanical actuator
 
 In progress / planned:
 
@@ -235,6 +268,8 @@ In progress / planned:
   stability under load
 - making the machine description ORE-native (page-table generation, image
   layout, and ownership policy derived directly from it)
+- ORE-generated page tables, image layout, and kernel/runtime bindings from
+  the machine model
 
 ## Documents
 

@@ -237,6 +237,16 @@ else
     skip "SH1 dashboard (Rust reference absent)"
 fi
 
+# Machine-semantic differential: the ORE machine driver (stdlib/machine.ore)
+# is the semantic authority; the Python validator is a migration oracle. They
+# must agree on the canonical description and on focused invalid cases.
+if ./tools/machine_diff.sh > "$SCRATCH/mdiff.out" 2>&1; then
+    ok "machine differential: $(grep MACHINE-DIFF-OK "$SCRATCH/mdiff.out" | head -1)"
+else
+    fail "machine differential: $(grep MACHINE-DIFF-FAIL "$SCRATCH/mdiff.out" | head -1)"
+    [ -n "$VERBOSE" ] && cat "$SCRATCH/mdiff.out"
+fi
+
 # IR verifier gate (if enabled): every case must survive per-pass verification
 if [ "${ORE_VERIFY_IR:-}" = "1" ]; then
     if ORE_VERIFY_IR=1 ./test.sh > "$SCRATCH/t.out" 2>&1 && ! grep -q FAIL "$SCRATCH/t.out"; then
@@ -264,5 +274,5 @@ echo "    literals, closures, generics, bool print (1/0 vs true/false), and"
 echo "    type-checking of the errors corpus."
 echo "  - toolchain ownership: assembler/linker (as/ld via xcrun) are still external"
 echo ""
-echo "bootstrap: $((13 - fails)) gates passed, $fails failed"
+echo "bootstrap: $((14 - fails)) gates passed, $fails failed"
 exit $fails

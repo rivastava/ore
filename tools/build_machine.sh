@@ -10,8 +10,9 @@
 # regions before the boot image is combined.
 #
 # Pipeline:
-#   1. validate machine.conf (tools/machine_desc.py) — reject an invalid
-#      description before construction.
+#   1. build the ORE machine-semantic driver (stdlib/machine.ore) and use it to
+#      validate machine.conf — reject an invalid description before
+#      construction. ORE, not Python, owns the machine semantics.
 #   2. compile the compiler task source (or use --compiler-s <file.s> to
 #      construct from a pre-emitted compiler assembly — the in-machine
 #      rebuild path of the third loop).
@@ -19,7 +20,8 @@
 #      walk) and emit it as raw .byte directives.
 #   4. assemble the TASK image at task_base; extract symbol addresses.
 #   5. assemble the KERNEL image (loader + kernel.s + runtime) at kernel_base.
-#   6. patch the kernel task/ramdisk/stack/heap slots and the task heap slots.
+#   6. patch the kernel task/ramdisk/stack/heap slots and the task heap slots
+#      from the ORE-derived construction plan.
 #   7. validate the assembled images against the declared regions.
 #   8. combine: kernel padded to kernel_pad + [task_size:8][task] -> final.bin.
 #   9. emit the construction manifest + provenance record.
@@ -44,24 +46,41 @@ CONF=machine/machine.conf
 OUTDIR="${1:-build/machine}"
 [ -n "${2:-}" ] && [ "$2" = "--compiler-s" ] && COMPILER_S="${3:-}"
 
-# ---- 1. validate the machine description ----
-if ! python3 tools/machine_desc.py validate "$CONF" >&2; then
-    echo "build_machine: invalid machine description (rejecting before construction)" >&2
+mkdir -p "$OUTDIR"
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/ore-machine.XXXXXX") || exit 1
+trap 'rm -rf "$SCRATCH"' EXIT
+
+# ---- 1. build the ORE machine-semantic driver, then validate the machine
+# description with it. ORE is the semantic authority; the shell only consumes
+# the ORE-emitted model and plan. ----
+if ! ./tools/ore.sh stdlib/machine.ore "$SCRATCH/machine.s" 2> "$SCRATCH/machine.err"; then
+    echo "build_machine: machine-semantic driver build failed" >&2
+    cat "$SCRATCH/machine.err" >&2
+    exit 1
+fi
+SDKS="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+[ -n "$SDKS" ] || { echo "build_machine: no macOS SDK (xcrun)" >&2; exit 1; }
+if ! as -arch arm64 -o "$SCRATCH/machine.o" "$SCRATCH/machine.s" 2> "$SCRATCH/machine-as.err" \
+   || ! ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
+        -o "$SCRATCH/machine_ore" "$SCRATCH/machine.o" -lSystem -syslibroot "$SDKS" 2> "$SCRATCH/machine-ld.err"; then
+    echo "build_machine: machine-semantic driver as/ld failed" >&2
+    head -10 "$SCRATCH/machine-as.err" >&2
+    head -10 "$SCRATCH/machine-ld.err" >&2
+    exit 1
+fi
+if ! "$SCRATCH/machine_ore" "$CONF" validate >&2; then
+    echo "build_machine: invalid machine description (rejected by ORE before construction)" >&2
     exit 1
 fi
 
-# ---- load the description into shell variables (key.dotted -> key_dotted) ----
-eval "$(python3 tools/machine_desc.py dump "$CONF")"
+# ---- load the ORE-derived model into shell variables (key.dotted -> key_) ----
+eval "$("$SCRATCH/machine_ore" "$CONF" dump)"
 : "${memory_task_base:?}" "${memory_kernel_base:?}" "${image_kernel_max:?}" \
   "${image_kernel_pad:?}" "${memory_heap_base:?}" "${memory_heap_end:?}" \
   "${memory_stack_top:?}" "${memory_stack_floor:?}" "${memory_ram_top:?}" \
   "${task_name:?}" "${task_entry:?}" "${task_argc:?}" "${task_argv:?}" \
   "${ramdisk_root:?}" "${build_compiler:?}" "${build_backend:?}" \
   "${build_kernel_source:?}" "${build_runtime_source:?}" "${build_loader_source:?}"
-
-mkdir -p "$OUTDIR"
-SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/ore-machine.XXXXXX") || exit 1
-trap 'rm -rf "$SCRATCH"' EXIT
 
 # task.argv is comma-separated; split into argv0..argvN
 IFS=',' read -r -a ARGV <<< "$task_argv"
@@ -160,7 +179,9 @@ if [ "$SRC_ADDR_D" -lt "$TASK_BASE_D" ] || [ "$SRC_END" -gt "$TASK_END" ]; then
     exit 1
 fi
 
-# ---- patch the task image: heap cursor -> heap_base, heap end -> heap_end ----
+# ---- patch the task image: heap cursor -> heap_base, heap end -> heap_end,
+# UART base -> declared device address (the runtime's _uart_base slot; ORE
+# owns the device mapping, the .quad default in ore_rt.s is a placeholder) ----
 patch_task() { # $1 = file, $2 = symbol addr, $3 = value
     python3 - "$1" "$2" "$3" "$memory_task_base" <<'PYEOF'
 import sys, struct
@@ -172,6 +193,11 @@ PYEOF
 }
 patch_task "$OUTDIR/task.bin" "$HEAP_ADDR" "$memory_heap_base"
 patch_task "$OUTDIR/task.bin" "$HEAP_END_ADDR" "$memory_heap_end"
+UART_ADDR=$(awk '$1=="symbol" && $2=="_uart_base" {print $4}' "$SCRATCH/task.log")
+if [ -n "$UART_ADDR" ]; then
+    patch_task "$OUTDIR/task.bin" "$UART_ADDR" "$device_uart_base"
+    echo "build_machine: patched _uart_base -> $device_uart_base (ORE device plan)"
+fi
 
 # ---- 5. assemble the KERNEL image ----
 cat "$build_loader_source" "$build_kernel_source" "$build_runtime_source" > "$SCRATCH/kern.s"
@@ -184,6 +210,28 @@ if [ "$KERN_SIZE" -ge "$image_kernel_max" ]; then
     echo "build_machine: kernel image %d bytes >= kernel_max %d" "$KERN_SIZE" "$image_kernel_max" >&2
     exit 1
 fi
+
+# ---- cross-check: the ORE-derived allocator/image constants must agree
+# with the handwritten kernel's movk declarations (tests/kernel.s hard-codes
+# them as 16-bit immediates). ORE owns the values; kernel.s is validated
+# against the ORE plan so a description/kernel drift is rejected at build time.
+"$SCRATCH/machine_ore" "$CONF" plan > "$SCRATCH/plan.txt" || exit 1
+alloc_base=$(awk -F'=' '$1=="plan.kernel.allocator_base" {print $2}' "$SCRATCH/plan.txt")
+alloc_end=$(awk -F'=' '$1=="plan.kernel.allocator_end" {print $2}' "$SCRATCH/plan.txt")
+check_alloc_const() { # $1 = label, $2 = hex addr, $3 = kernel.s register name
+    local hi
+    hi=$(printf '0x%x' $(( $2 >> 16 )))   # the bits-16-31 immediate kernel.s encodes
+    hi=${hi#0x}                            # strip 0x for the movk literal
+    if grep -q "movk $3, #0x${hi}" "$build_kernel_source"; then
+        echo "kernel-declared $1 ($2) agrees with the ORE plan"
+    else
+        echo "build_machine: kernel.s does not declare $1 as the ORE plan requires ($2)" >&2
+        exit 1
+    fi
+}
+check_alloc_const "allocator_base" "$alloc_base" "x9"
+check_alloc_const "allocator_end" "$alloc_end" "x10"
+echo "cross-check: allocator/image constants agree with the ORE plan"
 
 patch_kernel() { # $1 = symbol, $2 = value
     local addr hex
@@ -208,6 +256,7 @@ patch_kernel _ram_top "$memory_ram_top"
 patch_kernel _task_stack_top "$memory_stack_top"
 patch_kernel _task_stack_floor "$memory_stack_floor"
 patch_kernel _heap_end "$memory_heap_end"
+patch_kernel _uart_base "$device_uart_base"
 
 # ---- 8. combine: kernel padded to kernel_pad + [task_size:8][task] ----
 python3 - "$OUTDIR/kern.bin" "$OUTDIR/task.bin" "$OUTDIR/final.bin" "$image_kernel_pad" <<'PYEOF'
@@ -224,7 +273,7 @@ FINAL_SIZE=$(wc -c < "$OUTDIR/final.bin" | tr -d ' ')
 # ---- 9. construction manifest + provenance ----
 python3 - "$OUTDIR" "$CONF" "$BLOB_SIZE" "$TASK_ENTRY" "$ARGV_ADDR" "$SRC_ADDR" \
     "$build_compiler" "$build_backend" "$build_kernel_source" "$build_runtime_source" \
-    "$build_loader_source" "$build_assembler" <<'PYEOF'
+    "$build_loader_source" "$build_assembler" "stdlib/machine.ore" <<'PYEOF'
 import sys, hashlib, os, glob
 
 out, conf = sys.argv[1], sys.argv[2]
@@ -232,6 +281,7 @@ blob_size = int(sys.argv[3])
 task_entry, argv_addr, src_addr = sys.argv[4], sys.argv[5], sys.argv[6]
 build_compiler, backend = sys.argv[7], sys.argv[8]
 kern_src, rt_src, ld_src, asm_tool = sys.argv[9], sys.argv[10], sys.argv[11], sys.argv[12]
+machine_semantic = sys.argv[13]
 
 def h(path):
     d = hashlib.sha256()
@@ -260,6 +310,7 @@ L.append("input.kernel = %s (%s)" % (kern_src, h(kern_src)))
 L.append("input.runtime = %s (%s)" % (rt_src, h(rt_src)))
 L.append("input.loader = %s (%s)" % (ld_src, h(ld_src)))
 L.append("tool.assembler = %s (%s)" % (asm_tool, h(asm_tool)))
+L.append("tool.machine_semantic = %s (%s)" % (machine_semantic, h(machine_semantic)))
 L.append("tool.construction = tools/build_machine.sh (%s)" % h("tools/build_machine.sh"))
 # ramdisk
 L.append("ramdisk.format = ore-ramdisk-v1")

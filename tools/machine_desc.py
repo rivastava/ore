@@ -93,6 +93,7 @@ class Schema:
         "memory.stack_top": INT,
         "memory.stack_floor": INT,
         "memory.ram_top": INT,
+        "memory.identity_top": INT,
         "device.uart_base": INT,
         "device.gic_dist": INT,
         "device.gic_cpu": INT,
@@ -223,8 +224,11 @@ def validate(path, root="."):
     # 6. heap lies inside the declared RAM window and below ram_top.
     if c["memory.heap_base"] < c["memory.task_base"]:
         errs.append("heap_base must be above the task image")
-    if c["memory.heap_end"] > c["memory.ram_top"]:
-        errs.append("heap_end must be <= ram_top")
+    if c["memory.heap_end"] > c["memory.identity_top"]:
+        errs.append("heap_end must be <= identity_top (the EL0 identity window "
+                    "ends there)")
+    if c["memory.identity_top"] > c["memory.ram_top"]:
+        errs.append("identity_top must be <= ram_top")
     if c["memory.heap_base"] >= c["memory.heap_end"]:
         errs.append("heap region empty")
 
