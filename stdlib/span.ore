@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: Apache-2.0
+// span.ore — source provenance helpers (S0.2).
+// Packing: (line << 16) | col, line/col 1-based, 0 is UNKNOWN sentinel.
+// Verifier must treat 0 as "<unknown>", never "0:0".
+// Include AFTER front.ore / BEFORE ir.ore if the map needs INode.
+
+fn span_pack(line: int, col: int) -> int {
+    return (line << 16) | col;
+}
+fn span_line(s: int) -> int {
+    return (s >> 16) & 65535;
+}
+fn span_col(s: int) -> int {
+    return s & 65535;
+}
+// Line-start table for O(1)-amortized offset→line mapping. offset_to_span
+// scans from zero per call (fine for rare diagnostics); per-function span
+// capture during parsing must not rescan the whole source per function
+// (quadratic on self-hosted sources), so parse_program builds this table
+// once and parse_fn binary-searches it.
+static g_line_starts: ptr = null;
+static g_line_n: int = 0;
+fn span_lines_build(src: str) {
+    var source_bytes = len(src);
+    var n = 0;
+    var i = 0;
+    while (i < source_bytes) {
+        if (code(src, i) == 10) { n = n + 1; }
+        i = i + 1;
+    }
+    g_line_starts = new Arr(n + 2);
+    g_line_n = 0;
+    // FI-REQ-022 T3: checked lane (capacity n+2; count g_line_n).
+    checked_write(g_line_starts, n + 2, 0, 0);
+    g_line_n = 1;
+    i = 0;
+    while (i < source_bytes) {
+        if (code(src, i) == 10) {
+            checked_write(g_line_starts, n + 2, g_line_n, i + 1);
+            g_line_n = g_line_n + 1;
+        }
+        i = i + 1;
+    }
+}
+fn span_line_of(off: int) -> int {
+    // Binary search: largest start <= off, line = index + 1.
+    var lo = 0;
+    var hi = g_line_n - 1;
+    var ans = 0;
+    while (lo <= hi) {
+        var mid = (lo + hi) / 2;
+        if (checked_read(g_line_starts, g_line_n, mid) <= off) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans + 1;
+}
+fn span_col_of(off: int, line: int) -> int {
+    return off - checked_read(g_line_starts, g_line_n, line - 1) + 1;
+}
+fn span_of_off(off: int) -> int {
+    var line = span_line_of(off);
+    return span_pack(line, span_col_of(off, line));
+}
+// File identity for multi-file programs (DEV-11 source spine). Spans pack
+// as file<<32|line<<16|col; legacy spans have file 0 (root input). Line/col
+// extraction masks so file bits never leak into line numbers.
+fn span_pack_file(fid: int, line: int, col: int) -> int {
+    return (fid << 32) | (line << 16) | col;
+}
+fn span_file(s: int) -> int {
+    return s >> 32;
+}
+fn span_is_unknown(s: int) -> bool {
+    if (s == 0) { return true; }
+    return false;
+}
+fn span_str(s: int) -> str {
+    if (s == 0) { return "<unknown>"; }
+    var l = span_line(s);
+    var c = span_col(s);
+    var lc = cat(cat(itoa(l), ":"), itoa(c));
+    var fid = span_file(s);
+    if (fid == 0) { return lc; }
+    return cat(cat(span_file_get(fid), ":"), lc);
+}
+// File table: driver-registered source paths, dense small ids. Reuses the
+// existing TextChunk list cells (no new struct: the 96-struct type-id space
+// is exhausted in self-hosted sources). Bounded at 63 files (include depth
+// is capped at 8 and module depth at 32); overflow fails closed to id 0.
+static g_span_nfiles: int = 0;
+static g_span_files: ptr<TextChunk> = null;
+fn span_files_reset() {
+    g_span_files = null;
+    g_span_nfiles = 0;
+}
+fn span_file_add(path: str) -> int {
+    var i = 0;
+    var cur = g_span_files;
+    var tail: ptr<TextChunk> = null;
+    while (cur != null) {
+        if (strcmp(cur.text, path) == 0) { return i + 1; }
+        tail = cur;
+        cur = cur.next;
+        i = i + 1;
+    }
+    if (g_span_nfiles >= 63) { return 0; }
+    var node = TextChunk(path, null);
+    if (tail == null) { g_span_files = node; }
+    else { tail.next = node; }
+    g_span_nfiles = g_span_nfiles + 1;
+    return g_span_nfiles;
+}
+fn span_file_get(fid: int) -> str {
+    if (fid <= 0) { return "<unknown-file>"; }
+    var i = 1;
+    var cur = g_span_files;
+    while (cur != null) {
+        if (i == fid) { return cur.text; }
+        cur = cur.next;
+        i = i + 1;
+    }
+    return "<unknown-file>";
+}
+// Include/module segments: expanded-text line ranges per file. Each entry
+// maps a 1-based expanded start line to a file id; lookup takes the last
+// entry at or before the queried line. Reset per compilation; deterministic
+// (insertion order = expansion order).
+static g_seg_n: int = 0;
+static g_seg_lines: ptr = null;
+static g_seg_files: ptr = null;
+static g_seg_flines: ptr = null;
+fn span_segs_reset() {
+    g_seg_lines = new Arr(64);
+    g_seg_files = new Arr(64);
+    g_seg_flines = new Arr(64);
+    g_seg_n = 0;
+}
+// A segment maps expanded lines [start_line, next start) to (file, the file
+// line the segment resumes at). Include splices start at file line 1; the
+// including file resumes after its directive line. File line for an
+// expanded line = flines[i] + (line - lines[i]).
+fn span_seg_add(start_line: int, fid: int, file_line: int) {
+    if (g_seg_n >= 64) { return; }
+    checked_write(g_seg_lines, 64, g_seg_n, start_line);
+    checked_write(g_seg_files, 64, g_seg_n, fid);
+    checked_write(g_seg_flines, 64, g_seg_n, file_line);
+    g_seg_n = g_seg_n + 1;
+}
+fn span_fid_of_line(line: int) -> int {
+    var best = 0;
+    var i = 0;
+    while (i < g_seg_n) {
+        if (checked_read(g_seg_lines, g_seg_n, i) <= line) { best = checked_read(g_seg_files, g_seg_n, i); }
+        i = i + 1;
+    }
+    return best;
+}
+fn span_fline_of_line(line: int) -> int {
+    var bestf = 1;
+    var bests = 1;
+    var i = 0;
+    while (i < g_seg_n) {
+        if (checked_read(g_seg_lines, g_seg_n, i) <= line) { bestf = checked_read(g_seg_flines, g_seg_n, i); bests = checked_read(g_seg_lines, g_seg_n, i); }
+        i = i + 1;
+    }
+    return bestf + (line - bests);
+}
+fn span_file_of_line(line: int) -> int {
+    return span_fid_of_line(line);
+}
+// Module line offsets: module_id -> expanded start line, for code merged by
+// module_resolve_unit (concatenation shifts lines; markers carry identity).
+static g_mod_n: int = 0;
+static g_mod_ids: ptr = null;
+static g_mod_lines: ptr = null;
+fn span_mods_reset() {
+    g_mod_ids = new Arr(64);
+    g_mod_lines = new Arr(64);
+    g_mod_n = 0;
+}
+fn span_mod_add(mid: int, start_line: int) {
+    if (g_mod_n >= 64) { return; }
+    checked_write(g_mod_ids, 64, g_mod_n, mid);
+    checked_write(g_mod_lines, 64, g_mod_n, start_line);
+    g_mod_n = g_mod_n + 1;
+}
+fn span_mod_line(mid: int) -> int {
+    var i = 0;
+    while (i < g_mod_n) {
+        if (checked_read(g_mod_ids, g_mod_n, i) == mid) { return checked_read(g_mod_lines, g_mod_n, i); }
+        i = i + 1;
+    }
+    return 1;
+}
+fn span_count_lines(s: str) -> int {
+    var source_bytes = len(s);
+    var n = 0;
+    var i = 0;
+    while (i < source_bytes) {
+        if (code(s, i) == 10) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+// offset_to_span scans src[0..off) counting 'n' to compute line:col.
+// Pure, deterministic, O(n) per call — n is bounded by source size.
+fn offset_to_span(src: str, off: int) -> int {
+    var source_bytes = len(src);
+    var line = 1;
+    var col = 1;
+    var i = 0;
+    while (i < off) {
+        if (i < source_bytes) {
+            if (code(src, i) == 10) {
+                line = line + 1;
+                col = 1;
+            } else {
+                col = col + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return span_pack(line, col);
+}
+// Sidecar map keyed by INode ptr (generic ptr to avoid needing INode type here).
+// Stored as a linked list head; deterministic head-insertion.
+// The map lives in ir.ore where INode is known; these helpers are generic.

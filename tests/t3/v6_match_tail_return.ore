@@ -1,0 +1,6 @@
+// Valid: exhaustive match with every arm returning is the function tail.
+enum R { A, B }
+fn main() -> int {
+    var r = A;
+    match (r) { A => { return 0; } B => { return 1; } }
+}

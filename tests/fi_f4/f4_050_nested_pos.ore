@@ -1,0 +1,29 @@
+// f4_050_nested_pos — FI-REQ-050: nested generics substitute at every
+// level. Box<Box<T>> nests a nominal in a nominal; Box<Opt<T>> nests a
+// generic enum in a generic struct. Each level maps through the spec
+// args (previously: unknown generic type argument). Expected: 5 then 6.
+struct Box<T> {
+    value: T,
+}
+enum Opt<T> {
+    Some(v: T),
+    None
+}
+fn wrap2<T>(x: T) -> Box<Box<T>> {
+    var inner = Box<T>(x);
+    return Box<Box<T>>(inner);
+}
+fn wrap_opt<T>(x: T) -> Box<Opt<T>> {
+    var o = Some(x);
+    return Box<Opt<T>>(o);
+}
+fn main() -> int {
+    var b = wrap2<int>(5);
+    print(b.value.value);
+    var c = wrap_opt<int>(6);
+    match (c.value) {
+        Some(v) => { print(v); }
+        None => { print(0); }
+    }
+    return 0;
+}

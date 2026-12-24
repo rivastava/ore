@@ -1,0 +1,12 @@
+// FI-REQ-015 positive: disjoint field exclusive borrows must PASS.
+// Note: value check omitted (mirrors s2/borrow-field-disjoint.ore); field
+// borrow deref values are a known S2 lowering gap, out of FI-F2 scope.
+struct S { f: int, g: int }
+fn main() -> int {
+    var s = S(0, 0);
+    let r1 = &mut s.f;
+    let r2 = &mut s.g;
+    let a = *r1;
+    let b = *r2;
+    return 0;
+}

@@ -1,0 +1,13 @@
+// f3_025_matcharmdefer_pos.ore — FI-REQ-025/U5 match-arm acceptance
+// lock: a defer pushed inside a match arm discharges at ARM exit
+// (lexical scope exit), innermost-first, exactly once — not at
+// function exit. Mirrors the SIf-arm discipline (f3_025_armdefer_pos).
+// Specified order: 0 2 1 3 on the A arm; the B arm prints 9.
+enum E { A(v: int), B }
+fn main() -> int {
+    print(0);
+    var o = A(1);
+    match (o) { A(v) => { defer { print(1); } print(2); } B => { print(9); } }
+    print(3);
+    return 0;
+}

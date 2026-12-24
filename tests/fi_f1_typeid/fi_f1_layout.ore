@@ -1,0 +1,6 @@
+struct Point { x: int, y: int, z: int }
+fn main() -> int {
+    var p = Point(1, 2, 3);
+    print(p.x + p.y + p.z);
+    return 0;
+}

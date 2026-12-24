@@ -1,0 +1,579 @@
+// codec.ore — T5 Axis 2 zstd-class binary/codec workload (deflate slice).
+//
+// Frozen subset (credible, not complete): gzip container (magic 1f8b,
+// method 8, flags 0) + deflate stored blocks (00) + fixed-Huffman blocks
+// (01), bitwise IEEE CRC32, ISIZE, concatenated multi-members, genuine
+// chunked streaming with ORE-owned carry state, explicit output bound.
+// Dynamic-Huffman blocks (10) are LOUDLY unsupported (14): a documented
+// subset boundary, never silent. Reserved type (11) is invalid (15).
+//
+// The host reference codec is oracle only: it emits stored
+// (level 0) and fixed-Huffman (Z_FIXED) frames the ORE decoder must take,
+// and verifies frames the ORE encoder emits. Production never calls it.
+//
+// Bit order: Huffman codes are MSB-first (first-read bit is MSB);
+// extra bits, LEN/NLEN, trailer fields are LSB-first/LE. Mixing these up
+// is the classic defect; ablation B pins it.
+//
+// Returns: 1 member-complete (one-shot done), 0 need-more-input,
+// -(10..25) loud terminal errors (sticky in streaming), -30 OOM.
+// No #include here: the includer provides vec.ore (directly, or via
+// store.ore which already includes it). ORE has no include guards, so a
+// leaf must never re-include shared dependencies (vfs.ore pattern).
+
+struct GzDec {
+    bits: int,
+    nbits: int,
+    stage: int,
+    final: int,
+    left: int,
+    mlen: int,
+    mdist: int,
+    crc: int,
+    mout: int,
+    members: int,
+    hbuf: int,
+    hneed: int,
+    bound: int,
+    err: int
+}
+
+fn gz_dec_new(bound: int) -> GzDec {
+    return GzDec(0, 0, 0, 0, 0, 0, 0, 0xFFFFFFFF, 0, 0, 0, 0, bound, 0);
+}
+
+// ---- CRC32 (bitwise IEEE: init FFFFFFFF, poly EDB88320, xorout) ------------
+fn gz_crc_step(crc: int, b: int) -> int {
+    var c = crc ^ b;
+    var i = 0;
+    while (i < 8) {
+        if ((c & 1) == 1) { c = (c >> 1) ^ 0xEDB88320; } else { c = c >> 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Subtraction on struct-field-derived values must route through pure
+// locals: the IR verifier rejects `-` with field-place operands
+// (all other binops accept them). Args accept fields, so one hop works.
+fn gz_sub(a: int, b: int) -> int {
+    return a - b;
+}
+
+// ---- bit reader (LSB-first fill; codes consumed MSB-first) -----------------
+fn gz_fill(st: &mut GzDec, d: Slice<u8>, pos: int, n: int) -> int {
+    var p = pos;
+    while (st.nbits <= 24) {
+        if (p >= n) { break; }
+        var bv = 0 + d[p] as int;
+
+        st.bits = st.bits + (bv << st.nbits);
+        st.nbits = st.nbits + 8;
+        p = p + 1;
+    }
+    return p;
+}
+
+// LSB-first integer take; -1 when short (caller suspends, never guesses).
+fn gz_take(st: &mut GzDec, k: int) -> int {
+    if (st.nbits < k) { return -1; }
+    var mask = (1 << k) - 1;
+    var v = st.bits & mask;
+    st.bits = st.bits >> k;
+    st.nbits = gz_sub(st.nbits, k);
+    return v;
+}
+
+// MSB-first code take (Huffman order); -1 when short.
+fn gz_take_msb(st: &mut GzDec, k: int) -> int {
+    if (st.nbits < k) { return -1; }
+    var v = 0;
+    var i = 0;
+    while (i < k) {
+        var b = st.bits & 1;
+        v = (v << 1) + b;
+        st.bits = st.bits >> 1;
+        i = i + 1;
+    }
+    st.nbits = gz_sub(st.nbits, k);
+    return v;
+}
+
+// ---- length / distance tables (RFC 1951 §3.2.5) ----------------------------
+fn gz_len_tab(sym: int) -> int {
+    if (sym < 257) { return -2; }
+    if (sym > 285) { return -1; }
+    if (sym <= 264) { return (sym - 254) << 5; }
+    if (sym <= 268) { return ((11 + 2 * (sym - 265)) << 5) + 1; }
+    if (sym <= 272) { return ((19 + 4 * (sym - 269)) << 5) + 2; }
+    if (sym <= 276) { return ((35 + 8 * (sym - 273)) << 5) + 3; }
+    if (sym <= 280) { return ((67 + 16 * (sym - 277)) << 5) + 4; }
+    if (sym <= 284) { return ((131 + 32 * (sym - 281)) << 5) + 5; }
+    return (258 << 5);
+}
+
+fn gz_dist_tab(code: int) -> int {
+    if (code == 0) { return (1 << 5); }
+    if (code == 1) { return (2 << 5); }
+    if (code == 2) { return (3 << 5); }
+    if (code == 3) { return (4 << 5); }
+    if (code == 4) { return (5 << 5) + 1; }
+    if (code == 5) { return (7 << 5) + 1; }
+    if (code == 6) { return (9 << 5) + 2; }
+    if (code == 7) { return (13 << 5) + 2; }
+    if (code == 8) { return (17 << 5) + 3; }
+    if (code == 9) { return (25 << 5) + 3; }
+    if (code == 10) { return (33 << 5) + 4; }
+    if (code == 11) { return (49 << 5) + 4; }
+    if (code == 12) { return (65 << 5) + 5; }
+    if (code == 13) { return (97 << 5) + 5; }
+    if (code == 14) { return (129 << 5) + 6; }
+    if (code == 15) { return (193 << 5) + 6; }
+    if (code == 16) { return (257 << 5) + 7; }
+    if (code == 17) { return (385 << 5) + 7; }
+    if (code == 18) { return (513 << 5) + 8; }
+    if (code == 19) { return (769 << 5) + 8; }
+    if (code == 20) { return (1025 << 5) + 9; }
+    if (code == 21) { return (1537 << 5) + 9; }
+    if (code == 22) { return (2049 << 5) + 10; }
+    if (code == 23) { return (3073 << 5) + 10; }
+    if (code == 24) { return (4097 << 5) + 11; }
+    if (code == 25) { return (6145 << 5) + 11; }
+    if (code == 26) { return (8193 << 5) + 12; }
+    if (code == 27) { return (12289 << 5) + 12; }
+    if (code == 28) { return (16385 << 5) + 13; }
+    if (code == 29) { return (24577 << 5) + 13; }
+    return -1;
+}
+
+// ---- output byte (bound + CRC + member length in one choke point) ----------
+fn gz_emit(st: &mut GzDec, out: &mut ByteBuf, b: int) -> int {
+    if (st.mout >= st.bound) { return -20; }
+    var r = bytebuf_push(&mut *out, b);
+    if (r != 0) { return -30; }
+    st.crc = gz_crc_step(st.crc, b);
+    st.mout = st.mout + 1;
+    return 0;
+}
+
+// Fixed lit/len symbol via ONE atomic 9-bit take (suspend consumes
+// nothing): classify from the take, then push back the unused low bits
+// (2 for 7-bit codes, 1 for 8-bit, 0 for 9-bit). Push-back restores the
+// exact pre-take low bits, so a later suspend/resume never desyncs.
+// Symbol rides st.left as scratch; 1 ok, 0 need more, -17 invalid.
+fn gz_fixed_sym(st: &mut GzDec) -> int {
+    var v9 = gz_take_msb(&mut *st, 9);
+    if (v9 < 0) { return 0; }
+    var v7 = v9 >> 2;
+    if (v7 <= 23) {
+        // Push back the 2 bits after the code IN STREAM ORDER (oldest
+        // lowest): v9 holds them MSB-first, so swap the pair.
+        var pb = ((v9 & 1) << 1) + ((v9 >> 1) & 1);
+        st.bits = (st.bits << 2) + pb;
+        st.nbits = st.nbits + 2;
+        st.left = 256 + v7;
+        return 1;
+    }
+    var v8 = v9 >> 1;
+    if (v8 >= 48) {
+        if (v8 <= 191) {
+            st.bits = (st.bits << 1) + (v9 & 1);
+            st.nbits = st.nbits + 1;
+            st.left = v8 - 48;
+            return 1;
+        }
+    }
+    if (v8 >= 192) {
+        if (v8 <= 199) {
+            st.bits = (st.bits << 1) + (v9 & 1);
+            st.nbits = st.nbits + 1;
+            st.left = 280 + (v8 - 192);
+            return 1;
+        }
+    }
+    if (v9 >= 400) {
+        if (v9 <= 511) {
+            st.left = 144 + (v9 - 400);
+            return 1;
+        }
+    }
+    return -17;
+}
+
+// Reverse 5 bits (extra-bit order to Huffman order for distance codes).
+fn gz_rev5(m: int) -> int {
+    var v = 0;
+    var i = 0;
+    while (i < 5) {
+        v = (v << 1) + ((m >> i) & 1);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Feed chunk d[0..n] through the machine. Returns 1 (member complete,
+// input consumed), 0 (need more), negative (loud sticky error).
+fn gz_feed(st: &mut GzDec, d: Slice<u8>, n: int, out: &mut ByteBuf) -> int {
+    if (st.err != 0) { return gz_sub(0, st.err); }
+    if (st.stage == 8) {
+        st.stage = 0;
+        st.bits = 0;
+        st.nbits = 0;
+        st.crc = 0xFFFFFFFF;
+        st.mout = 0;
+        st.hbuf = 0;
+        st.hneed = 0;
+    }
+    var pos = 0;
+    while (true) {
+        if (st.stage == 0) {
+            // member header: 10 bytes via the bit buffer (empty + aligned
+            // at member start). Only the first 4 accumulate (magic/method
+            // live there); the rest are counted, never widened.
+            pos = gz_fill(&mut *st, d, pos, n);
+            while (st.hneed < 10) {
+                pos = gz_fill(&mut *st, d, pos, n);
+                var hb = gz_take(&mut *st, 8);
+
+                if (hb < 0) { return 0; }
+                if (st.hneed < 4) {
+                st.hbuf = st.hbuf + (hb << (st.hneed * 8));
+                }
+                st.hneed = st.hneed + 1;
+            }
+
+            var magic = st.hbuf & 65535;
+            if (magic != 0x8B1F) { st.err = 11; return -11; }
+            var method = (st.hbuf >> 16) & 255;
+            if (method != 8) { st.err = 12; return -12; }
+            var flags = (st.hbuf >> 24) & 255;
+            if (flags != 0) { st.err = 13; return -13; }
+            st.hbuf = 0;
+            st.hneed = 0;
+            st.stage = 1;
+            continue;
+        }
+        if (st.stage == 1) {
+            // One atomic 3-bit take (BFINAL + type): a suspend between
+            // the flag and the type would desync the resume.
+            pos = gz_fill(&mut *st, d, pos, n);
+            var bh = gz_take(&mut *st, 3);
+            if (bh < 0) { return 0; }
+            var f = bh & 1;
+            var t = bh >> 1;
+            st.final = f;
+            if (t == 0) {
+                // Skip padding to the next byte boundary INSIDE the bit
+                // buffer (nbits mod 8 oldest bits); buffered whole bytes
+                // that follow are LEN/data, never discarded.
+                var pad = st.nbits & 7;
+                if (pad != 0) {
+                    var dp = gz_take(&mut *st, pad);
+                    if (dp < 0) { return 0; }
+                }
+                st.hbuf = 0;
+                st.hneed = 0;
+                st.stage = 2;
+                continue;
+            }
+            if (t == 1) {
+                st.stage = 4;
+                continue;
+            }
+            if (t == 2) { st.err = 14; return -14; }
+            st.err = 15;
+            return -15;
+        }
+        if (st.stage == 2) {
+            // stored LEN/NLEN through the bit buffer (whole bytes).
+            while (st.hneed < 4) {
+                pos = gz_fill(&mut *st, d, pos, n);
+                var lb = gz_take(&mut *st, 8);
+                if (lb < 0) { return 0; }
+                st.hbuf = st.hbuf + (lb << (st.hneed * 8));
+                st.hneed = st.hneed + 1;
+            }
+            var len = st.hbuf & 65535;
+            var nlen = (st.hbuf >> 16) & 65535;
+            if ((len ^ 65535) != nlen) { st.err = 16; return -16; }
+            if (st.mout + len > st.bound) { st.err = 20; return -20; }
+            st.left = len;
+            st.hbuf = 0;
+            st.hneed = 0;
+            st.stage = 3;
+            continue;
+        }
+        if (st.stage == 3) {
+            while (st.left > 0) {
+                pos = gz_fill(&mut *st, d, pos, n);
+                var db2 = gz_take(&mut *st, 8);
+                if (db2 < 0) { return 0; }
+                var e = gz_emit(&mut *st, &mut *out, db2);
+                if (e != 0) { st.err = 0 - e; return e; }
+                st.left = gz_sub(st.left, 1);
+            }
+            if (st.final == 1) {
+                // Stored data ends byte-aligned, so this drop is 0;
+                // uniform with the fixed-final windup above.
+                var pad = st.nbits & 7;
+                if (pad != 0) {
+                    var dp = gz_take(&mut *st, pad);
+                    if (dp < 0) { return 0; }
+                }
+                st.hbuf = 0;
+                st.hneed = 0;
+                st.stage = 6;
+                continue;
+            }
+            st.stage = 1;
+            continue;
+        }
+        if (st.stage == 4) {
+            pos = gz_fill(&mut *st, d, pos, n);
+            var s = gz_fixed_sym(&mut *st);
+            if (s == 0) { return 0; }
+            if (s < 0) { st.err = 17; return -17; }
+            var sym = st.left;
+            if (sym < 256) {
+                var e2 = gz_emit(&mut *st, &mut *out, sym);
+                if (e2 != 0) { st.err = 0 - e2; return e2; }
+                continue;
+            }
+            if (sym == 256) {
+                if (st.final == 1) {
+                    // Windup runs as stage 11: the pad take below may
+                    // suspend, and a resume must not re-classify the EOB.
+                    st.hbuf = 0;
+                    st.hneed = 0;
+                    st.stage = 11;
+                    continue;
+                }
+                st.stage = 1;
+                continue;
+            }
+            // Length take runs as stage 10 with sym committed in st.left:
+            // the take below may suspend, and a resume must not re-take
+            // the already-consumed symbol bits.
+            st.stage = 10;
+            continue;
+        }
+        if (st.stage == 10) {
+            var sym = st.left;
+            // Length/distance first take (atomic; suspend consumes
+            // nothing): length-extra + 5 dist-code bits, split LSB-first
+            // extras from the MSB-first code field.
+            var lt = gz_len_tab(sym);
+            if (lt < 0) { st.err = 17; return -17; }
+            var le = lt & 31;
+            pos = gz_fill(&mut *st, d, pos, n);
+            var lchunk = gz_take(&mut *st, le + 5);
+            if (lchunk < 0) { return 0; }
+            var mask = 1;
+            var mi = 0;
+            while (mi < le) {
+                mask = mask * 2;
+                mi = mi + 1;
+            }
+            var lx = lchunk & (mask - 1);
+            var mid5 = lchunk >> le;
+            var dc = gz_rev5(mid5 & 31);
+            if (dc >= 30) { st.err = 18; return -18; }
+            st.mlen = lx;
+            st.mdist = dc;
+            st.stage = 9;
+            continue;
+        }
+        if (st.stage == 11) {
+            // Final-EOB windup pad (idempotent single take: a failed take
+            // consumes nothing, so resume re-takes the same pad bits).
+            var pad = st.nbits & 7;
+            if (pad != 0) {
+                var dp = gz_take(&mut *st, pad);
+                if (dp < 0) { return 0; }
+            }
+            st.stage = 6;
+            continue;
+        }
+        if (st.stage == 9) {
+            var sym = st.left;
+            var lx = st.mlen;
+            var dc = st.mdist;
+            var lt = gz_len_tab(sym);
+            var lb = lt >> 5;
+            var dt = gz_dist_tab(dc);
+            var db2 = dt >> 5;
+            var de = dt & 31;
+            pos = gz_fill(&mut *st, d, pos, n);
+            var dx = 0;
+            if (de > 0) {
+                dx = gz_take(&mut *st, de);
+                if (dx < 0) { return 0; }
+            }
+            var mlen = lb + lx;
+            var mdist = db2 + dx;
+            if (mdist < 1) { st.err = 18; return -18; }
+            if (mdist > st.mout) { st.err = 19; return -19; }
+            if (st.mout + mlen > st.bound) { st.err = 20; return -20; }
+            st.mlen = mlen;
+            st.mdist = mdist;
+            st.stage = 5;
+            continue;
+        }
+        if (st.stage == 5) {
+            // Match copy reads its own prior output (overlap-safe by
+            // construction). Guards above make src in-bounds; below them
+            // bytebuf_get would trap (fatal null-store), never return
+            // garbage — so the guards ARE the ownership proof here.
+            while (st.mlen > 0) {
+                var src = gz_sub(st.mout, st.mdist);
+                var b = bytebuf_get(&*out, src);
+                var e3 = gz_emit(&mut *st, &mut *out, b);
+                if (e3 != 0) { st.err = 0 - e3; return e3; }
+                st.mlen = gz_sub(st.mlen, 1);
+            }
+            st.stage = 4;
+            continue;
+        }
+        if (st.stage == 6) {
+            while (st.hneed < 4) {
+                pos = gz_fill(&mut *st, d, pos, n);
+                var cb = gz_take(&mut *st, 8);
+                if (cb < 0) { return 0; }
+                st.hbuf = st.hbuf + (cb << (st.hneed * 8));
+                st.hneed = st.hneed + 1;
+            }
+            var want = st.crc ^ 0xFFFFFFFF;
+            if (st.hbuf != want) { st.err = 21; return -21; }
+            st.hbuf = 0;
+            st.hneed = 0;
+            st.stage = 7;
+            continue;
+        }
+        if (st.stage == 7) {
+            while (st.hneed < 4) {
+                pos = gz_fill(&mut *st, d, pos, n);
+                var sb = gz_take(&mut *st, 8);
+                if (sb < 0) { return 0; }
+                st.hbuf = st.hbuf + (sb << (st.hneed * 8));
+                st.hneed = st.hneed + 1;
+            }
+            if (st.hbuf != st.mout) { st.err = 22; return -22; }
+            st.members = st.members + 1;
+
+            st.hbuf = 0;
+            st.hneed = 0;
+            // Clean end iff the chunk AND the bit buffer are both drained;
+            // leftover buffered bytes are trailing data: the next member
+            // attempt adjudicates them (valid member continues, garbage
+            // fails loudly on magic).
+            if (pos >= n) {
+                if (st.nbits == 0) {
+                    st.stage = 8;
+                    return 1;
+                }
+            }
+            // trailing bytes: next member, same feed. The bit buffer is
+            // deliberately NOT cleared: it already holds the next member's
+            // pulled bytes (takes continue from it in stream order).
+            st.stage = 0;
+            st.crc = 0xFFFFFFFF;
+            st.mout = 0;
+            continue;
+        }
+        st.err = 10;
+        return -10;
+    }
+    return -10;
+}
+
+// End of input: 1 iff cleanly between members after >=1 member, else
+// loud truncated. Zero members (empty input) is -24, never empty success.
+fn gz_finish(st: &mut GzDec) -> int {
+    if (st.err != 0) { return gz_sub(0, st.err); }
+    if (st.stage == 8) { return 1; }
+    if (st.stage == 0) {
+        if (st.hneed == 0) {
+            if (st.members > 0) { return 1; }
+            return -24;
+        }
+    }
+    return -10;
+}
+
+// One-shot convenience: fresh state, whole input, bound enforced.
+fn gz_decode_all(d: Slice<u8>, n: int, bound: int, out: &mut ByteBuf) -> int {
+    var st = gz_dec_new(bound);
+    var r = gz_feed(&mut st, d, n, &mut *out);
+    if (r < 0) { return r; }
+    return gz_finish(&mut st);
+}
+
+// ---- stored-only encoder (documented subset) -------------------------------
+fn gz_put_le(out: &mut ByteBuf, v: int, k: int) -> int {
+    var i = 0;
+    while (i < k) {
+        var r = bytebuf_push(&mut *out, (v >> (i * 8)) & 255);
+        if (r != 0) { return -30; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn gz_encode(d: Slice<u8>, n: int, out: &mut ByteBuf) -> int {
+    var crc = 0xFFFFFFFF;
+    // fixed 10-byte header: 1f 8b 08 00 + zero MTIME + 00 XFL + 03 OS.
+    var hdr = bytebuf_from_str("GZHEAD1234");
+    bytebuf_set(&mut hdr, 0, 31);
+    bytebuf_set(&mut hdr, 1, 139);
+    bytebuf_set(&mut hdr, 2, 8);
+    bytebuf_set(&mut hdr, 3, 0);
+    bytebuf_set(&mut hdr, 4, 0);
+    bytebuf_set(&mut hdr, 5, 0);
+    bytebuf_set(&mut hdr, 6, 0);
+    bytebuf_set(&mut hdr, 7, 0);
+    bytebuf_set(&mut hdr, 8, 0);
+    bytebuf_set(&mut hdr, 9, 3);
+    var i = 0;
+    while (i < 10) {
+        var r0 = bytebuf_push(&mut *out, bytebuf_get(&hdr, i));
+        if (r0 != 0) { return -30; }
+        i = i + 1;
+    }
+    var pos = 0;
+    while (pos < n) {
+        var take = n - pos;
+        if (take > 8192) { take = 8192; }
+        var last = 0;
+        if (pos + take >= n) { last = 1; }
+        var r1 = bytebuf_push(&mut *out, last);
+        if (r1 != 0) { return -30; }
+        var r2 = gz_put_le(&mut *out, take, 2);
+        if (r2 != 0) { return r2; }
+        var r3 = gz_put_le(&mut *out, take ^ 65535, 2);
+        if (r3 != 0) { return r3; }
+        var j = 0;
+        while (j < take) {
+            var b = 0 + d[pos + j] as int;
+            var r4 = bytebuf_push(&mut *out, b);
+            if (r4 != 0) { return -30; }
+            crc = gz_crc_step(crc, b);
+            j = j + 1;
+        }
+        pos = pos + take;
+    }
+    if (n == 0) {
+        // empty input still emits one final empty stored block.
+        var e1 = bytebuf_push(&mut *out, 1);
+        if (e1 != 0) { return -30; }
+        var e2 = gz_put_le(&mut *out, 0, 2);
+        if (e2 != 0) { return e2; }
+        var e3 = gz_put_le(&mut *out, 65535, 2);
+        if (e3 != 0) { return e3; }
+    }
+    var r5 = gz_put_le(&mut *out, crc ^ 0xFFFFFFFF, 4);
+    if (r5 != 0) { return r5; }
+    var r6 = gz_put_le(&mut *out, n, 4);
+    if (r6 != 0) { return r6; }
+    return 1;
+}
+

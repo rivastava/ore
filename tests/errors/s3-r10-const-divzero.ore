@@ -1,0 +1,5 @@
+const BAD: int = 4 / 0;
+
+fn main() -> int {
+    return 0;
+}

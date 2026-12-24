@@ -1,0 +1,7 @@
+module main;
+import "../cases/modules/same-a.ore" as same_a;
+import "../cases/modules/same-b.ore" as same_b;
+
+fn main() -> int {
+    return 0;
+}

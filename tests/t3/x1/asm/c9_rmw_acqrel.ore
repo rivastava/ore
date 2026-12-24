@@ -1,0 +1,2 @@
+static A: Atomic<int>;
+fn main() -> int { return atomic_fetch_add(A, 1, AcqRel); }

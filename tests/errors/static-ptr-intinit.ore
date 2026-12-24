@@ -1,0 +1,6 @@
+// M11.1.5 rejection: a ptr static may only be initialized with null. With
+// `static p : ptr = 1;` the int constant 1 is not a well-formed pointer
+// constant; the initializer kind check rejects it instead of storing a
+// fabricated pointer.
+static p : ptr = 1;
+fn main() -> int { return 0; }

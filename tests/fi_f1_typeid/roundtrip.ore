@@ -1,0 +1,7 @@
+struct Foo { x: int }
+struct Bar { y: int }
+fn main() -> int {
+    var f = Foo(42);
+    var b = Bar(7);
+    return f.x + b.y;
+}

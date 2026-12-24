@@ -1,0 +1,19 @@
+fn main() -> int {
+  print(1.5 as f32);
+  print(2.5 as f32);
+  print(3.14 as f32);
+  print(42.0 as f32);
+  print(1.0 as f32);
+  print(0.5 as f32);
+  print(10.0 as f32);
+  print(2.0 as f32);
+  print(3.0 as f32);
+  print(0.1 as f32);
+  print(0.2 as f32);
+  print(0.25 as f32);
+  print(2.25 as f32);
+  print(3.5 as f32);
+  print(4.5 as f32);
+  print(5.5 as f32);
+  return 0;
+}

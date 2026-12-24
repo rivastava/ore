@@ -1,0 +1,13 @@
+// R5: bogus/null ids fail closed at the SVC boundary (int-level).
+extern fn arch_svc_mmio_load_auth(id: int, addr: int) -> int;
+extern fn arch_svc_mmio_store_auth(id: int, addr: int, val: int);
+extern fn arch_svc_auth_query(id: int, sel: int) -> int;
+fn main() -> int {
+    print(arch_svc_mmio_load_auth(999, 0x09000000));
+    print(arch_svc_mmio_load_auth(0, 0x09000000));
+    print(arch_svc_auth_query(999, 0));
+    print(arch_svc_auth_query(0, 1));
+    arch_svc_mmio_store_auth(999, 0x09000000, 89);
+    print(556);
+    return 0;
+}

@@ -1,0 +1,46 @@
+// X3 N4: alien join (forged scope claim) rejects with BadTask.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var r1 = scope_try_new();
+    var r2 = scope_try_new();
+    var s1 = Scope(0, SyncSeal(atomic_new(0)));
+    var s2 = Scope(0, SyncSeal(atomic_new(0)));
+    match (r1) {
+        SyncOk(x) => { s1 = x; }
+        SyncErr(e) => { return 1; }
+    }
+    match (r2) {
+        SyncOk(x) => { s2 = x; }
+        SyncErr(e) => { return 1; }
+    }
+    var rs = task_spawn<StA>(s1.id, StA(5));
+    match (rs) {
+        SyncOk(t) => {
+            var id = t.id;
+            print(showi(sched_poll(s1.id, id)));
+            print(showi(task_note_done(id, 0)));
+            var alien = Task<StA>(id, s2.id, SyncSeal(atomic_new(0)), StA(0));
+            var rj = task_join<StA>(&alien);
+            match (rj) {
+                SyncOk(v) => { print(900); }
+                SyncErr(e) => { print(task_err_code(e)); }
+            }
+            var rj2 = task_join<StA>(&t);
+            match (rj2) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}

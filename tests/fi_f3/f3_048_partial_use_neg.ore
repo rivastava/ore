@@ -1,0 +1,22 @@
+// f3_048_partial_use_neg: FI-REQ-048 negative — the whole value cannot
+// be used after a partial move. Borrowing 'p' after 'p.a' moved out must
+// be rejected. Must fail to compile.
+struct Own {
+    c: Cap,
+}
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+struct Pair {
+    a: Own,
+    b: int,
+}
+fn use_p(p: &Pair) -> int {
+    return p.b;
+}
+fn main() -> int {
+    var p = Pair(mk(), 5);
+    let m = p.a;
+    print(use_p(&p));
+    return 0;
+}

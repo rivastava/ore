@@ -1,0 +1,95 @@
+// shuffles (byte-indexed two-source tbl) + lane ops.
+// Patterns are inline VConsts (all bytes < 32); lanes pinned exactly.
+// Expected: T3-VEC-SHUF-MATCH + RC=0.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+fn lane8(w: int, i: int) -> int { return (w >> (i * 8)) & 255; }
+fn lane16(w: int, i: int) -> int { return (w >> (i * 16)) & 65535; }
+fn lane32(w: int, i: int) -> int { return (w >> (i * 32)) & 4294967295; }
+
+fn main() -> int {
+    var bad = 0;
+    // ---- shuffle: reverse bytes of [0..15] via tbl with pattern
+    // [15,14,...,0] = lo 0x08090A0B0C0D0E0F, hi 0x0001020304050607.
+    // As signed halves: lo = 578437695752307201, hi = 283686952306183.
+    var src = v128_const_u8(506097522914230528, 1084818905618843912);
+    var pat = v128_const_u8(579005069656919567, 283686952306183);
+    var e = new Arr(4);
+    v128_store_u8(e, v128_tbl_u8(src, src, pat));
+    // Reversed: byte0 = 15, byte1 = 14, byte8 = 7, byte15 = 0.
+    if (check_lane("tbl0", lane8(e[0], 0), 15) != 0) { bad = 1; }
+    if (check_lane("tbl1", lane8(e[0], 1), 14) != 0) { bad = 1; }
+    if (check_lane("tbl8", lane8(e[1], 0), 7) != 0) { bad = 1; }
+    if (check_lane("tbl15", lane8(e[1], 7), 0) != 0) { bad = 1; }
+    // ---- two-source interleave: bytes from a then b.
+    // a = [0..15] as above; b = splat(100). Pattern picks a[0],b[0],a[1],b[1]...
+    // pattern bytes: [0,16,1,17,2,18,3,19 | 4,20,5,21,6,22,7,23].
+    // lo = 0x1302041103120110? compute: bytes little-endian:
+    // lo bytes [0,16,1,17,2,18,3,19] = 0x1312111003120110? No:
+    // byte0=0,byte1=16,byte2=1,byte3=17,byte4=2,byte5=18,byte6=3,byte7=19.
+    // lo = 19<<56|3<<48|18<<40|2<<32|17<<24|1<<16|16<<8|0
+    //    = 1378936613114904580? (computed below by hand — checked by oracle)
+    var bb = v128_splat_u8(100);
+    var pat2 = v128_const_u8(1369958511735279616, 1659319203087586308);
+    var f = new Arr(4);
+    v128_store_u8(f, v128_tbl_u8(src, bb, pat2));
+    // Expect [0,100,1,100 | 2,100,3,100 | ...]: even bytes from a, odd = 100.
+    if (check_lane("tbl2-0", lane8(f[0], 0), 0) != 0) { bad = 1; }
+    if (check_lane("tbl2-1", lane8(f[0], 1), 100) != 0) { bad = 1; }
+    if (check_lane("tbl2-2", lane8(f[0], 2), 1) != 0) { bad = 1; }
+    if (check_lane("tbl2-4", lane8(f[0], 4), 2) != 0) { bad = 1; }
+    // ---- lane extract.
+    if (check_lane("ext-b2", v128_extract_u8(src, 2), 2) != 0) { bad = 1; }
+    if (check_lane("ext-b15", v128_extract_u8(src, 15), 15) != 0) { bad = 1; }
+    // i16 extract of -1000 (sign-extended to 64-bit): stored lane check.
+    var sv = v128_splat_i16(0 - 1000);
+    if (check_lane("ext-h0", v128_extract_i16(sv, 0), 0 - 1000) != 0) { bad = 1; }
+    // i32 extract of -2 (umov + sxtw): full 64-bit -2.
+    var sw = v128_splat_i32(0 - 2);
+    if (check_lane("ext-s1", v128_extract_i32(sw, 1), 0 - 2) != 0) { bad = 1; }
+    // u64 extract: full word.
+    var sg = v128_splat_u64(9223372036854775800);
+    if (check_lane("ext-d", v128_extract_u64(sg, 1), 9223372036854775800) != 0) { bad = 1; }
+    // ---- lane insert: insert 99 at byte 3.
+    var ins = v128_insert_u8(src, 99, 3);
+    var g = new Arr(4);
+    v128_store_u8(g, ins);
+    if (check_lane("ins-keep", lane8(g[0], 0), 0) != 0) { bad = 1; }
+    if (check_lane("ins-new", lane8(g[0], 3), 99) != 0) { bad = 1; }
+    if (check_lane("ins-hi", lane8(g[1], 7), 15) != 0) { bad = 1; }
+    // i32 insert: lane 2 = -5 (other lanes from splat(7)).
+    var ins2 = v128_insert_i32(v128_splat_i32(7), 0 - 5, 2);
+    var h = new Arr(4);
+    v128_store_i32(h, ins2);
+    if (check_lane("ins32-keep", lane32(h[0], 0), 7) != 0) { bad = 1; }
+    if (check_lane("ins32-new", lane32(h[1], 0), 4294967291) != 0) { bad = 1; }
+    // ---- dup lane: broadcast lane 1 (value 1) everywhere.
+    var dp = v128_duplane_u8(src, 1);
+    var k = new Arr(4);
+    v128_store_u8(k, dp);
+    if (check_lane("dup0", lane8(k[0], 0), 1) != 0) { bad = 1; }
+    if (check_lane("dup15", lane8(k[1], 7), 1) != 0) { bad = 1; }
+    // f32 dup lane 2 (bits of 3.0 = 1077936128) to all lanes.
+    var fs = v128_splat_f32(1069547520);
+    var fd = v128_duplane_f32(fs, 0);
+    var kd = new Arr(4);
+    v128_store_f32(kd, fd);
+    if (check_lane("dupf", lane32(kd[1], 1), 1069547520) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-SHUF-MATCH\n");
+    } else {
+        print("T3-VEC-SHUF-MISMATCH\n");
+    }
+    return bad;
+}

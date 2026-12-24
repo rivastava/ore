@@ -1,0 +1,16 @@
+// r3_fatal.ore — T1 R3 checked-fatal OOM layer, FREESTANDING ONLY.
+//
+// Growth whose backing exceeds the heap routes through infallible
+// new Arr: malloc prints its OOM census line and the wrapper exits fatal
+// (134). The gate asserts PRE + OOM present and POST absent: failure is
+// loud, never a silent null success, never continued execution.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    print("R3-FATAL-PRE");
+    var v = Vec<int>(new Arr(4), 0, 4, strideof("int"), Heap);
+    v.len = 1073741824;
+    v.cap = 1073741824;
+    vec_push_int(&mut v, 1);
+    print("R3-FATAL-POST");
+    return 0;
+}

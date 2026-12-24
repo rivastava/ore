@@ -1,0 +1,9 @@
+module main;
+import "modules/other.ore" as other;
+import "modules/math.ore" as math;
+
+fn main() -> int {
+    print(math::add(2, 3));
+    print(other::add(7, 2));
+    return 0;
+}

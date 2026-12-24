@@ -1,0 +1,5 @@
+module same;
+
+pub fn value() -> int {
+    return 1;
+}

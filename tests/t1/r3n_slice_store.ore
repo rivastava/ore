@@ -1,0 +1,13 @@
+// r3n_slice_store.ore — a Slice borrowing Vec backing storage cannot be
+// stored into a longer-lived owner: the Vec dies first and the stored
+// Slice would dangle (use-after-reclaim).
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var out: Slice<int> = slice_from_ptr(new Arr(3), 3);
+    var v = vec_new_int();
+    vec_push_int(&mut v, 9);
+    out = vec_as_slice_int(&v);
+    vec_destroy_int(v);
+    print(out[0]);
+    return 0;
+}

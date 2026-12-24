@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "metrics_rules.ore"
+extern fn ore_argc()->int;
+extern fn ore_arg(i:int)->str;
+extern fn ore_stdout_span(s:str,off:int,n:int)->int;
+fn mt_read(path:str)->str {return vfs_read_text_or_die(path,cap_root(2),"metrics input");}
+fn mt_out(s:str,n:int)->int {var p=0;while(p<n){var w=ore_stdout_span(s,p,n-p);if(w<=0 || w>n-p){return 1;}p=p+w;}return 0;}
+fn mt_error(s:str)->int {var msg=cat("ore_metrics: ",cat(s,"\n"));write_bytes(msg,len(msg));return 1;}
+fn mt_bench(source:str,bin:str)->int {
+    var epoch=ore_arg(4);var name=ore_arg(5);var src=ore_arg(6);var nr=ore_arg(7);var n=mt_dec(nr);
+    if(mt_dec(epoch)<0 || mt_workload(name)==0 || mt_hash(src)==0 || n<=0){return mt_error("invalid ledger provenance, workload or run count");}
+    var stats=mt_durations(mt_read(ore_arg(8)),n);if(len(stats)==0){return mt_error("sample count/format mismatch");}
+    var row=cat(epoch,cat("\t",cat(name,cat("\t",cat(src,cat("\t",cat(source,cat("\t",cat(bin,cat("\t",cat(nr,cat("\t",stats))))))))))));
+    if(ore_argc()==14){
+        var phase=ore_arg(9);var paths=ore_arg(10);var protocol=ore_arg(11);var chain=ore_arg(12);var image=ore_arg(13);
+        if(mt_hash(paths)==0 || mt_hash(protocol)==0 || mt_hash(chain)==0){return mt_error("invalid benchmark identity");}
+        if(dev_equal(phase,"custom")==1){if(dev_equal(image,"-")==0){return mt_error("custom runner is not native image evidence");}}
+        else if((dev_equal(phase,"build")==0 && dev_equal(phase,"run")==0) || mt_hash(image)==0){return mt_error("missing native phase or product");}
+        row=cat(row,cat("\t",cat(phase,cat("\t",cat(paths,cat("\t",cat(protocol,cat("\t",cat(chain,cat("\t",image))))))))));
+    }
+    print(row);return 0;
+}
+fn main()->int {
+    var argc=ore_argc();if(argc<2){return mt_error("missing mode");}var op=ore_arg(1);
+    if(argc==2 && dev_equal(op,"ledger-header")==1){print(mt_header());return 0;}
+    if(argc==2 && dev_equal(op,"ledger-header-v2")==1){print(cat(mt_header(),"\tphase\tinputs_sha\tprotocol_sha\ttoolchain_sha\timage_sha"));return 0;}
+    if(argc==3 && dev_equal(op,"runs")==1){if(mt_dec(ore_arg(2))<=0){return mt_error("positive run count required");}return 0;}
+    if(argc<4){return mt_error("missing seed provenance");}var bin=ore_arg(3);var source=mt_source(mt_read(ore_arg(2)),bin);
+    if(len(source)==0){return mt_error("STALE or malformed seed provenance");}
+    if(argc==14 && dev_equal(op,"bench-row-v2")==1){return mt_bench(source,bin);}
+    if(argc==9 && dev_equal(op,"bench-row")==1){return mt_bench(source,bin);}
+    if(argc==6 && dev_equal(op,"capture")==1){
+        var src=ore_arg(4);if(mt_hash(src)==0){return mt_error("malformed input digest");}
+        var full=mt_read(ore_arg(5));var end=mt_block(full,0,1);if(end<0){return mt_error("foreign or incomplete compiler PERF block");}
+        var header=mt_profile_header(src,source,bin);if(mt_out(header,len(header))!=0){return 1;}return mt_out(full,end);
+    }
+    if((argc==5 || argc==7) && dev_equal(op,"check")==1){
+        var prof=mt_read(ore_arg(4));var src="";var full="";var again=0;
+        if(argc==7){src=ore_arg(5);full=mt_read(ore_arg(6));again=1;}
+        var rc=mt_verify(prof,source,bin,src,full,again);if(rc==0){return 0;}
+        if(rc==2){return mt_error("STALE profile");}if(rc==3){return mt_error("source moved since capture");}
+        if(rc==4){return mt_error("COUNTERS-DIVERGED");}return mt_error("malformed or foreign profile");
+    }
+    return mt_error("unknown mode or arguments");
+}

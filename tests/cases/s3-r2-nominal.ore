@@ -1,0 +1,13 @@
+struct Box<T> {
+    value: T,
+}
+
+fn read<T>(b: Box<T>) -> T {
+    return b.value;
+}
+
+fn main() -> int {
+    var b = Box<int>(42);
+    print(read<int>(b));
+    return 0;
+}

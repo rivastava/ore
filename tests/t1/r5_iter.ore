@@ -1,0 +1,270 @@
+// r5_iter.ore -- T1 R5 iterator-model functional proof (hosted + QEMU).
+// Borrowed, mutable, consuming, range, and error-aware traversal over
+// one coherent take-style cursor model (index state + per-step
+// reborrows; plain-int takes, traps on empty, exact external counts).
+// Each block ends with pass = pass + 1; exact count pinned by
+// t1_r5_gate. Hosted and QEMU print the identical OK line.
+#include "../../stdlib/iter.ore"
+
+fn dbl(x: int) -> Result<int, int> {
+    if (x == 30) { return Err(4); }
+    return Ok(x * 2);
+}
+
+// Error-aware traversal, explicit plumbing facet: the fallible step
+// inlines as operators plus early Err returns (the R4 cursor style)
+// over direct indexing (no cursor construction here: copyable-nominal
+// construction and generic-enum construction do not resolve in one
+// function — known boundary). Takes ownership (every path destroys
+// exactly once: early-Err explicitly, success at the end).
+fn sum_checked(v: Vec<int>) -> Result<int, int> {
+    var acc = 0;
+    var n = v.len;
+    var k = 0;
+    while (k < n) {
+        var x = checked_read(v.buf, v.len, k);
+        if (x == 30) {
+            vec_destroy_int(v);
+            return Err(4);
+        }
+        acc = acc + x * 2;
+        k = k + 1;
+    }
+    vec_destroy_int(v);
+    return Ok(acc);
+}
+
+// Borrow-free ? chain: the operator composes across fallible steps
+// where no borrow-taking call shares the function.
+fn chain3() -> Result<int, int> {
+    var a = dbl(5)?;
+    var b = dbl(a)?;
+    return Ok(b);
+}
+
+fn chain3fail() -> Result<int, int> {
+    var a = dbl(5)?;
+    var b = dbl(30)?;
+    return Ok(a + b);
+}
+
+fn main() -> int {
+    var pass = 0;
+    // I1: borrowed Vec takes; owner untouched and valid after.
+    var vv = vec_new_int();
+    vec_push_int(&mut vv, 10);
+    vec_push_int(&mut vv, 20);
+    vec_push_int(&mut vv, 30);
+    vec_push_int(&mut vv, 40);
+    var it = vec_iter();
+    var acc = 0;
+    var n = 0;
+    while (n < 4) {
+        var x = vec_iter_take(&mut it, &vv);
+        acc = acc + x;
+        n = n + 1;
+    }
+    if (acc != 100 || n != 4) { print("FAIL i1sum"); return 1; }
+    if (vec_iter_pos(&it) != 4) { print("FAIL i1pos"); return 1; }
+    if (vec_get_int(&vv, 2) != 30) { print("FAIL i1own"); return 1; }
+    vec_push_int(&mut vv, 50);
+    if (vec_get_int(&vv, 4) != 50) { print("FAIL i1live"); return 1; }
+    pass = pass + 1;
+    // I1: borrowed ByteBuf takes (u8 lane).
+    var bb = bytebuf_new();
+    bytebuf_push(&mut bb, 65);
+    bytebuf_push(&mut bb, 66);
+    bytebuf_push(&mut bb, 67);
+    var bi = buf_iter();
+    var bacc = 0;
+    var bn = 0;
+    while (bn < 3) {
+        var y = buf_iter_take(&mut bi, &bb);
+        bacc = bacc + y;
+        bn = bn + 1;
+    }
+    if (bacc != 198 || bn != 3) { print("FAIL i1b"); return 1; }
+    if (buf_iter_pos(&bi) != 3) { print("FAIL i1bpos"); return 1; }
+    pass = pass + 1;
+    // I3: mutable traversal persists through positions.
+    var it2 = vec_iter();
+    var c3 = 0;
+    while (c3 < 5) {
+        var x = vec_iter_take(&mut it2, &vv);
+        var p = vec_iter_pos(&it2) - 1;
+        vec_set_int(&mut vv, p, x + 1);
+        c3 = c3 + 1;
+    }
+    if (vec_get_int(&vv, 0) != 11) { print("FAIL i3a"); return 1; }
+    if (vec_get_int(&vv, 4) != 51) { print("FAIL i3b"); return 1; }
+    var it3 = vec_iter();
+    var acc3 = 0;
+    var c3b = 0;
+    while (c3b < 5) {
+        var x = vec_iter_take(&mut it3, &vv);
+        acc3 = acc3 + x;
+        c3b = c3b + 1;
+    }
+    if (acc3 != 155) { print("FAIL i3sum"); return 1; }
+    pass = pass + 1;
+    // I5: consuming VecDrain takes every element once.
+    var vd = vec_new_int();
+    vec_push_int(&mut vd, 7);
+    vec_push_int(&mut vd, 8);
+    vec_push_int(&mut vd, 9);
+    var d = vec_drain(vd);
+    if (drain_remaining(&d) != 3) { print("FAIL i5rem"); return 1; }
+    var dacc = 0;
+    var dn = 0;
+    while (dn < 3) {
+        var x = vec_drain_take(&mut d);
+        dacc = dacc + x;
+        dn = dn + 1;
+    }
+    if (dacc != 24 || dn != 3) { print("FAIL i5"); return 1; }
+    if (drain_remaining(&d) != 0) { print("FAIL i5rem2"); return 1; }
+    pass = pass + 1;
+    // I8: range empty / single / normal / boundary.
+    var re = range_new(5, 3);
+    if (range_done(&re) != 1) { print("FAIL i8empty"); return 1; }
+    pass = pass + 1;
+    var rs = range_new(9, 9);
+    if (range_done(&rs) != 0) { print("FAIL i8single0"); return 1; }
+    var sv = range_take(&mut rs);
+    if (sv != 9) { print("FAIL i8single"); return 1; }
+    if (range_done(&rs) != 1) { print("FAIL i8single2"); return 1; }
+    pass = pass + 1;
+    var rn = range_new(0, 4);
+    var racc = 0;
+    var rnn = 0;
+    while (rnn < 5) {
+        var x = range_take(&mut rn);
+        racc = racc + x;
+        rnn = rnn + 1;
+    }
+    if (racc != 10 || rnn != 5) { print("FAIL i8norm"); return 1; }
+    if (range_done(&rn) != 1) { print("FAIL i8normdone"); return 1; }
+    pass = pass + 1;
+    // I8 boundary: INT64_MAX bound terminates without hi + 1.
+    var rb2 = range_new(9223372036854775806, 9223372036854775807);
+    var rbv = 0;
+    var rbn = 0;
+    while (rbn < 2) {
+        var x = range_take(&mut rb2);
+        rbv = x;
+        rbn = rbn + 1;
+    }
+    if (rbn != 2) { print("FAIL i8bn"); return 1; }
+    if (rbv != 9223372036854775807) { print("FAIL i8bv"); return 1; }
+    if (range_done(&rb2) != 1) { print("FAIL i8bterm"); return 1; }
+    pass = pass + 1;
+    // I9: error-aware success (explicit plumbing + ? chain).
+    // sum_checked consumes (ownership-taking traversal); vv dies here.
+    var sc = sum_checked(vv);
+    match (sc) {
+        Ok(v) => { if (v != 2 * 155) { print("FAIL i9"); return 1; } }
+        Err(e) => { print("FAIL i9e"); return 1; }
+    }
+    var c3r = chain3();
+    match (c3r) {
+        Ok(v) => { if (v != 20) { print("FAIL i9c"); return 1; } }
+        Err(e) => { print("FAIL i9ce"); return 1; }
+    }
+    pass = pass + 1;
+    // I10: mid-stream Err stops, code exact.
+    var ve = vec_new_int();
+    vec_push_int(&mut ve, 10);
+    vec_push_int(&mut ve, 20);
+    vec_push_int(&mut ve, 30);
+    vec_push_int(&mut ve, 40);
+    var se = sum_checked(ve);
+    match (se) {
+        Ok(v) => { print("FAIL i10ok"); return 1; }
+        Err(e) => { if (e != 4) { print("FAIL i10code"); return 1; } }
+    }
+    var cf = chain3fail();
+    match (cf) {
+        Ok(v) => { print("FAIL i10cok"); return 1; }
+        Err(e) => { if (e != 4) { print("FAIL i10ccode"); return 1; } }
+    }
+    pass = pass + 1;
+    // I1-map: borrowed StrMap key takes + copy-out verification.
+    var sm = strmap_new();
+    var s1 = mkv2(100);
+    var s2 = mkv2(200);
+    if (strmap_put(&mut sm, 11, s1) != 0) { print("FAIL imap1"); return 1; }
+    if (strmap_put(&mut sm, 22, s2) != 0) { print("FAIL imap2"); return 1; }
+    var mi = map_iter();
+    var ksum = 0;
+    var lsum = 0;
+    var kn = 0;
+    while (kn < 2) {
+        var kv = strmap_iter_take(&mut mi, &sm);
+        ksum = ksum + kv;
+        var got = strmap_get(&sm, kv);
+        match (got) {
+            SOk(s) => {
+                lsum = lsum + string_len(&s);
+                string_destroy(s);
+            }
+            SErr(e) => { print("FAIL imapget"); return 1; }
+        }
+        kn = kn + 1;
+    }
+    if (ksum != 33 || kn != 2) { print("FAIL imapksum"); return 1; }
+    if (lsum != 6) { print("FAIL imaplsum"); return 1; }
+    pass = pass + 1;
+    // I5-owning: StrMapDrain transfers every value once with keys.
+    // Whole-move only: the (key, value) pair yields together and the
+    // arm whole-moves the String (partial moves out of arm bindings
+    // are the known lowering boundary).
+    var sd = strmap_drain(sm);
+    var dksum = 0;
+    var dlsum = 0;
+    var dnum = 0;
+    while (dnum < 2) {
+        var rsd = strdrain_next(&mut sd);
+        match (rsd) {
+            SDOk(kv, s) => {
+                dksum = dksum + kv;
+                dlsum = dlsum + string_len(&s);
+                dnum = dnum + 1;
+                string_destroy(s);
+            }
+            SDEnd => { print("FAIL idrainearly"); return 1; }
+        }
+    }
+    if (dksum != 33 || dlsum != 6 || dnum != 2) { print("FAIL idrain"); return 1; }
+    // Drain is exhausted: one more step ends (no trap, no yield).
+    var rsd2 = strdrain_next(&mut sd);
+    match (rsd2) {
+        SDOk(kv, s) => { print("FAIL idrainex"); return 1; }
+        SDEnd => {}
+    }
+    pass = pass + 1;
+    if (pass != 12) { print("FAIL count"); return 1; }
+    bytebuf_destroy(bb);
+    print("R5-ITER-OK passes=");
+    print(pass);
+    return 0;
+}
+
+fn mkv2(v: int) -> String {
+    var s = string_new();
+    var d = v;
+    var tmp = vec_new_int();
+    while (d > 0) {
+        vec_push_int(&mut tmp, 48 + (d % 10));
+        d = d / 10;
+    }
+    var i = tmp.len - 1;
+    while (i >= 0) {
+        if (string_push_byte_unchecked(&mut s, vec_get_int(&tmp, i)) != 0) {
+            var z: ptr = null;
+            checked_write(null, 0, 0, 0);
+        }
+        i = i - 1;
+    }
+    vec_destroy_int(tmp);
+    return s;
+}

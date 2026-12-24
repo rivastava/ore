@@ -1,0 +1,5 @@
+module a__b;
+
+pub fn f() -> int {
+    return 22;
+}

@@ -1,0 +1,20 @@
+// N2: match arm variant belongs to a different enum than the scrutinee.
+// Must REJECT (wrong-enum arm), even though ResultB owns Ok.
+enum ResultA {
+    Ok(v: int),
+    Err(e: int)
+}
+enum ResultB {
+    Ok(v: int),
+    Err(e: int),
+    Extra(x: int)
+}
+fn main() -> int {
+    var r: ResultA = Ok(5);
+    match (r) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+        Extra(x) => { print(x); }
+    }
+    return 0;
+}

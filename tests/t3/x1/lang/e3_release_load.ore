@@ -1,0 +1,1 @@
+fn main() -> int { let a: Atomic<int> = atomic_new(0); return atomic_load(a, Release); }

@@ -1,0 +1,11 @@
+// M11.1.5 rejection: a local declaration that shadows an addressable static
+// is ambiguous — an unqualified read `x` would name the local while `&x`
+// would name the static. ORE rejects the shadowing local (var or let) so the
+// ambiguity never reaches system code.
+static x : int = 3;
+
+fn main() -> int {
+    var x = 1;
+    var p = &x;
+    return 0;
+}

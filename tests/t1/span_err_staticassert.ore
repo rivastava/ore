@@ -1,0 +1,9 @@
+// span_err_staticassert.ore — static_assert negative.
+// A failing compile-time assertion must be rejected loudly with its site.
+// Must FAIL compilation; stderr goldened in span_err_staticassert.stderr.
+const LIM : int = 3;
+static_assert(LIM == 4);
+fn main() -> int {
+    print(LIM);
+    return 0;
+}

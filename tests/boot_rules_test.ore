@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tools/boot_rules.ore"
+fn main()->int {
+    var r="    ret\n";
+    if(boot_transcript(r,r,1)!=1 || boot_transcript(r,r,1000)!=0){return 1;}
+    if(boot_transcript(cat(r,"--- end ---\n"),r,1)!=1){return 2;}
+    if(boot_transcript(cat(r,"HEAP-CENSUS: live=20 peak=32\n--- end ---\n"),r,1)!=1){return 3;}
+    if(boot_transcript(cat("HEAP-CENSUS: live=20\n",r),r,1)!=0){return 4;}
+    if(boot_transcript(cat(r,"    b somewhere\n"),r,1)!=0){return 5;}
+    if(boot_transcript(cat(r,"HEAP-CENSUS: live=1"),r,1)!=0){return 6;}
+    if(boot_transcript(cat(r,"OOM: n=2\n"),r,1)!=0){return 7;}
+    if(boot_transcript(cat(r,"--- end ---\n--- end ---\n"),r,1)!=0){return 8;}
+    if(boot_transcript("    reu\n",r,1)!=0 || boot_transcript("    re",r,1)!=0){return 9;}
+    if(boot_transcript(r,"",0)!=0){return 10;}
+    print("boot transcript policy OK");return 0;
+}

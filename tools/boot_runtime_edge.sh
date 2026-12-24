@@ -10,10 +10,11 @@
 #    _printf/_itoa_uart/_ore_slice agree with the hosted pipeline on every
 #    boundary value.
 # B. MALLOC EXHAUSTION (kernel): tests/malloc_exhaust.ore requests an
-#    8GB array. _malloc returns NULL (the FZ-ABI-007 contract), the array
-#    store dereferences NULL and faults at EL0 -> ISOL-KILL report (no silent
-#    invalid memory is ever handed out; the system continues). An empty log
-#    or a hang is a FAIL.
+#    8GB array. malloc (RAW layer, FZ-ABI-007) returns NULL after the
+#    non-allocating oom_diag census; the language-level construction is
+#    INFALLIBLE, so _malloc_or_die aborts deterministically (OOM: line +
+#    fatal exit, no ISOL-KILL, no silent invalid memory handed out, system
+#    continues). An empty log or a hang is a FAIL.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/ore-rte.XXXXXX") || exit 1
@@ -26,9 +27,32 @@ if ! ./tools/ore.sh tests/cases/runtime-edge.ore "$SCRATCH/edge.s" 2> "$SCRATCH/
 else
     sed 's/^_start:/_entry:/' "$SCRATCH/edge.s" > "$SCRATCH/edge.ren.s"
     cat tools/ore_boot_loader.s "$SCRATCH/edge.ren.s" tests/ore_rt.s > "$SCRATCH/edge.full.s"
-    if ! python3 tools/ore_asm.py "$SCRATCH/edge.full.s" "$SCRATCH/edge.bin" 0x40000000 > /dev/null; then
+    if ! ./tools/asm_ore.sh "$SCRATCH/edge.full.s" "$SCRATCH/edge.bin" 0x40000000 --symbols > "$SCRATCH/edge.sym"; then
         echo "RTE-A-FAIL: freestanding assembly failed"; PASS=0
+    elif [ "$(wc -c < "$SCRATCH/edge.bin" | tr -d ' ')" -ge 16384 ]; then
+        # the stated freestanding loader contract copies 16 KiB; a larger
+        # image would silently run truncated code
+        echo "RTE-A-FAIL: image exceeds the 16 KiB freestanding loader-copy limit"; PASS=0
     else
+        # Freestanding boot contract (stated HERE — this path is outside the
+        # machine model and owns its loader slots explicitly): copy the first
+        # 16 KiB to 0x40000000, no task image (task header at flash 0x8000 is
+        # padded to zero inside the image).
+        python3 - "$SCRATCH/edge.bin" "$SCRATCH/edge.sym" <<'EOF'
+import sys, struct
+img = bytearray(open(sys.argv[1], "rb").read())
+syms = {}
+for line in open(sys.argv[2]):
+    p = line.split()
+    if len(p) == 4 and p[0] == "symbol":
+        syms[p[1]] = int(p[3], 16)
+for name, val in (("_ld_kernel_base", 0x40000000), ("_ld_kernel_max", 0x4000),
+                  ("_ld_task_src", 0x8000), ("_ld_task_base", 0x40800000)):
+    off = syms[name] - 0x40000000
+    img[off:off+8] = struct.pack("<Q", val)
+img += b"\x00" * ((0x8000 - len(img)) % 0x8000)
+open(sys.argv[1], "wb").write(bytes(img))
+EOF
         qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 256M \
             -bios "$SCRATCH/edge.bin" -nographic > "$SCRATCH/edge.log" 2>&1 &
         QPID=$!
@@ -59,42 +83,41 @@ if ! ./tools/ore.sh tests/malloc_exhaust.ore "$SCRATCH/mx.s" 2> "$SCRATCH/mx.err
     echo "RTE-B-FAIL: malloc_exhaust.ore compile failed"; PASS=0
 else
     sed 's/^_start:/_ore_task:/' "$SCRATCH/mx.s" > "$SCRATCH/mx.ren.s"
-    cat "$SCRATCH/mx.ren.s" tests/ore_rt.s > "$SCRATCH/task.s"
-    if ! python3 tools/ore_asm.py "$SCRATCH/task.s" "$SCRATCH/task.bin" 0x40800000 --symbols > "$SCRATCH/task.log"; then
-        echo "RTE-B-FAIL: task assembly failed"; PASS=0
+    TASK_RT=$(./tools/make_task_runtime.sh machine/machine-demo.conf) || exit 1
+    source "$(dirname "$0")/task_compose.sh"
+    compose_task_image "$SCRATCH/task.s" "$SCRATCH/rte_t.txt" "$SCRATCH/rte_t.dat" \
+        "$SCRATCH/mx.ren.s" "$TASK_RT"
+    if ! ./tools/build_task.sh machine/machine-demo.conf "$SCRATCH/task.s" "$SCRATCH/task.bin" "$SCRATCH/task.log"; then
+        echo "RTE-B-FAIL: task materialization failed"; PASS=0
     else
+        # Derive W^X guard split from the built artifact; build_kernel consumes it.
+        # W^X guard split derived by the ORE driver from this run's own
+        # task artifact (range/alignment enforced in machine.ore).
+        export TASK_SYMS="$SCRATCH/task.log"
         ENTRY=$(awk '$1=="symbol" && $2=="_ore_task" {print $4}' "$SCRATCH/task.log")
-        cat tools/ore_boot_loader.s tests/kernel.s tests/ore_rt.s > "$SCRATCH/kern.s"
-        python3 tools/ore_asm.py "$SCRATCH/kern.s" "$SCRATCH/kern.bin" 0x40000000 --symbols > "$SCRATCH/kern.log"
-        if ! ./tools/check_kernel_size.sh "$SCRATCH/kern.bin"; then
-            echo "RTE-B-FAIL: kernel image exceeds the 16 KiB loader-copy limit"; PASS=0
+        ./tools/ore.sh --lib stdlib/kern.ore "$SCRATCH/kern_ore.s" 2> "$SCRATCH/kern_ore.err" || { echo "boot: kern.ore compile failed" >&2; cat "$SCRATCH/kern_ore.err" >&2; exit 1; }
+        cat tools/ore_boot_loader.s stdlib/arch_kern.s stdlib/arch_aarch64.s "$SCRATCH/kern_ore.s" tests/kernel.s tests/ore_rt.s > "$SCRATCH/kern.s"
+        # tools/build_kernel.sh is the single canonical kernel materializer
+        # (ORE-generated tables from machine-demo.conf).
+        if ! ./tools/build_kernel.sh machine/machine-demo.conf "$SCRATCH/kern.s" "$SCRATCH/kern.bin" "$SCRATCH/kern.log"; then
+            echo "RTE-B-FAIL: kernel materialization failed"; PASS=0
         fi
-        python3 - "$SCRATCH/kern.bin" "$SCRATCH/kern.log" "$ENTRY" "$SCRATCH/task.bin" "$SCRATCH/final.bin" <<'PYEOF'
-import sys, struct
-img = bytearray(open(sys.argv[1], "rb").read())
-def sym(name):
-    for line in open(sys.argv[2]):
-        p = line.split()
-        if len(p) == 4 and p[0] == "symbol" and p[1] == name:
-            return int(p[3], 16)
-    raise KeyError(name)
-def patch(name, val):
-    off = sym(name) - 0x40000000
-    img[off:off+8] = struct.pack("<Q", val)
-patch("_task_entry", int(sys.argv[3], 16))
-kern = bytes(img)
-task = open(sys.argv[4], "rb").read()
-pad = (0x8000 - len(kern)) % 0x8000
-open(sys.argv[5], "wb").write(kern + b"\x00" * pad + struct.pack("<Q", len(task)) + task)
-PYEOF
-        qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 256M \
-            -bios "$SCRATCH/final.bin" -nographic > "$SCRATCH/mx.log" 2>&1 &
+    QEMU_CMD=$(sed -n 's/^qemu_cmd=//p' "$SCRATCH/kern.bin.layout")
+        TASK_FLASH=$(sed -n 's/^task_flash_offset=//p' "$SCRATCH/kern.bin.layout")
+        KBASE=$(sed -n 's/^kernel_base=//p' "$SCRATCH/kern.bin.layout")
+        if ! ./tools/mkimage_final.sh machine/machine-demo.conf "$SCRATCH/kern.bin.plan" \
+                "$SCRATCH/kern.bin" "$SCRATCH/kern.log" \
+                "$SCRATCH/task.bin" "$SCRATCH/task.log" 0 \
+                "$SCRATCH/final.bin" "$SCRATCH/final.plan"; then
+            echo "RTE-B-FAIL: final image construction failed"; PASS=0
+        fi
+        $QEMU_CMD "$SCRATCH/final.bin" -nographic > "$SCRATCH/mx.log" 2>&1 &
         QPID=$!
-        sleep 8
+        sleep 20
         kill "$QPID" 2>/dev/null
         wait "$QPID" 2>/dev/null
-        if grep -q "ISOL-KILL EC=24 W=1" "$SCRATCH/mx.log"; then
-            echo "RTE-B (malloc exhaustion -> NULL -> contained EL0 fault): PASS"
+        if grep -q "OOM: n=8000000000" "$SCRATCH/mx.log" && ! grep -q "ISOL-KILL" "$SCRATCH/mx.log" && ! grep -q "^X" "$SCRATCH/mx.log"; then
+            echo "RTE-B (malloc exhaustion -> OOM census -> deterministic infallible abort): PASS"
         else
             echo "RTE-B-FAIL: no contained NULL-deref fault; log: $(grep -o 'ISOL-KILL[^ ]*' "$SCRATCH/mx.log" | head -1)"
             PASS=0

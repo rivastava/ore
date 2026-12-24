@@ -1,0 +1,10 @@
+fn main() -> int {
+    var i = 0;
+    var sum = 0;
+    while (i < 52) {
+        sum = sum + i * 4;
+        i = i + 1;
+    }
+    print(sum);
+    return 0;
+}

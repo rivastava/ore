@@ -1,0 +1,39 @@
+// X2 P6: owner identity is exact and observable (guard + current + state agree).
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var rg = lock_try_acquire(&l, t1);
+            match (rg) {
+                SyncOk(g) => {
+                    print(guard_owner(&g));
+                    var cur = task_current();
+                    print(cur.id);
+                    print(sync_lock_state(guard_slot(&g)));
+                    match (lock_release(&l, g, t1)) {
+                        SyncOk(v) => {}
+                        SyncErr(e) => { return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            match (lock_destroy(l)) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

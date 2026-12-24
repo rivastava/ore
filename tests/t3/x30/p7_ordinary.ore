@@ -1,0 +1,46 @@
+// X3-0 P7: Vec / counted nominal / pair captures, whole-consumed.
+#include "../../../stdlib/vec.ore"
+static DROPS: int = 0;
+struct Counted {
+    v: Vec<int>
+}
+fn counted_drop(x: &mut Counted) -> int {
+    DROPS = DROPS + 1;
+    return 0;
+}
+impl Drop for Counted {
+    drop: counted_drop
+}
+struct Pair {
+    a: Vec<int>,
+    b: int
+}
+fn sinkv(v: Vec<int>) -> int {
+    return vec_get_int(&v, 0);
+}
+fn sinkc(c: Counted) -> int {
+    return 0;
+}
+fn sinkp(p: Pair) -> int {
+    var a = p.a;
+    var b = p.b;
+    return b + vec_get_int(&a, 0);
+}
+fn main() -> int {
+    var v1 = vec_new_int();
+    vec_push_int(&mut v1, 1);
+    var f1 = fn() -> int captures[move v1] { return sinkv(v1); };
+    print(f1());
+    var v2 = vec_new_int();
+    vec_push_int(&mut v2, 2);
+    var c = Counted(v2);
+    var d0 = DROPS;
+    var f2 = fn() -> int captures[move c, d0] { sinkc(c); return 20 + DROPS - d0; };
+    print(f2());
+    var v3 = vec_new_int();
+    vec_push_int(&mut v3, 3);
+    var p = Pair(v3, 30);
+    var f3 = fn() -> int captures[move p] { return sinkp(p); };
+    print(f3());
+    return 0;
+}

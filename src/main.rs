@@ -10,6 +10,7 @@ mod lower;
 mod opt;
 mod parser;
 mod regalloc;
+mod s2;
 mod verify;
 
 use std::path::{Path, PathBuf};
@@ -148,6 +149,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Err(e) = s2::check_s2(&prog, &src) {
+        eprintln!("ore: {}: error: {}", src_file, e);
+        std::process::exit(1);
+    }
 
     if dump_ast {
         println!("{:#?}", prog);

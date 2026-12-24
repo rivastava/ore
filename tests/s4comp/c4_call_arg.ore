@@ -1,0 +1,23 @@
+// C4 (P13): single-module call-argument context. A shared spelling
+// nested as a call argument resolves against the callee formal type
+// (ClockError). Prints 7 via the ClockError arm (not AltErr).
+enum ClockError {
+    Unavailable,
+    Io
+}
+enum AltErr {
+    Unavailable,
+    Other
+}
+fn clock_err(e: ClockError) -> int {
+    match (e) {
+        Unavailable => { return 7; }
+        Io => { return 8; }
+    }
+    return 0;
+}
+fn main() -> int {
+    var r = clock_err(Unavailable);
+    print(r);
+    return 0;
+}

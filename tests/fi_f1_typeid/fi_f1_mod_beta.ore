@@ -1,0 +1,5 @@
+module beta;
+
+pub fn bval() -> int {
+    return 9;
+}

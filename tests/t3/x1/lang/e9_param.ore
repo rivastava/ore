@@ -1,0 +1,2 @@
+fn use_it(p: Atomic<int>) -> int { return atomic_load(p, Relaxed); }
+fn main() -> int { return 0; }

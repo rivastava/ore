@@ -1,0 +1,43 @@
+// SR1 differential: clock_ns_to_ticks policy (sole owner).
+// Covers: normal, 0, 1, base boundaries, non-unit ratios, large,
+// overflow edge, invalid base, negative inputs. Prints one int per case:
+// OK values print the tick count; errors print 900+code (1 Unavailable,
+// 2 BadBudget, 3 Overflow via discriminant order BadOrigin0 Backward1
+// Overflow2 Unavailable3 BadBudget4 -> 900+idx).
+#include "../../stdlib/clock.ore"
+
+fn show(budget: int, num: int, den: int) -> int {
+    var r = clock_ns_to_ticks(budget, num, den);
+    match (r) {
+        COk(v) => { print(v); return 0; }
+        CErr(e) => {
+            match (e) {
+                BadOrigin => { print(900); return 0; }
+                Backward => { print(901); return 0; }
+                Overflow => { print(902); return 0; }
+                Unavailable => { print(903); return 0; }
+                BadBudget => { print(904); return 0; }
+            }
+        }
+    }
+    return 0;
+}
+
+fn main() -> int {
+    show(0, 1, 1);
+    show(1, 1, 1);
+    show(1000000, 1, 1);
+    show(1000, 1000, 1);
+    show(1000, 1, 1000);
+    show(1, 1000000000, 1);
+    show(1000000000, 1000000000, 1);
+    show(9223372036854775806, 1, 1);
+    show(9223372036854775807, 1, 1);
+    show(9223372036854775807, 1, 2);
+    show(100, 0, 1);
+    show(100, 1, 0);
+    show(100, -1, 1);
+    show(-1, 1, 1);
+    show(-100, 1, 1);
+    return 0;
+}

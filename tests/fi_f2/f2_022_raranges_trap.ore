@@ -1,0 +1,24 @@
+// FI-REQ-022 T2a negative (Slice-enforced liveness ranges): indexing an
+// ra_ranges ends vector out of bounds must trap at runtime via the Slice
+// bound, not read adjacent memory. The first call fills in bounds
+// (starts[2] reads back -1); the second call traps on ends[1] with a
+// length-1 vector.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+#include "../../stdlib/backend_ir.ore"
+#include "../../stdlib/regalloc.ore"
+fn main() -> int {
+    var f = IFn("rprobe", 0, 0, 0, 3, 0, fresh_int_slice(3), 0, fresh_int_slice(3), fresh_int_slice(3), fresh_int_slice(3), null, 0, null, 0);
+    var st = fresh_int_slice(3);
+    var en = fresh_int_slice(3);
+    var li = slice_from_ptr(new Arr(1), 1);
+    var lo = slice_from_ptr(new Arr(1), 1);
+    ra_ranges(f, st, en, li, lo, 3, slice_empty(), slice_empty());
+    print(st[2]);
+    var en2 = fresh_int_slice(1);
+    ra_ranges(f, st, en2, li, lo, 3, slice_empty(), slice_empty());
+    print(999);
+    return 0;
+}

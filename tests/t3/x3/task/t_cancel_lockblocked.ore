@@ -1,0 +1,119 @@
+// X3 §32: cancel while blocked on a Lock. B yields with a lock edge, is
+// cancelled, observes on its next poll, runs cooperative cleanup, reports
+// DoneCancelled. The holder is unaffected; the lock stays valid.
+#include "../../../../stdlib/task.ore"
+struct StB {
+    cleaned: int
+}
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_b(t: &mut Task<StB>, lkslot: int) -> int {
+    if (task_should_cancel(t.id) == 1) {
+        t.state.cleaned = t.state.cleaned + 1;
+        var r = task_note_done(t.id, 2);
+        match (r) {
+            SyncOk(v) => { return 3; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    var lk = Lock(lkslot, SyncSeal(atomic_new(0)));
+    var aq = lock_try_acquire(&lk, RuntimeTaskId(t.id));
+    match (aq) {
+        SyncOk(g) => {
+            var lk2 = Lock(lkslot, SyncSeal(atomic_new(0)));
+            match (lock_release(&lk2, g, RuntimeTaskId(t.id))) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 4; }
+            }
+            var r = task_note_done(t.id, 0);
+            match (r) {
+                SyncOk(v) => { return 1; }
+                SyncErr(e) => { return 4; }
+            }
+        }
+        SyncErr(e) => {
+            match (e) {
+                Busy => {
+                    var r = task_note_yield(t.id, 1, lkslot);
+                    match (r) {
+                        SyncOk(v) => { return 0; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                _ => { return 4; }
+            }
+        }
+    }
+}
+fn drive(sid: int, id: int, t: &mut Task<StB>, lkslot: int) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_b(t, lkslot); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rl = lock_new();
+            match (rl) {
+                SyncOk(l) => {
+                    var slot = lock_slot(&l);
+                    var ra = task_spawn<StA>(sid, StA(1));
+                    match (ra) {
+                        SyncOk(ta) => {
+                            var rb = task_spawn<StB>(sid, StB(0));
+                            match (rb) {
+                                SyncOk(tb) => {
+                                    var ida = ta.id;
+                                    var idb = tb.id;
+                                    print(showi(sched_poll(sid, ida)));
+                                    var ha = lock_try_acquire(&l, RuntimeTaskId(ida));
+                                    match (ha) {
+                                        SyncOk(g) => { print(300); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                    print(drive(sid, idb, &mut tb, slot));
+                                    print(task_state(idb));
+                                    print(showi(task_note_done(ida, 0)));
+                                    var ja = task_join<StA>(&ta);
+                                    match (ja) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(902); return 1; }
+                                    }
+                                    print(showi(task_cancel(idb)));
+                                    print(drive(sid, idb, &mut tb, slot));
+                                    var rj = task_join<StB>(&tb);
+                                    match (rj) {
+                                        SyncOk(v) => {
+                                            print(v);
+                                            print(tb.state.cleaned);
+                                        }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(903); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(904); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(905); return 1; }
+            }
+        }
+        SyncErr(e) => { print(906); return 1; }
+    }
+    return 0;
+}

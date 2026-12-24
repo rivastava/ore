@@ -1,0 +1,12 @@
+// atomic relaxed counter - positive: relaxed load/store/fetch_add
+fn main() -> int {
+    let ctr: Atomic<int> = atomic_new(0);
+    let v1 = atomic_fetch_add(ctr, 1, Relaxed);
+    let v2 = atomic_load(ctr, Relaxed);
+    atomic_store(ctr, 2, Relaxed);
+    let v3 = atomic_load(ctr, Relaxed);
+    print(v1);
+    print(v2);
+    print(v3);
+    return 0;
+}

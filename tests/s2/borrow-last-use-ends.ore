@@ -1,0 +1,10 @@
+// last-use-ends: borrow live until last use, not lexical scope – r dead after a, so &mut x allowed
+// killer test: lexical scope checker would incorrectly reject r2, value-flow must allow
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    let a = *r;
+    let r2 = &mut x;
+    let b = *r2;
+    return 0;
+}

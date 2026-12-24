@@ -1,0 +1,17 @@
+enum Option<T> {
+    Some(v: int),
+    None
+}
+fn id(x: int) -> int {
+    return x;
+}
+fn f() -> Option<int> {
+    region arena {
+        let p = arena.alloc<int>(1);
+        return Some(id(p));
+    }
+    return None;
+}
+fn main() -> int {
+    return 0;
+}

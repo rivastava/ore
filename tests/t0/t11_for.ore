@@ -1,0 +1,23 @@
+// UART: total=3, 3 allocs, 3 frees.
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+fn scen() -> int {
+    var total = 0;
+    for (var i = 0; i < 3; i = i + 1) {
+        var o = mk();
+        total = total + takes(o);
+    }
+    return total;
+}fn main() -> int {
+    print(scen());
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

@@ -1,0 +1,16 @@
+type Word = int;
+
+newtype User {
+    raw: int,
+}
+
+fn identity(value: Word) -> Word {
+    return value;
+}
+
+fn main() -> int {
+    var user = User(9);
+    print(user.raw);
+    print(identity(3));
+    return 0;
+}

@@ -1,0 +1,23 @@
+// N3/N4/N5: payload mismatch (N3), generic mismatch (N4), and
+// cross-enum laundering (N5: an Ok(5) for ResultA passed where ResultB
+// is required must REJECT, not coerce by spelling).
+enum ResultA {
+    Ok(v: int),
+    Err(e: int)
+}
+enum ResultB {
+    Ok(v: int),
+    Err(e: int)
+}
+fn take_b(r: ResultB) -> int {
+    match (r) {
+        Ok(v) => { return v; }
+        Err(e) => { return 0 - e; }
+    }
+    return 0;
+}
+fn main() -> int {
+    var a: ResultA = Ok(5);
+    print(take_b(a));
+    return 0;
+}

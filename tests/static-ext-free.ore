@@ -1,0 +1,20 @@
+// static-ext-free.ore — M11.1.5 extern-static FREESTANDING proof.
+//
+// Declares `heap_cursor` as an extern static (the backend emits the `_`
+// symbol prefix itself, so the runtime's `_heap_cursor` quad is the linked
+// target) and reads the machine-patched slot: the runtime's `_heap_cursor`
+// quad is OVERWRITTEN by the ORE task materializer (build_task.sh) with
+// plan.task.heap_base, so the typed read must observe the exact
+// machine-derived value — proving the machine model -> patched external slot
+// -> extern static reference -> ORE read path end to end, on the ORE
+// assembler's real section/linkage path (the path that exposed the `.text`
+// reset bug).
+//
+// The gate (tools/boot_extern_static_free.sh) boots this under the ORE
+// kernel (QEMU) and verifies the printed value equals the plan's heap_base.
+extern static heap_cursor : int;
+
+fn main() -> int {
+    print(heap_cursor);
+    return 0;
+}

@@ -1,0 +1,16 @@
+// X3 N1: detached spawn attempts (no scope) reject with NoScope.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showt<S>(r: SyncResult<Task<S>, TaskError>) -> int {
+    match (r) {
+        SyncOk(t) => { return 100; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    print(showt<StA>(task_spawn<StA>(0, StA(1))));
+    print(showt<StA>(task_spawn<StA>(99, StA(1))));
+    return 0;
+}

@@ -1,0 +1,9 @@
+// negative: integer mul has no 64-bit lane encoding (the
+// assembler rejects mul v.2d); i64 vector multiply fails closed.
+// Expected: RC!=0.
+fn main() -> int {
+    var e = new Arr(4);
+    v128_store_i64(e, v128_mul_i64(v128_splat_i64(3), v128_splat_i64(4)));
+    print(e[0]);
+    return 0;
+}

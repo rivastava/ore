@@ -1,0 +1,7 @@
+fn main() -> int {
+    print("a//b");
+    print("///");
+    print("x//y//z"); // trailing comment is still a comment
+    print("ok");
+    return 0;
+}

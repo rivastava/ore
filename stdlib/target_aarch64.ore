@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: Apache-2.0
+// target_aarch64.ore — the authoritative AArch64 target description.
+//
+// Single ownership for every architecture fact consumed above target
+// realization (TGT-01/TGT-02). Shared frontend, semantic IR and shared
+// compiler policy must read these facts here, never restate them as
+// literals. AArch64 realization files (assembler.ore, encoder.ore,
+// arch_aarch64.s, backend emitters' mnemonic spellings, kernel.s,
+// page-table installation) remain target-local, but every DECISION they
+// make from these facts (pool membership, arity limits, frame layout,
+// immediate encodability, extension selection) must call this boundary.
+// Corrupting any fact here must fail loudly (target_validate) or change
+// emitted code; a second target reuses the policy with its own facts.
+//
+// Facts used ONLY inside the assembler/encoder/arch leaves/page-table
+// realization (raw 5-bit encodings, MAIR/TCR/SCTLR values, vector
+// dispatch, trap-vector layout) stay there by design and are not repeated
+// here: the criterion is semantic ownership, not centralization.
+
+// ---- architecture identity ----
+
+fn target_arch_name() -> str { return "aarch64"; }
+// The machine word every address/pointer/index scales by: ILoad/Store are
+// [base+8*idx], narrow values lower to word RMW, argv slots are 8 bytes.
+fn target_word_bytes() -> int { return 8; }
+// 4 KiB granule pages, 2 MiB stage-1 EL0 identity blocks. machine.conf
+// selects values for a board; machine.ore must cross-check them against
+// these architectural facts and fail loudly on mismatch.
+fn target_page_size() -> int { return 4096; }
+fn target_block_size() -> int { return 2097152; }
+
+// ---- Loc codec (ir.ore Loc) ----
+// Dead = -100, GpReg -17..-1 (enc 0..16 => -(enc+1)), FpReg -33..-18
+// (enc 17..32 => -(enc+1)), Slot >= 0. Decoders must use these bounds.
+fn target_loc_dead() -> int { return -100; }
+fn target_loc_gp_min() -> int { return -17; }
+fn target_loc_fp_min() -> int { return -33; }
+fn target_loc_q_min() -> int { return -49; }
+fn target_gp_enc_max() -> int { return 16; }
+fn target_fp_enc_lo() -> int { return 17; }
+fn target_fp_enc_max() -> int { return 32; }
+
+// ---- register pools (enc space) ----
+// GP 0..6 = x9..x15 caller-saved, 7..16 = x19..x28 callee-saved.
+// FP 17..24 = d0..d7 caller-saved, 25..32 = d8..d15 callee-saved.
+// x16/x17 (IP0/IP1 scratch), x29 (FP), x30 (LR), sp, xzr are never
+// allocated; x0..x8 carry arguments/return/indirect result and are only
+// scratch within a single emitted instruction sequence.
+fn target_gp_caller_lo() -> int { return 0; }
+fn target_gp_caller_hi() -> int { return 6; }
+fn target_gp_callee_lo() -> int { return 7; }
+fn target_gp_callee_hi() -> int { return 16; }
+fn target_fp_caller_lo() -> int { return 17; }
+fn target_fp_caller_hi() -> int { return 24; }
+fn target_fp_callee_lo() -> int { return 25; }
+fn target_fp_callee_hi() -> int { return 32; }
+// vector Q pool. Caller-saved only; crossing vector vregs
+// spill (no callee-saved Q class; ra_verify enforces it).
+// ALIASING (load-bearing): Qn[63:0] is Dn. The scalar backend uses d16/d17
+// as scratch, so the vector pool starts at q18 (enc 35..46 = q18..q29):
+// scalar d16/d17 scratch can never touch an allocated vector, and allocated
+// vectors (q18+) never touch scalar d0-d15. Q30/Q31 are the two vector
+// scratch regs (mirrors x16/x17/d16/d17 scratch discipline).
+fn target_vec_caller_lo() -> int { return 35; }
+fn target_vec_caller_hi() -> int { return 46; }
+fn target_vec_scratch(i: int) -> int {
+    if (i == 0) { return 30; }
+    return 31;
+}
+fn target_q_phys(enc: int) -> int { return enc - 17; }
+// A call-crossing vreg may only sit in a callee-saved register or a spill.
+fn target_enc_callee(enc: int) -> int {
+    if (enc >= 7 && enc <= 16) { return 1; }
+    if (enc >= 25 && enc <= 32) { return 1; }
+    return 0;
+}
+// enc -> physical register number (the spelling "xN"/"dN" is the
+// realization's; the NUMBER is the target fact).
+fn target_gp_phys(enc: int) -> int {
+    if (enc <= 6) { return 9 + enc; }
+    return 12 + enc;
+}
+fn target_fp_phys(enc: int) -> int { return enc - 17; }
+// Transient per-instruction scratch (never allocated across instructions).
+fn target_scratch_gp(i: int) -> int {
+    if (i == 0) { return 16; }
+    if (i == 1) { return 17; }
+    if (i == 2) { return 0; }
+    return 1;
+}
+fn target_scratch_fp(i: int) -> int {
+    if (i == 0) { return 16; }
+    if (i == 1) { return 17; }
+    if (i == 2) { return 0; }
+    return 1;
+}
+// Physical registers the allocator must never assign.
+fn target_phys_reserved(phys: int) -> int {
+    if (phys == 16) { return 1; }
+    if (phys == 17) { return 1; }
+    if (phys == 29) { return 1; }
+    if (phys == 30) { return 1; }
+    return 0;
+}
+
+// ---- ABI (AAPCS64) ----
+// GP args x0..x7, FP args d0..d7/s0..s7 with separate counters; GP return
+// x0/w0, FP return d0/s0. Extern calls take at most 8 (no x8/stack-arg
+// passing: true AAPCS64 prefix). Internal/closure calls take at most 9
+// GP regs (x0..x8 stay clear of the allocatable pool) plus FP d0..d7;
+// further args pass on the caller's stack in argument order (8 bytes
+// each), read by the callee at [x29, #16+8*sk]. Total internal args are
+// bounded by the 64-slot call-arg buffer (explicit rejection beyond).
+fn target_abi_gp_nargs() -> int { return 8; }
+fn target_abi_fp_nargs() -> int { return 8; }
+// vector args share one NSRN sequence with FP args (dN is qN's
+// low half: separate counters would collide on qN). One target fact, used
+// by all three call emission sites and the callee prologue — never a
+// restated literal in the emitter (TGT-01).
+fn target_abi_vec_nargs() -> int { return 8; }
+fn target_abi_max_extern() -> int { return 8; }
+fn target_abi_internal_gp_nargs() -> int { return 9; }
+fn target_abi_max_internal() -> int { return 64; }
+fn target_abi_ret_gp() -> int { return 0; }
+fn target_abi_ret_fp() -> int { return 0; }
+// vector returns ride v0 (the NSRN return slot).
+fn target_abi_ret_vec() -> int { return 0; }
+
+// ---- SLP static costs (SIMD-10: costs live in the target
+// description, never as literals in the vectorizer). Units are
+// instructions in the reg-backend emission shapes: scalar loads/stores
+// cost lsl+add+ldr/str (3); scalar int ops cost 1; scalar address
+// chains (mul idx*8 + ptr-add) cost 2; vector loads/stores cost
+// lsl+add+ld1/st1 (3); vector ops cost 1; splat (dup) costs 1.
+fn target_slp_cost_sload() -> int { return 3; }
+fn target_slp_cost_sstore() -> int { return 3; }
+fn target_slp_cost_sop() -> int { return 1; }
+fn target_slp_cost_saddr() -> int { return 2; }
+fn target_slp_cost_vload() -> int { return 3; }
+fn target_slp_cost_vstore() -> int { return 3; }
+fn target_slp_cost_vop() -> int { return 1; }
+fn target_slp_cost_splat() -> int { return 1; }
+
+// ---- frame / stack ----
+// 16-byte stack alignment; a frame below 16 bytes is illegal (the saved
+// x29/x30 pair alone occupies 16). Combined GP+FP callee count: 10 GP
+// (x19-x28) + 8 FP (d8-d15) = 18 max.
+fn target_frame_align() -> int { return 16; }
+fn target_frame_min() -> int { return 16; }
+fn target_frame_max_callee() -> int { return 18; }
+// frame = align16(16 + 8*ncallee + spill_bytes): 16 for the saved pair,
+// 8 per callee-saved register, then caller-supplied spill bytes.
+fn target_frame_size(ncallee: int, spill_bytes: int) -> int {
+    var total = 16 + 8 * ncallee + spill_bytes;
+    var rem = total - (total / 16) * 16;
+    if (rem != 0) { total = total + (16 - rem); }
+    return total;
+}
+
+// ---- memory immediates ----
+// [sp,#off] unsigned scaled limit for 8-byte ldr/str; larger frames address
+// slots via [sp,xN] with the offset materialized in x16. add/sub sp,#imm is
+// 12-bit; stp/ldp pair offsets are [-512,504] (7-bit scaled) else str/ldr.
+fn target_mem_ldr_max() -> int { return 32760; }
+fn target_mem_addsub_max() -> int { return 4095; }
+fn target_mem_stp_max() -> int { return 504; }
+fn target_mem_ldr_ok(off: int) -> int {
+    if (off < 0) { return 0; }
+    if (off > 32760) { return 0; }
+    return 1;
+}
+fn target_mem_addsub_ok(off: int) -> int {
+    if (off < 0) { return 0; }
+    if (off > 4095) { return 0; }
+    return 1;
+}
+fn target_mem_stp_ok(off: int) -> int {
+    if (off > 504) { return 0; }
+    return 1;
+}
+
+// ---- move-wide / arithmetic immediates ----
+// movz/movk chunk 0..0xFFFF; hw 0..3 for X, 0..1 for W; add/sub imm12
+// 0..4095.
+fn target_imm16_max() -> int { return 65535; }
+fn target_hw_max_x() -> int { return 3; }
+fn target_hw_max_w() -> int { return 1; }
+fn target_width_is_w(w: int) -> int {
+    if (w <= 32) { return 1; }
+    return 0;
+}
+// 32-bit scaled limit (12-bit scaled by 4): the stack backend uses the
+// smaller of the two scaled limits as its common bound so one helper is
+// valid for both 32-bit and 64-bit register names.
+fn target_mem_ldr_max_w() -> int { return 16380; }
+fn target_mem_ldr_ok_w(off: int) -> int {
+    if (off < 0) { return 0; }
+    if (off > 16380) { return 0; }
+    return 1;
+}
+// add/sub imm12 0..4095.
+fn target_imm12_max() -> int { return 4095; }
+
+// ---- branch ranges (estimated bytes = ninst*4) ----
+// b/bl +-128M (26-bit), cbz/b.cond +-1M (19-bit).
+fn target_branch_b_max() -> int { return 134217728; }
+fn target_branch_cb_max() -> int { return 1048576; }
+
+// ---- extension/legalization selection ----
+// IExt op codes: 0=mov, 1=sxtw, 2=uxtw, 3=sxtb, 4=uxtb, 5=sxth, 6=uxth.
+// Inputs are target-neutral IR/type facts (w-forms, source type id,
+// destination width, signedness); the SELECTION is the target fact.
+// Narrow sources are checked FIRST: i8/i16 live in w-registers, so a
+// w->x rule first would shadow them and miscompile negative values
+// (sxtw sign-extends bit 31, but after ldrb/ldrh the sign lives at bit
+// 7/15). This matches the stack backend (ircodegen.ore), which keys on
+// source type first; the two emitters must agree. Otherwise the generic
+// mov handles same-width or other extends (upper bits already discarded
+// in the w alias).
+fn target_ext_op(src_is_w: int, dst_is_w: int, src_ty: int, dst_width: int, signed: int) -> int {
+    if (src_ty == 210 && dst_width >= 16) {
+        if (signed == 1) { return 3; }
+        return 4;
+    }
+    if (src_ty == 211 && dst_width >= 32) {
+        if (signed == 1) { return 5; }
+        return 6;
+    }
+    if (src_is_w == 1 && dst_is_w == 0) {
+        if (signed == 1) { return 1; }
+        return 2;
+    }
+    return 0;
+}
+// ITrunc op codes: 0=mov (32-bit dst: the w-write discards upper bits),
+// 3=sxtb, 4=uxtb, 5=sxth, 6=uxth (narrow dsts must narrow explicitly: a
+// plain w->w mov keeps all 32 bits, so (300 as u8) would stay 300).
+// Numbering mirrors target_ext_op for the narrow half. Unsigned dest
+// width comes from ty_width; bool dsts take the byte form.
+fn target_trunc_op(dst_width: int, signed: int) -> int {
+    if (dst_width == 8) {
+        if (signed == 1) { return 3; }
+        return 4;
+    }
+    if (dst_width == 16) {
+        if (signed == 1) { return 5; }
+        return 6;
+    }
+    return 0;
+}
+// FCvt op codes: 0=mov (verifier-rejected int->int fallback), 1=scvtf,
+// 2=ucvtf, 3=fcvtzs, 4=fcvtzu, 5=fcvt (f32<->f64).
+fn target_fcvt_op(dst_is_fp: int, src_is_fp: int, dst_unsigned: int, src_unsigned: int) -> int {
+    if (dst_is_fp == 1 && src_is_fp == 0) {
+        if (src_unsigned == 1) { return 2; }
+        return 1;
+    }
+    if (dst_is_fp == 0 && src_is_fp == 1) {
+        if (dst_unsigned == 1) { return 4; }
+        return 3;
+    }
+    if (dst_is_fp == 1 && src_is_fp == 1) { return 5; }
+    return 0;
+}
+
+// ---- cross-consistency validation ----
+// Every invariant below must hold for the description to be usable: pools
+// cover the codec ranges, callee sets sit inside the pools, reserved
+// registers are outside every pool, ABI arities fit the argument
+// registers, frame/imm limits are ordered. Drivers call target_validate
+// at startup and fail loudly on nonzero; the T1 mutation harness corrupts
+// individual facts and requires this gate to go red.
+fn target_validate() -> int {
+    var bad = 0;
+    if (target_gp_caller_lo() != 0) { bad = 1; }
+    if (target_gp_caller_hi() != 6) { bad = 1; }
+    if (target_gp_callee_lo() != 7) { bad = 1; }
+    if (target_gp_callee_hi() != target_gp_enc_max()) { bad = 1; }
+    if (target_fp_caller_lo() != target_fp_enc_lo()) { bad = 1; }
+    if (target_fp_callee_hi() != target_fp_enc_max()) { bad = 1; }
+    // callee sets must be recognized as callee, caller sets must not.
+    if (target_enc_callee(0) != 0) { bad = 1; }
+    if (target_enc_callee(6) != 0) { bad = 1; }
+    if (target_enc_callee(7) != 1) { bad = 1; }
+    if (target_enc_callee(16) != 1) { bad = 1; }
+    if (target_enc_callee(17) != 0) { bad = 1; }
+    if (target_enc_callee(24) != 0) { bad = 1; }
+    if (target_enc_callee(25) != 1) { bad = 1; }
+    if (target_enc_callee(32) != 1) { bad = 1; }
+    // physical mapping must round-trip the documented registers.
+    if (target_gp_phys(0) != 9) { bad = 1; }
+    if (target_gp_phys(6) != 15) { bad = 1; }
+    if (target_gp_phys(7) != 19) { bad = 1; }
+    if (target_gp_phys(16) != 28) { bad = 1; }
+    if (target_fp_phys(17) != 0) { bad = 1; }
+    if (target_fp_phys(32) != 15) { bad = 1; }
+    // reserved registers must not be produced by any pool mapping.
+    var e = 0;
+    while (e <= 32) {
+        var phys = -1;
+        if (e <= 16) { phys = target_gp_phys(e); } else { phys = target_fp_phys(e); }
+        if (target_phys_reserved(phys) == 1) { bad = 1; }
+        e = e + 1;
+    }
+    // the reserved set itself is pinned: dropping a platform register
+    // from it must fail loudly, not silently admit it to allocation.
+    if (target_phys_reserved(16) != 1) { bad = 1; }
+    if (target_phys_reserved(17) != 1) { bad = 1; }
+    if (target_phys_reserved(29) != 1) { bad = 1; }
+    if (target_phys_reserved(30) != 1) { bad = 1; }
+    if (target_phys_reserved(9) != 0) { bad = 1; }
+    if (target_phys_reserved(19) != 0) { bad = 1; }
+    // scratch sets must sit outside every allocatable pool (x16/x17 are
+    // platform-reserved; x0/x1 are argument registers excluded from the
+    // pool by definition and only scratch within one instruction sequence).
+    var i = 0;
+    while (i <= 3) {
+        var sp = target_scratch_gp(i);
+        if (sp >= 9 && sp <= 15) { bad = 1; }
+        if (sp >= 19 && sp <= 28) { bad = 1; }
+        i = i + 1;
+    }
+    // ABI arities fit the argument registers (extern: regs only;
+    // internal: GP regs plus the stack-arg sequence).
+    if (target_abi_max_extern() > target_abi_gp_nargs()) { bad = 1; }
+    if (target_abi_internal_gp_nargs() > target_abi_gp_nargs() + 1) { bad = 1; }
+    if (target_abi_gp_nargs() != 8) { bad = 1; }
+    if (target_abi_fp_nargs() != 8) { bad = 1; }
+    if (target_abi_vec_nargs() != 8) { bad = 1; }
+    // SLP costs are pinned: the vectorizer fires iff the
+    // vector sequence is strictly cheaper (the T1 mutation harness
+    // corrupts these facts and requires this gate to go red).
+    if (target_slp_cost_sload() != 3) { bad = 1; }
+    if (target_slp_cost_sstore() != 3) { bad = 1; }
+    if (target_slp_cost_sop() != 1) { bad = 1; }
+    if (target_slp_cost_saddr() != 2) { bad = 1; }
+    if (target_slp_cost_vload() != 3) { bad = 1; }
+    if (target_slp_cost_vstore() != 3) { bad = 1; }
+    if (target_slp_cost_vop() != 1) { bad = 1; }
+    if (target_slp_cost_splat() != 1) { bad = 1; }
+    if (target_abi_max_extern() != 8) { bad = 1; }
+    if (target_abi_internal_gp_nargs() != 9) { bad = 1; }
+    if (target_abi_max_internal() != 64) { bad = 1; }
+    if (target_abi_ret_gp() != 0) { bad = 1; }
+    if (target_abi_ret_fp() != 0) { bad = 1; }
+    if (target_abi_ret_vec() != 0) { bad = 1; }
+    // frame/imm ordering + absolute pins.
+    if (target_frame_align() != 16) { bad = 1; }
+    if (target_frame_min() != 16) { bad = 1; }
+    if (target_frame_max_callee() != 18) { bad = 1; }
+    // frame/imm ordering.
+    if (target_frame_min() != target_frame_align()) { bad = 1; }
+    if (target_frame_size(0, 0) != 16) { bad = 1; }
+    if (target_frame_size(1, 0) != 32) { bad = 1; }
+    if (target_word_bytes() != 8) { bad = 1; }
+    if (target_page_size() != 4096) { bad = 1; }
+    if (target_block_size() != 2097152) { bad = 1; }
+    if (target_imm12_max() != 4095) { bad = 1; }
+    if (target_imm16_max() != 65535) { bad = 1; }
+    if (target_mem_ldr_max() != 32760) { bad = 1; }
+    if (target_mem_addsub_max() != target_imm12_max()) { bad = 1; }
+    if (target_mem_stp_max() != 504) { bad = 1; }
+    if (target_hw_max_w() != 1) { bad = 1; }
+    if (target_hw_max_x() != 3) { bad = 1; }
+    if (target_branch_b_max() != 134217728) { bad = 1; }
+    if (target_branch_cb_max() != 1048576) { bad = 1; }
+    // extension table spot checks (decision table integrity).
+    if (target_ext_op(1, 0, 212, 64, 1) != 1) { bad = 1; }
+    if (target_ext_op(1, 0, 216, 64, 0) != 2) { bad = 1; }
+    if (target_ext_op(0, 0, 210, 64, 1) != 3) { bad = 1; }
+    if (target_ext_op(0, 0, 210, 64, 0) != 4) { bad = 1; }
+    if (target_ext_op(0, 0, 211, 64, 1) != 5) { bad = 1; }
+    if (target_ext_op(0, 0, 211, 64, 0) != 6) { bad = 1; }
+    if (target_ext_op(0, 0, 212, 64, 1) != 0) { bad = 1; }
+    // Narrow sources live in w-registers: a w-classed i8/i16 source must
+    // still select the narrow extend (regression pin for signed narrow
+    // field widening: sxtw on an ldrb/ldrh result miscompiles negatives).
+    if (target_ext_op(1, 0, 210, 64, 1) != 3) { bad = 1; }
+    if (target_ext_op(1, 0, 211, 64, 1) != 5) { bad = 1; }
+    if (target_fcvt_op(1, 0, 0, 0) != 1) { bad = 1; }
+    if (target_fcvt_op(1, 0, 0, 1) != 2) { bad = 1; }
+    if (target_fcvt_op(0, 1, 0, 0) != 3) { bad = 1; }
+    if (target_fcvt_op(0, 1, 1, 0) != 4) { bad = 1; }
+    if (target_fcvt_op(1, 1, 0, 0) != 5) { bad = 1; }
+    if (target_fcvt_op(0, 0, 0, 0) != 0) { bad = 1; }
+    return bad;
+}

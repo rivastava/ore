@@ -1,0 +1,12 @@
+// negative: rebinding a vector variable needs 16-byte frame
+// homes (follow-on); until then vectors bind once. Must fail closed with
+// the IStore-of-V128 diagnostic (not the assembler's invalid-operand).
+// Expected: RC=1.
+fn main() -> int {
+    var v = v128_splat_u32(1);
+    v = v128_splat_u32(2);
+    var c = new Arr(4);
+    v128_store_u32(c, v);
+    print(c[0]);
+    return 0;
+}

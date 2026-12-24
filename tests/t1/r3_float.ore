@@ -1,0 +1,44 @@
+// r3_float.ore — T1 R3 f32 typed-index regression (hosted-only).
+// Inherited S1 bug repaired in the R3 pass: the untyped-ptr store
+// fallback scaled every typed store by stride 8 while loads scaled by
+// the true stride, so f32 lanes 1+ silently mislanded. The store now
+// mirrors the load (byte address + element stride). Hosted-only: the
+// lowering under test is world-identical, but the ORE assembler's s-reg
+// surface was never owned (str/ldr s, fcvt s, fcmp s fail loud at task
+// build), matching the existing S1 float boundary. Each block ends
+// with pass = pass + 1; exact count pinned by the gate.
+fn main() -> int {
+    var pass = 0;
+    // F1: f32 four-lane roundtrip through a typed ptr view.
+    var a = new Arr(4);
+    var f: Slice<f32> = slice_from_ptr(ptr<f32>(a), 4);
+    f[0] = 1.5 as f32;
+    f[1] = 2.5 as f32;
+    f[2] = 3.5 as f32;
+    f[3] = 4.5 as f32;
+    if (f[0] != (1.5 as f32)) { print("FAIL f1a"); return 1; }
+    if (f[1] != (2.5 as f32)) { print("FAIL f1b"); return 1; }
+    if (f[2] != (3.5 as f32)) { print("FAIL f1c"); return 1; }
+    if (f[3] != (4.5 as f32)) { print("FAIL f1d"); return 1; }
+    pass = pass + 1;
+    // F2: f64 two-lane roundtrip (stride-8 control: unchanged path).
+    var b = new Arr(4);
+    var g: Slice<f64> = slice_from_ptr(ptr<f64>(b), 2);
+    g[0] = 1.5;
+    g[1] = 2.5;
+    if (g[0] != 1.5) { print("FAIL f2a"); return 1; }
+    if (g[1] != 2.5) { print("FAIL f2b"); return 1; }
+    pass = pass + 1;
+    // F3: f32 overwrite disturbs no neighbor (mislanding clobbered
+    // adjacent lanes before the repair).
+    f[1] = 9.25 as f32;
+    if (f[1] != (9.25 as f32)) { print("FAIL f3a"); return 1; }
+    if (f[0] != (1.5 as f32)) { print("FAIL f3b"); return 1; }
+    if (f[2] != (3.5 as f32)) { print("FAIL f3c"); return 1; }
+    if (f[3] != (4.5 as f32)) { print("FAIL f3d"); return 1; }
+    pass = pass + 1;
+    if (pass != 3) { print("FAIL count"); return 1; }
+    print("R3-FLOAT-OK passes=");
+    print(pass);
+    return 0;
+}

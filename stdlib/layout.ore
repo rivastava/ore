@@ -1,0 +1,509 @@
+// layout.ore — canonical layout engine: sizeof/alignof/strideof + field offsets.
+// Single semantic owner for all layout facts; scattered 8*k is retired (S1.3).
+// Arena (223) RegionId (224) 8B via scalar path, Handle via struct is_copyable — layout stride 8
+// Cap (225) 8B opaque move-only authority handle — scalar 8B via same path
+// Atomic<T> size/align delegates to its interned element identity.
+// All offsets/sizes are deterministic; stride = align_up(sizeof, alignof).
+
+
+// helpers
+
+fn layout_align_up(v: int, a: int) -> int {
+    if (a <= 1) { return v; }
+    var t = v + a - 1;
+    return (t / a) * a;
+}
+
+fn layout_count_fields(fields: ptr<Field>) -> int {
+    var n = 0;
+    var f = fields;
+    while (f != null) { n = n + 1; f = f.next; }
+    return n;
+}
+
+fn layout_struct_field_by_src_idx(s: ptr<StructDecl>, idx: int) -> ptr<Field> {
+    var n = layout_count_fields(s.fields);
+    if (idx < 0) { return null; }
+    if (idx >= n) { return null; }
+    var target = n - 1 - idx;
+    var f = s.fields;
+    var i = 0;
+    while (f != null) {
+        if (i == target) { return f; }
+        i = i + 1;
+        f = f.next;
+    }
+    return null;
+}
+
+fn layout_find_struct_by_sid(structs: ptr<StructDecl>, sid: int) -> ptr<StructDecl> {
+    return struct_by_type_id(structs, sid);
+}
+
+fn layout_find_struct_by_name(structs: ptr<StructDecl>, name: str) -> ptr<StructDecl> {
+    var cur = structs;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) { return cur; }
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn layout_find_enum_by_id(enums: ptr<EnumDecl>, eid: int) -> ptr<EnumDecl> {
+    return enum_by_type_id(enums, eid);
+}
+
+fn layout_count_variants(e: ptr<EnumDecl>) -> int {
+    var n = 0;
+    var v = e.variants;
+    while (v != null) { n = n + 1; v = v.next; }
+    return n;
+}
+
+fn layout_variant_max_fields(e: ptr<EnumDecl>) -> int {
+    var m = 0;
+    var v = e.variants;
+    while (v != null) {
+        var nf = 0;
+        var f = v.fields;
+        while (f != null) { nf = nf + 1; f = f.next; }
+        if (nf > m) { m = nf; }
+        v = v.next;
+    }
+    return m;
+}
+
+fn layout_variant_by_name(e: ptr<EnumDecl>, name: str) -> ptr<EnumVar> {
+    var v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, name) == 0) { return v; }
+        v = v.next;
+    }
+    return null;
+}
+
+fn layout_variant_nfields(v: ptr<EnumVar>) -> int {
+    var n = 0;
+    var f = v.fields;
+    while (f != null) { n = n + 1; f = f.next; }
+    return n;
+}
+
+// scalar size/align
+
+fn layout_scalar_size(ty: int) -> int {
+    if (ty == 2) { return 1; }
+    if (ty == 210) { return 1; }
+    if (ty == 214) { return 1; }
+    if (ty == 211) { return 2; }
+    if (ty == 215) { return 2; }
+    if (ty == 212) { return 4; }
+    if (ty == 216) { return 4; }
+    if (ty == 221) { return 4; }
+    if (ty == 220) { return 4; }
+    if (ty == 0) { return 8; }
+    if (ty == 213) { return 8; }
+    if (ty == 217) { return 8; }
+    if (ty == 218) { return 8; }
+    if (ty == 219) { return 8; }
+    if (ty == 222) { return 8; }
+    if (ty == 3) { return 8; }
+    if (ty == 4) { return 8; }
+    if (ty == 1) { return 8; }
+    if (ty == 200) { return 0; }
+    return 8;
+}
+
+fn layout_scalar_align(ty: int) -> int {
+    if (ty == 2) { return 1; }
+    if (ty == 210) { return 1; }
+    if (ty == 214) { return 1; }
+    if (ty == 211) { return 2; }
+    if (ty == 215) { return 2; }
+    if (ty == 212) { return 4; }
+    if (ty == 216) { return 4; }
+    if (ty == 221) { return 4; }
+    if (ty == 220) { return 4; }
+    if (ty == 0) { return 8; }
+    if (ty == 213) { return 8; }
+    if (ty == 217) { return 8; }
+    if (ty == 218) { return 8; }
+    if (ty == 219) { return 8; }
+    if (ty == 222) { return 8; }
+    if (ty == 3) { return 8; }
+    if (ty == 4) { return 8; }
+    if (ty == 1) { return 8; }
+    if (ty == 200) { return 1; }
+    return 8;
+}
+
+fn is_atomic_ty(ty: int) -> int { return front_is_atomic_ty(ty); }
+fn atomic_inner(ty: int) -> int {
+    return front_atomic_inner(ty);
+}
+fn is_valid_ordering(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "Release") == 0) { return 1; }
+    if (strcmp(s, "AcqRel") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ordering_is_valid_for_load(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ordering_is_valid_for_store(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Release") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ordering_is_valid_for_fence(s: str) -> int {
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "Release") == 0) { return 1; }
+    if (strcmp(s, "AcqRel") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ordering_is_valid_for_cmpxchg_failure(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+
+// forward decls for recursion via mutual calls: size/align/stride delegate
+
+fn layout_sizeof(ty: int, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    if (front_is_vec128_ty(ty) == 1) { return 16; }
+    if (is_atomic_ty(ty) == 1) { return layout_sizeof(atomic_inner(ty), structs, enums); }
+    if (ty == 2) { return 1; }
+    if (ty == 210) { return 1; }
+    if (ty == 214) { return 1; }
+    if (ty == 211) { return 2; }
+    if (ty == 215) { return 2; }
+    if (ty == 212) { return 4; }
+    if (ty == 216) { return 4; }
+    if (ty == 221) { return 4; }
+    if (ty == 220) { return 4; }
+    if (ty == 0) { return 8; }
+    if (ty == 213) { return 8; }
+    if (ty == 217) { return 8; }
+    if (ty == 218) { return 8; }
+    if (ty == 219) { return 8; }
+    if (ty == 222) { return 8; }
+    if (ty == 3) { return 8; }
+    if (ty == 4) { return 8; }
+    if (ty == 1) { return 8; }
+    if (ty == 200) { return 0; }
+    if (tuple_is_ty(ty) == 1) { return 16; }
+    if (is_array_ty(ty) == 1) {
+        var elem = array_elem(ty);
+        if (elem < 0) { return 8; }
+        var len = array_len(ty);
+        if (is_value_param_id(len) == 1 || is_value_arg_id(len) == 1) { return 8; }
+        var estride = layout_strideof(elem, structs, enums);
+        if (estride != 0 && len > 9223372036854775807 / estride) { return 2147483647; }
+        return len * estride;
+    }
+    if (is_generic_nominal_ty(ty) == 1) {
+        var gs = nominal_struct_by_type(structs, ty);
+        if (gs != null) { return layout_generic_struct_size(ty, gs, structs, enums); }
+        var ge = nominal_enum_by_type(enums, ty);
+        if (ge != null) { return layout_generic_enum_size(ty, ge, structs, enums); }
+        return 8;
+    }
+    if (ty_is_struct(ty) == 1) {
+        var s = layout_find_struct_by_sid(structs, ty);
+        if (s == null) { return 8; }
+        return layout_struct_size(s, structs, enums);
+    }
+    if (ty_is_enum(ty) == 1) {
+        var e = layout_find_enum_by_id(enums, ty);
+        if (e == null) { return 8; }
+        return layout_enum_size(e, structs, enums);
+    }
+    return 8;
+}
+
+fn layout_alignof(ty: int, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    if (front_is_vec128_ty(ty) == 1) { return 16; }
+    if (is_atomic_ty(ty) == 1) { return layout_alignof(atomic_inner(ty), structs, enums); }
+    if (ty == 2) { return 1; }
+    if (ty == 210) { return 1; }
+    if (ty == 214) { return 1; }
+    if (ty == 211) { return 2; }
+    if (ty == 215) { return 2; }
+    if (ty == 212) { return 4; }
+    if (ty == 216) { return 4; }
+    if (ty == 221) { return 4; }
+    if (ty == 220) { return 4; }
+    if (ty == 0) { return 8; }
+    if (ty == 213) { return 8; }
+    if (ty == 217) { return 8; }
+    if (ty == 218) { return 8; }
+    if (ty == 219) { return 8; }
+    if (ty == 222) { return 8; }
+    if (ty == 3) { return 8; }
+    if (ty == 4) { return 8; }
+    if (ty == 1) { return 8; }
+    if (ty == 200) { return 1; }
+    if (tuple_is_ty(ty) == 1) { return 8; }
+    if (is_array_ty(ty) == 1) {
+        var elem2 = array_elem(ty);
+        if (elem2 < 0) { return 1; }
+        return layout_alignof(elem2, structs, enums);
+    }
+    if (is_generic_nominal_ty(ty) == 1) {
+        var gs2 = nominal_struct_by_type(structs, ty);
+        if (gs2 != null) { return layout_generic_struct_align(ty, gs2, structs, enums); }
+        var ge2 = nominal_enum_by_type(enums, ty);
+        if (ge2 != null) { return 8; }
+        return 8;
+    }
+    if (ty_is_struct(ty) == 1) {
+        var s = layout_find_struct_by_sid(structs, ty);
+        if (s == null) { return 8; }
+        var maxa = 1;
+        var n = layout_count_fields(s.fields);
+        var i = 0;
+        while (i < n) {
+            var f = layout_struct_field_by_src_idx(s, i);
+            if (f != null) {
+                var al = layout_alignof(f.ty, structs, enums);
+                if (al > maxa) { maxa = al; }
+            }
+            i = i + 1;
+        }
+        if (n == 0) { return 1; }
+        return maxa;
+    }
+    if (ty_is_enum(ty) == 1) {
+        return 8;
+    }
+    return 8;
+}
+
+fn layout_strideof(ty: int, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var sz = layout_sizeof(ty, structs, enums);
+    var al = layout_alignof(ty, structs, enums);
+    return layout_align_up(sz, al);
+}
+
+// struct helpers
+
+fn layout_struct_size(s: ptr<StructDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var n = layout_count_fields(s.fields);
+    if (n == 0) { return 0; }
+    var cur = 0;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f == null) { i = i + 1; continue; }
+        var al = layout_alignof(f.ty, structs, enums);
+        cur = layout_align_up(cur, al);
+        var sz = layout_sizeof(f.ty, structs, enums);
+        cur = cur + sz;
+        i = i + 1;
+    }
+    return cur;
+}
+
+fn layout_struct_align(s: ptr<StructDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var n = layout_count_fields(s.fields);
+    if (n == 0) { return 1; }
+    var maxa = 1;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f != null) {
+            var al = layout_alignof(f.ty, structs, enums);
+            if (al > maxa) { maxa = al; }
+        }
+        i = i + 1;
+    }
+    return maxa;
+}
+
+fn layout_struct_stride(s: ptr<StructDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var sz = layout_struct_size(s, structs, enums);
+    var al = layout_struct_align(s, structs, enums);
+    return layout_align_up(sz, al);
+}
+
+fn layout_nominal_field_type(ty: int, f: ptr<Field>) -> int {
+    var gi = generic_nominal_info_by_type(ty);
+    if (gi != null) { return subst_ty_generic(f.ty, gi.args, gi.n); }
+    return f.ty;
+}
+
+fn layout_generic_struct_size(ty: int, s: ptr<StructDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var n = layout_count_fields(s.fields);
+    if (n == 0) { return 0; }
+    var cur = 0;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f != null) {
+            var ft = layout_nominal_field_type(ty, f);
+            var al = layout_alignof(ft, structs, enums);
+            cur = layout_align_up(cur, al);
+            cur = cur + layout_sizeof(ft, structs, enums);
+        }
+        i = i + 1;
+    }
+    return cur;
+}
+
+fn layout_generic_struct_align(ty: int, s: ptr<StructDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var n = layout_count_fields(s.fields);
+    if (n == 0) { return 1; }
+    var maxa = 1;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f != null) {
+            var al = layout_alignof(layout_nominal_field_type(ty, f), structs, enums);
+            if (al > maxa) { maxa = al; }
+        }
+        i = i + 1;
+    }
+    return maxa;
+}
+
+fn layout_generic_enum_size(ty: int, e: ptr<EnumDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var max_end = 8;
+    var v = e.variants;
+    while (v != null) {
+        var nf = layout_variant_nfields(v);
+        var i = 0;
+        var cur = 8;
+        while (i < nf) {
+            var ft = variant_field_type(v, i);
+            var gi = generic_nominal_info_by_type(ty);
+            if (gi != null) { ft = subst_ty_generic(ft, gi.args, gi.n); }
+            cur = layout_align_up(cur, layout_alignof(ft, structs, enums));
+            cur = cur + layout_sizeof(ft, structs, enums);
+            i = i + 1;
+        }
+        if (cur > max_end) { max_end = cur; }
+        v = v.next;
+    }
+    return max_end;
+}
+
+fn layout_field_offset_by_type_index(ty: int, k: int, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var s = nominal_struct_by_type(structs, ty);
+    if (s == null) { return -1; }
+    var n = layout_count_fields(s.fields);
+    if (k < 0 || k >= n) { return -1; }
+    var cur = 0;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f != null) {
+            var ft = layout_nominal_field_type(ty, f);
+            cur = layout_align_up(cur, layout_alignof(ft, structs, enums));
+            if (i == k) { return cur; }
+            cur = cur + layout_sizeof(ft, structs, enums);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// field offsets
+
+fn layout_field_offset(structs: ptr<StructDecl>, sid: int, fname: str, enums: ptr<EnumDecl>) -> int {
+    var s = nominal_struct_by_type(structs, sid);
+    if (s == null) { return -1; }
+    var n = layout_count_fields(s.fields);
+    var cur = 0;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f == null) { i = i + 1; continue; }
+        var ft = layout_nominal_field_type(sid, f);
+        var al = layout_alignof(ft, structs, enums);
+        cur = layout_align_up(cur, al);
+        if (strcmp(f.name, fname) == 0) { return cur; }
+        cur = cur + layout_sizeof(ft, structs, enums);
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn layout_field_offset_any_uniq(structs: ptr<StructDecl>, fname: str, enums: ptr<EnumDecl>) -> int {
+    var found = -1;
+    var cur = structs;
+    while (cur != null) {
+        // does this struct contain fname?
+        var has = 0;
+        var f = cur.fields;
+        while (f != null) {
+            if (strcmp(f.name, fname) == 0) { has = 1; }
+            f = f.next;
+        }
+        if (has == 1) {
+            // compute offset for this struct
+            var n = layout_count_fields(cur.fields);
+            var c2 = 0;
+            var i = 0;
+            var thisOff = -1;
+            while (i < n) {
+                var ff = layout_struct_field_by_src_idx(cur, i);
+                if (ff != null) {
+                    var al2 = layout_alignof(ff.ty, structs, enums);
+                    c2 = layout_align_up(c2, al2);
+                    if (strcmp(ff.name, fname) == 0) { thisOff = c2; break; }
+                    c2 = c2 + layout_sizeof(ff.ty, structs, enums);
+                }
+                i = i + 1;
+            }
+            if (thisOff >= 0) {
+                if (found == -1) { found = thisOff; }
+                else if (found != thisOff) { return -2; }
+            }
+        }
+        cur = cur.next;
+    }
+    return found;
+}
+
+fn layout_field_offset_by_index(s: ptr<StructDecl>, k: int, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var n = layout_count_fields(s.fields);
+    if (k < 0) { return -1; }
+    if (k >= n) { return -1; }
+    var cur = 0;
+    var i = 0;
+    while (i < n) {
+        var f = layout_struct_field_by_src_idx(s, i);
+        if (f == null) { i = i + 1; continue; }
+        var al = layout_alignof(f.ty, structs, enums);
+        cur = layout_align_up(cur, al);
+        if (i == k) { return cur; }
+        cur = cur + layout_sizeof(f.ty, structs, enums);
+        i = i + 1;
+    }
+    return -1;
+}
+
+// enum helpers
+
+fn layout_enum_size(e: ptr<EnumDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var m = layout_variant_max_fields(e);
+    if (m < 1) { m = 1; }
+    return 8 + 8 * m;
+}
+
+fn layout_enum_payload_offset(e: ptr<EnumDecl>, vname: str, k: int, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    var v = layout_variant_by_name(e, vname);
+    if (v == null) { return -1; }
+    var nf = layout_variant_nfields(v);
+    if (k < 0) { return -1; }
+    if (k >= nf) { return -1; }
+    return 8 + 8 * k;
+}

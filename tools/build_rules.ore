@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// A build rule owns no text. All spans refer to the original line, so a
+// rule can be parsed once, target-filtered and transported without copying
+// a command or dropping any of its internal shell syntax.
+struct BuildRule {
+    kind: int,
+    oa: int,
+    ob: int,
+    ia: int,
+    ib: int,
+    ca: int,
+    cb: int,
+}
+fn build_equal(a: str, b: str) -> int {
+    var n = len(a);
+    if (len(b) != n) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (code(a,i) != code(b,i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn build_space(c: int) -> int {
+    if (c == 32) { return 1; }
+    if (c == 9) { return 1; }
+    return 0;
+}
+fn build_first(s: str, a: int, b: int, wanted: int) -> int {
+    var i = a;
+    while (i < b) {
+        if (code(s, i) == wanted) { return i; }
+        i = i + 1;
+    }
+    return b;
+}
+fn build_left(s: str, a: int, b: int) -> int {
+    var i = a;
+    while (i < b) {
+        if (build_space(code(s,i)) == 0) { break; }
+        i = i + 1;
+    }
+    return i;
+}
+fn build_right(s: str, a: int, b: int) -> int {
+    var i = b;
+    while (i > a) {
+        if (build_space(code(s,i-1)) == 0) { break; }
+        i = i - 1;
+    }
+    return i;
+}
+fn build_empty(kind: int) -> BuildRule { return BuildRule(kind,0,0,0,0,0,0); }
+fn build_error(kind: int) -> str {
+    if (kind == -1) { return "malformed rule (no colon)"; }
+    if (kind == -2) { return "malformed rule (empty output)"; }
+    if (kind == -3) { return "malformed rule (output must be one path)"; }
+    return "malformed rule (no inputs)";
+}
+fn build_rule(s: str) -> BuildRule {
+    var n = len(s);
+    if (n > 0) { if (code(s,n-1) == 13) { n = n - 1; } }
+    var a = build_left(s,0,n);
+    var b = build_right(s,a,n);
+    if (a == b) { return build_empty(0); }
+    if (code(s,a) == 35) { return build_empty(0); }
+    var colon = build_first(s,a,b,58);
+    if (colon == b) { return build_empty(-1); }
+    var ob = build_right(s,a,colon);
+    if (a == ob) { return build_empty(-2); }
+    var p = a;
+    while (p < ob) {
+        if (build_space(code(s,p)) == 1) { return build_empty(-3); }
+        p = p + 1;
+    }
+    var semi = build_first(s,colon+1,b,59);
+    var ia = build_left(s,colon+1,semi);
+    var ib = build_right(s,ia,semi);
+    if (ia == ib) { return build_empty(-4); }
+    var ca = b;
+    if (semi < b) { ca = build_left(s,semi+1,b); }
+    if (ca < b) { return BuildRule(2,a,ob,ia,ib,ca,b); }
+    return BuildRule(1,a,ob,ia,ib,b,b);
+}
+fn build_inputs(s: str, r: BuildRule) -> str {
+    var pos = r.ia;
+    var end = r.ib;
+    var inputs = "";
+    while (pos < end) {
+        var start = pos;
+        while (pos < end) {
+            if (build_space(code(s,pos)) == 1) { break; }
+            pos = pos + 1;
+        }
+        if (len(inputs) != 0) { inputs = cat(inputs," "); }
+        inputs = cat(inputs,slice(s,start,pos));
+        pos = build_left(s,pos,end);
+    }
+    return inputs;
+}
+fn build_digest(s: str) -> int {
+    if (len(s) != 64) { return 0; }
+    var i = 0;
+    while (i < 64) {
+        var c = code(s,i);
+        if (c < 48 || c > 102) { return 0; }
+        if (c > 57 && c < 97) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+// A command which failed or changed its inputs does not establish a fresh
+// output. Both the dependency fingerprint and output bytes must match.
+fn build_current(live: str, recorded: str, output: str, recorded_output: str) -> int {
+    if (build_digest(live) == 0 || build_digest(output) == 0) { return 0; }
+    if (build_equal(live,recorded) == 0 || build_equal(output,recorded_output) == 0) { return 0; }
+    return 1;
+}

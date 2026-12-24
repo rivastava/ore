@@ -1,0 +1,56 @@
+// X3 §34: send-full with no live receiver is Starved, not Deadlock and
+// never hangs. The receiver completed; the full buffer has no future.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var cid = ch.id;
+                    var rp = task_spawn<StA>(sid, StA(1));
+                    var rq = task_spawn<StA>(sid, StA(2));
+                    var idp = 0;
+                    var idq = 0;
+                    match (rp) {
+                        SyncOk(t) => { idp = t.id; }
+                        SyncErr(e) => { return 1; }
+                    }
+                    match (rq) {
+                        SyncOk(t) => { idq = t.id; }
+                        SyncErr(e) => { return 1; }
+                    }
+                    print(showi(sched_poll(sid, idp)));
+                    var s0 = chan_send(&ch, idp, 7);
+                    match (s0) {
+                        SyncOk(v) => { print(300); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                    var s1 = chan_send(&ch, idp, 8);
+                    match (s1) {
+                        SyncOk(v) => { print(901); return 1; }
+                        SyncErr(e) => { print(task_err_code(e)); }
+                    }
+                    print(showi(task_note_yield(idp, 2, cid)));
+                    print(showi(sched_poll(sid, idq)));
+                    print(showi(task_note_done(idq, 0)));
+                    print(showi(sched_check(sid)));
+                }
+                SyncErr(e) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e) => { print(903); return 1; }
+    }
+    return 0;
+}

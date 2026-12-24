@@ -1,0 +1,15 @@
+// atomic fence - positive: Acquire, Release, AcqRel, SeqCst allowed
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    atomic_fence(Acquire);
+    atomic_fence(Release);
+    atomic_fence(AcqRel);
+    atomic_fence(SeqCst);
+    // RMW with various orderings
+    let v1 = atomic_fetch_add(a, 5, Relaxed);
+    let v2 = atomic_fetch_or(a, 3, Acquire);
+    let v3 = atomic_fetch_add(a, 1, Release);
+    let v4 = atomic_fetch_or(a, 7, AcqRel);
+    print(v1);
+    return 0;
+}

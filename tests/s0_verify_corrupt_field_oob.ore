@@ -1,0 +1,37 @@
+#include "../stdlib/front.ore"
+#include "../stdlib/array.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+fn main() -> int {
+    // struct Point { x: int, y: int }  -> type id 5
+    var f1 = Field("y", 0, 0, 0, null);
+    var f0 = Field("x", 0, 0, 0, f1);
+    var s = StructDecl("Point", f0, null, 5, 0, null, 0, -1, 0, "Point", 0);
+    // The probe builds IR directly, so intern the synthetic struct's type
+    // identity (module-less decl id + 5) exactly as the front end would for
+    // a parsed declaration; without an interned id the verifier cannot
+    // classify the base as a struct and the field check is unreachable.
+    var point_tid = struct_type_intern(s.id + 5);
+    // function that does a load with negative byte offset -8 (S1.3: idx is a
+    // byte offset; the surviving verifier invariant rejects negative offsets).
+    // use param vreg 0 as struct base (nparams=1)
+    var b0 = IBlock(0, null, null);
+    var wc = INode(IConst(1, 0, -8), null);
+    var lc = INode(ILoad(2, 0, 1), wc);
+    // chain: wc -> lc -> ret
+    var n_ret = INode(IRet(-1), null);
+    wc.next = lc;
+    lc.next = n_ret;
+    b0.insts = wc;
+    var vty = fresh_int_slice(3);
+    var velem = fresh_int_slice(3);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(3);
+    vty[0]=point_tid; vty[1]=0; vty[2]=0; velem[0]=0; velem[1]=0; velem[2]=0; locs[0]=-100; locs[1]=-100; locs[2]=-100; slty[0]=0;
+    var f = IFn("bad_field", 200, 0, 1, 3, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    var p = IProg(f, s, null, null, "");
+    var e = verify_prog(p, null);
+    if (e > 0) { print("VERIFY-FAIL field oob correctly rejected\n"); return 0; }
+    print("FAIL: field oob not rejected\n");
+    return 1;
+}

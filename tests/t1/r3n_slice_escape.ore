@@ -1,0 +1,12 @@
+// r3n_slice_escape.ore — a Slice borrowing Vec backing storage cannot be
+// returned: the owner dies here and its storage may be reclaimed.
+#include "../../stdlib/vec.ore"
+fn bad() -> Slice<int> {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 1);
+    return vec_as_slice_int(&v);
+}
+fn main() -> int {
+    print(1);
+    return 0;
+}

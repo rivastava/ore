@@ -1,0 +1,13 @@
+struct Box<T> {
+    value: T,
+}
+
+fn read_ptr<T>(p: ptr<Box<T>>) -> T {
+    return p.value;
+}
+
+fn main() -> int {
+    var b = Box<int>(19);
+    print(read_ptr<int>(b));
+    return 0;
+}

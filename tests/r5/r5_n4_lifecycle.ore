@@ -1,0 +1,30 @@
+// R5 §7B: derivation/revocation/destruction at the authority boundary.
+// R6 ABI: six positional args; canDelegate is the 6th (X5).
+extern fn arch_svc_auth_derive(parent: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_auth_revoke(target: int) -> int;
+extern fn arch_svc_auth_destroy(target: int);
+extern fn arch_svc_auth_query(id: int, sel: int) -> int;
+extern fn arch_svc_mmio_load_auth(id: int, addr: int) -> int;
+fn main() -> int {
+    var ci = arch_svc_auth_derive(5, 3, 0x43200000, 0x43201000, 0, 0);
+    print(arch_svc_auth_query(ci, 0));
+    print(arch_svc_auth_derive(5, 3, 0x43200000, 0x43201000, 3, 0));
+    print(arch_svc_auth_derive(5, 3, 0x43100000, 0x43201000, 0, 0));
+    var pa = arch_svc_auth_derive(5, 3, 0x43200000, 0x43201000, 0, 1);
+    var ch = arch_svc_auth_derive(pa, 3, 0x43200000, 0x43201000, 0, 0);
+    print(arch_svc_auth_query(ch, 0));
+    print(arch_svc_auth_revoke(pa));
+    print(arch_svc_auth_query(pa, 0));
+    print(arch_svc_auth_query(ch, 0));
+    arch_svc_auth_destroy(pa);
+    print(arch_svc_auth_query(pa, 0));
+    print(arch_svc_auth_derive(pa, 3, 0x43200000, 0x43201000, 0, 0));
+    var d2 = arch_svc_auth_derive(5, 2, 0x43200000, 0x43201000, 0, 0);
+    print(arch_svc_auth_query(d2, 0));
+    var cj = arch_svc_auth_derive(5, 3, 0x43200000, 0x43201000, 0, 0);
+    arch_svc_auth_destroy(cj);
+    print(arch_svc_auth_query(cj, 0));
+    print(arch_svc_mmio_load_auth(cj, 0x43200000));
+    print(558);
+    return 0;
+}

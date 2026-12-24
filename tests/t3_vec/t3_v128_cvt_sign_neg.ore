@@ -1,0 +1,8 @@
+// negative: scvtf needs a SIGNED int source (u32 rejected).
+// Expected: RC!=0.
+fn main() -> int {
+    var e = new Arr(4);
+    v128_store_f32(e, v128_scvtf_f32(v128_splat_u32(7)));
+    print(e[0]);
+    return 0;
+}

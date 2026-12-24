@@ -1,0 +1,11 @@
+trait Eq<T> {
+    fn eq(a: T, b: T) -> bool;
+}
+
+fn keep<T:Eq>(a: T, b: T) -> T {
+    return a;
+}
+
+fn main() -> int {
+    return keep<bool>(true, false);
+}

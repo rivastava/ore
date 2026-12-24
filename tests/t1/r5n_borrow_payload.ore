@@ -1,0 +1,17 @@
+// r5n_borrow_payload.ore -- borrow-typed enum payloads reject (R5-M1).
+// Same invariant as r5n_borrow_field: nominal construction is opaque
+// to the loan tracker, so borrow payloads would escape unchecked.
+#include "../../stdlib/string.ore"
+
+enum HoldE {
+    H(v: &Vec<int>),
+    N(n: int)
+}
+
+fn main() -> int {
+    var vv = vec_new_int();
+    vec_push_int(&mut vv, 7);
+    let b = &vv;
+    var h = HoldE.H(b);
+    return 0;
+}

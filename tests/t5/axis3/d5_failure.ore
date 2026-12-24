@@ -1,0 +1,97 @@
+// d5_failure: frozen failure policy. Scope 1: A ok, B fails -> C
+// skipped (never runs); the scope fails explicitly. Scope 2 (separate):
+// independent D completes (isolation is by scope, per the T3
+// first-failure rule). No hidden success, no retry.
+#include "dag.ore"
+struct Nd {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var g = dag_new();
+    print(dag_add(&mut g, 0));
+    print(dag_add(&mut g, 1));
+    print(dag_add(&mut g, 3));
+    var h = dag_new();
+    print(dag_add(&mut h, 0));
+    var r1 = scope_try_new();
+    match (r1) {
+        SyncOk(s1) => {
+            var sid = s1.id;
+            if (run_ok(sid, &mut g, 0, 70) != 0) { return 1; }
+            if (run_fail(sid, &mut g, 1) != 0) { return 1; }
+            // C's predecessor failed: skipped, never admitted.
+            print(dag_st(&g, 2));
+            print(dag_enter(&mut g, 2));
+            print(dag_first_failed(&g));
+            print(dag_terminal(&g));
+            var f1 = scope_finish(&s1);
+            match (f1) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(900); return 1; }
+            }
+        }
+        SyncErr(e) => { print(901); return 1; }
+    }
+    var r2 = scope_try_new();
+    match (r2) {
+        SyncOk(s2) => {
+            var sid2 = s2.id;
+            if (run_ok(sid2, &mut h, 0, 80) != 0) { return 1; }
+            print(dag_take(&mut h, 0));
+            print(dag_terminal(&h));
+            var f2 = scope_finish(&s2);
+            match (f2) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e) => { print(903); return 1; }
+    }
+    return 0;
+}
+fn run_ok(sid: int, g: &mut Dag, li: int, v: int) -> int {
+    var rr = task_spawn<Nd>(sid, Nd(li));
+    match (rr) {
+        SyncOk(t) => {
+            var id = t.id;
+            print(showi(exec_poll(sid, id)));
+            print(dag_enter(&mut *g, li));
+            print(dag_complete(&mut *g, li, v));
+            print(showi(task_note_done(id, 0)));
+            var rj = task_join<Nd>(&t);
+            match (rj) {
+                SyncOk(x) => { print(x); }
+                SyncErr(e) => { print(910); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(911); return 1; }
+    }
+    return 1;
+}
+fn run_fail(sid: int, g: &mut Dag, li: int) -> int {
+    var rr = task_spawn<Nd>(sid, Nd(li));
+    match (rr) {
+        SyncOk(t) => {
+            var id = t.id;
+            print(showi(exec_poll(sid, id)));
+            print(dag_enter(&mut *g, li));
+            print(dag_fail(&mut *g, li));
+            print(showi(task_note_done(id, 1)));
+            var rj = task_join<Nd>(&t);
+            match (rj) {
+                SyncOk(x) => { print(x); }
+                SyncErr(e) => { print(912); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(913); return 1; }
+    }
+    return 1;
+}

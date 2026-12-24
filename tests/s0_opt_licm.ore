@@ -1,0 +1,77 @@
+// s0_opt_licm.ore — optimizer adversarial: loop-invariant code motion.
+// Tickle: pure k*7 hoisted to preheader; div/mod must NOT be hoisted;
+// invariant chain (a = k*2; b = a+1) must hoist in fixpoint;
+// zero-trip loop with invariant div must not trap in preheader.
+
+fn work(k: int, n: int) -> int {
+    var i = 0;
+    var s = 0;
+    while (i < n) {
+        var t = k * 7;
+        s = s + t + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn chain(k: int, n: int) -> int {
+    var i = 0;
+    var s = 0;
+    while (i < n) {
+        var a = k * 2;
+        var b = a + 1;
+        var c = b * 3;
+        s = s + c;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn not_hoist_div(k: int, n: int) -> int {
+    var i = 0;
+    var s = 0;
+    while (i < n) {
+        var t = 10 / k;
+        s = s + t;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn zero_trip(k: int) -> int {
+    var i = 0;
+    var s = 0;
+    while (i < 0) {
+        var t = 10 / k;
+        s = s + t;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() -> int {
+    print(work(3, 100));
+    print(work(2, 5));
+    print(chain(4, 20));
+    print(not_hoist_div(2, 10));
+    print(zero_trip(0));
+    // invariant should be same as manually hoisted form
+    var k = 5;
+    var n = 7;
+    var s1 = 0;
+    var i = 0;
+    while (i < n) {
+        s1 = s1 + k * 7;
+        i = i + 1;
+    }
+    var t = k * 7;
+    var s2 = 0;
+    i = 0;
+    while (i < n) {
+        s2 = s2 + t;
+        i = i + 1;
+    }
+    print(s1);
+    print(s2);
+    return 0;
+}

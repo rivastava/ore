@@ -1,0 +1,8 @@
+// atomic unsupported width - negative: Atomic<Big> width 24
+struct Big { a: int, b: int, c: int }
+fn main() -> int {
+    let a: Atomic<Big> = atomic_new(Big(0, 0, 0));
+    let v = atomic_load(a, Relaxed);
+    print(0);
+    return 0;
+}

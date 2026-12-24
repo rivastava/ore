@@ -1,0 +1,21 @@
+fn main() -> int {
+  var a: u32 = 4294967295 as u32;
+  var b: u32 = 1 as u32;
+  var c: u32 = a + b;
+  print(c as int);
+  // u32 wrap: 0xFFFFFFFF +1 =0
+  if (c as int == 0) { print(1); } else { print(0); }
+  var d: i32 = -1 as i32;
+  var e: i32 = 1 as i32;
+  var f: i32 = d + e;
+  print(f as int);
+  if (f as int == 0) { print(1); } else { print(0); }
+  // distinct bit patterns: u32 2147483648 vs i32 -2147483648 same bits different types
+  var g: u32 = 2147483648 as u32;
+  var h: i32 = -2147483648 as i32;
+  print(g as int);
+  print(h as int);
+  if (g as int == 2147483648) { print(1); } else { print(0); }
+  if (h as int == -2147483648) { print(1); } else { print(0); }
+  return 0;
+}

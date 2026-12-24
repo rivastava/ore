@@ -1,0 +1,4 @@
+fn main() -> int {
+    var pair: (int, bool) = (7, true);
+    return pair.2;
+}

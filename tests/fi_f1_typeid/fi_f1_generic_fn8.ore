@@ -1,0 +1,34 @@
+// fi_f1_generic_fn8.ore — FI-REQ-004: distinct nominal specializations
+// drive distinct function monomorphizations. pick<Box<Qi>> must emit one
+// _pick__ symbol per distinct argument (8 total). Expected output: 28.
+
+struct Box<T> {
+    value: T,
+}
+
+struct Q0 { v: int }
+struct Q1 { v: int }
+struct Q2 { v: int }
+struct Q3 { v: int }
+struct Q4 { v: int }
+struct Q5 { v: int }
+struct Q6 { v: int }
+struct Q7 { v: int }
+
+fn pick<T>(x: T) -> T {
+    return x;
+}
+
+fn main() -> int {
+    var total = 0;
+    total = total + pick<Box<Q0>>(Box<Q0>(Q0(0))).value.v;
+    total = total + pick<Box<Q1>>(Box<Q1>(Q1(1))).value.v;
+    total = total + pick<Box<Q2>>(Box<Q2>(Q2(2))).value.v;
+    total = total + pick<Box<Q3>>(Box<Q3>(Q3(3))).value.v;
+    total = total + pick<Box<Q4>>(Box<Q4>(Q4(4))).value.v;
+    total = total + pick<Box<Q5>>(Box<Q5>(Q5(5))).value.v;
+    total = total + pick<Box<Q6>>(Box<Q6>(Q6(6))).value.v;
+    total = total + pick<Box<Q7>>(Box<Q7>(Q7(7))).value.v;
+    print(total);
+    return 0;
+}

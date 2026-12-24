@@ -1,0 +1,50 @@
+// i3_crash_b.ore — I3 crash-matrix process B: fresh-process reopen,
+// recover, integrity_check, adjudication readout. No shared memory with
+// process A; the engine recovers from its own persisted representation.
+// Args: dbpath walpath.
+// Output: fixed-shape marker block the harness adjudicates.
+#include "../../stdlib/store.ore"
+
+extern fn ore_arg(i: int) -> str;
+
+fn die(msg: str) -> int {
+    print(msg);
+    exit(1);
+    return 1;
+}
+
+fn main() -> int {
+    var dbp = "build/t2/crash.db";
+    var wlp = "build/t2/crash.wal";
+    var db = sto_db_file(dbp, wlp);
+    var o = sto_open(&mut db);
+    var applied = -1;
+    match (o) {
+        StOk(a) => { applied = a; }
+        StErr(e) => { return die("FAIL bopen"); }
+    }
+    var ig = sto_integrity(&mut db);
+    var icode = -1;
+    match (ig) {
+        StOk(p) => { icode = p; }
+        StErr(e2) => { return die("FAIL binteg"); }
+    }
+    print("B-APPLIED");
+    print(applied);
+    print("B-COUNT");
+    print(db.page_count);
+    print("B-FIND");
+    var k = 1;
+    while (k <= 7) {
+        var f = sto_btree_find(&mut db, k);
+        match (f) {
+            StOk(v) => { print(v); }
+            StErr(e3) => { print(-1); }
+        }
+        k = k + 1;
+    }
+    print("B-INTEG");
+    print(icode);
+    print("B-DONE");
+    return 0;
+}

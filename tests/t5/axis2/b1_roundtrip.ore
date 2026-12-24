@@ -1,0 +1,46 @@
+// b1_roundtrip: ORE encode -> ORE decode -> identical, across shapes:
+// empty, 1-byte, text, binary ramp (NUL/FF/high), 10KB multi-block.
+#include "../../../stdlib/vec.ore"
+#include "codec.ore"
+fn check(data: &mut ByteBuf, bound: int) -> int {
+    var n = bytebuf_len(&*data);
+    var enc = bytebuf_new();
+    var re = gz_encode(bytebuf_as_slice(&*data), n, &mut enc);
+    if (re != 1) { print(900); return 1; }
+    print(bytebuf_len(&enc));
+    var dec = bytebuf_new();
+    var rd = gz_decode_all(bytebuf_as_slice(&enc), bytebuf_len(&enc), bound, &mut dec);
+    if (rd != 1) { print(901); return 1; }
+    if (bytebuf_len(&dec) != n) { print(902); return 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (bytebuf_get(&dec, i) != bytebuf_get(&*data, i)) { bad = 1; }
+        i = i + 1;
+    }
+    print(bad);
+    return 0;
+}
+fn main() -> int {
+    var e0 = bytebuf_new();
+    check(&mut e0, 1000);
+    var e1 = bytebuf_from_str("A");
+    check(&mut e1, 1000);
+    var e2 = bytebuf_from_str("hello world hello world, codec round-trip 1234567890!?");
+    check(&mut e2, 100000);
+    var e3 = bytebuf_new();
+    var i = 0;
+    while (i < 1024) {
+        bytebuf_push(&mut e3, (i * 37) & 255);
+        i = i + 1;
+    }
+    check(&mut e3, 100000);
+    var e4 = bytebuf_new();
+    var j = 0;
+    while (j < 10000) {
+        bytebuf_push(&mut e4, (j * 13 + 7) & 255);
+        j = j + 1;
+    }
+    check(&mut e4, 100000);
+    return 0;
+}

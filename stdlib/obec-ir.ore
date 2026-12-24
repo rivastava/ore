@@ -3,10 +3,11 @@
 // parse -> lower (AST->IR) -> verify -> IR stack codegen -> .s
 // Usage: obec-ir <file.ore> [--dump-ir|--check]
 //   --dump-ir: print the lowered IR instead of assembly.
+//   --verify-only: verify and identify this exact input path, without running it.
 //   --check:   run the IR semantic interpreter (interp.ore) on the lowered
 //              program and print the captured output; exit 0 on success,
 //              1 on trap/timeout/extern.
-#include "backend.ore"
+#include "backend_ir.ore"
 #include "ir.ore"
 #include "lower.ore"
 #include "opt.ore"
@@ -14,9 +15,14 @@
 #include "interp.ore"
 #include "regalloc.ore"
 #include "backend_reg.ore"
+#include "module.ore"
 extern fn ore_argc() -> int;
 extern fn ore_arg(i: int) -> str;
-extern fn ore_read_file(path: str) -> str;
+// capacity repair: success-path allocator census (rt.ore owner;
+// hosted no-op stub). Called once after the artifact, under --heap-census
+// only; default output is byte-identical without the flag.
+extern fn heap_census_print() -> int;
+// vfs.ore arrives via module.ore (single inclusion per binary).
 
 // directory prefix (up to and including the last '/') of a path, or "" if none
 fn dir_prefix(path: str) -> str {
@@ -36,56 +42,257 @@ fn dir_prefix(path: str) -> str {
 
 // Expand #include "path" lines by splicing the included file's text.
 // Recurses. Each included file is resolved relative to the including file's
-// directory (base), and its own includes resolve relative to ITS directory.
-fn expand_includes(src: str, base: str, depth: int) -> str {
+// directory, then the current directory. The no-include path returns the
+// original string directly; the old line-at-a-time cat loop copied the whole
+// accumulated source for every line and made large self-host inputs
+// quadratically expensive.
+//
+// F1-O3: idempotent textual inclusion. Diamond includes (two units sharing
+// one dependency) used to splice the same file twice, producing
+// duplicate-type parse errors for byte-identical definitions. Each
+// successfully resolved file expands once per compilation (keyed by
+// normalized resolved path); re-inclusion splices nothing. Failed
+// resolutions keep legacy behavior (the line passes through).
+// Expose the compiler's actual resolved dependency paths; no second include parser.
+static g_build_inputs: int = 0;
+static g_build_input_error: int = 0;
+fn emit_build_input(path: str) {
+    var i = 0;
+    while (i < len(path)) {
+        var c = code(path,i);
+        if (c < 32 || c == 127) { g_build_input_error = 1; return; }
+        i = i+1;
+    }
+    if (len(path)==0 || strcmp(path,"ORE-INPUTS-END")==0 || strcmp(path,"ORE-INPUTS-1")==0) {
+        g_build_input_error=1; return;
+    }
+    print(path);
+}
+static g_inc_head: ptr<TextChunk> = null;
+// include-expansion budgets (loud failure, never silent).
+// g_inc_depth_hit: depth>=8 hit with includes still present (would
+// otherwise splice unexpanded text and die with a confusing parse error).
+// g_inc_sandbox_hit: a resolved include escaping the CWD-relative tree
+// (absolute path, or normalizing to a leading `..`). In-tree `..` that
+// normalizes back inside (tests/cases/../../stdlib/...) stays legal.
+static g_inc_depth_hit: int = 0;
+static g_inc_sandbox_hit: int = 0;
+
+// Drop the last '/'-separated segment of p ("" if none).
+fn path_pop(p: str) -> str {
+    var last = -1;
+    var k = 0;
+    while (k < len(p)) {
+        if (code(p, k) == 47) { last = k; }
+        k = k + 1;
+    }
+    if (last < 0) { return ""; }
+    return slice(p, 0, last);
+}
+
+// Collapse "./", duplicate slashes, and resolvable "a/../" segments.
+// Purely textual; distinct files never map to one key (worst case is a
+// missed dedup, i.e. today's behavior).
+fn path_normalize(path: str) -> str {
+    var absolute = 0;
+    if (len(path) > 0 && code(path, 0) == 47) { absolute = 1; }
     var out = "";
     var i = 0;
+    var n = len(path);
+    while (i <= n) {
+        var j = i;
+        while (j < n && code(path, j) != 47) { j = j + 1; }
+        var seg = slice(path, i, j);
+        if (len(seg) > 0 && strcmp(seg, ".") != 0 && strcmp(seg, "..") != 0) {
+            if (len(out) > 0) { out = cat(out, "/"); }
+            out = cat(out, seg);
+        } else if (strcmp(seg, "..") == 0 && len(seg) > 0) {
+            if (len(out) == 0) {
+                out = "..";
+            } else {
+                var tail = out;
+                var tl = len(tail);
+                var isdots = 1;
+                var q = 0;
+                while (q < tl) {
+                    if (code(tail, q) != 46 && code(tail, q) != 47) { isdots = 0; }
+                    q = q + 1;
+                }
+                if (isdots == 1) {
+                    out = cat(out, "/..");
+                } else {
+                    out = path_pop(out);
+                }
+            }
+        }
+        i = j + 1;
+    }
+    if (absolute == 1) { out = cat("/", out); }
+    return out;
+}
+
+fn inc_visited_has(key: str) -> int {
+    var cur = g_inc_head;
+    while (cur != null) {
+        if (strcmp(cur.text, key) == 0) { return 1; }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn inc_visited_add(key: str) {
+    g_inc_head = TextChunk(key, g_inc_head);
+}
+fn include_prefix_at(src: str, s: int, e: int) -> int {
+    if (s + 9 > e) { return 0; }
+    var needle = "#include ";
+    var i = 0;
+    while (i < 9) {
+        if (code(src, s + i) != code(needle, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn has_include_line(src: str) -> int {
     var n = len(src);
     var line_start = 0;
     while (line_start < n) {
         var line_end = line_start;
         while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
+        if (include_prefix_at(src, line_start, line_end) == 1) { return 1; }
+        line_start = line_end + 1;
+    }
+    return 0;
+}
+fn expand_includes(src: str, base: str, depth: int, outbase: int, curfid: int) -> str {
+    if (len(src) == 0 || has_include_line(src) == 0) { return src; }
+    if (depth >= 8) {
+        // depth overflow is a loud budget reject, recorded for
+        // main to fail closed. Never splice unexpanded text silently.
+        g_inc_depth_hit = 1;
+        return src;
+    }
+    var acc = new_text_list();
+    var n = len(src);
+    var line_start = 0;
+    // Expanded-text line of the next emitted line, 1-based. Include splices
+    // record (line, file) segments so diagnostics map back to real files.
+    var outline = outbase;
+    // Source line within THIS invocation's src (the directive's own line).
+    // After a splice, the including file resumes at srcline + 1.
+    var srcline = 0;
+    while (line_start < n) {
+        srcline = srcline + 1;
+        var line_end = line_start;
+        while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
         var is_inc = 0;
-        if (line_start + 9 <= line_end) {
-            var s1 = slice(src, line_start, line_start + 9);
-            if (strcmp(s1, "#include ") == 0) {
-                var ci = line_start + 9;
-                if (ci < line_end && code(src, ci) == 34) {
-                    var ce = ci + 1;
-                    while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+        if (include_prefix_at(src, line_start, line_end) == 1) {
+            var ci = line_start + 9;
+            if (ci < line_end && code(src, ci) == 34) {
+                var ce = ci + 1;
+                while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+                if (ce < line_end) {
                     var path = slice(src, ci + 1, ce);
                     var full = cat(base, path);
-                    var inc = ore_read_file(full);
-                    if (depth < 8 && len(inc) > 0) {
-                        var exp = expand_includes(inc, dir_prefix(full), depth + 1);
-                        if (len(out) > 0) { out = cat(out, "\n"); }
-                        out = cat(out, exp);
-                        is_inc = 1;
+                    // The nested include base must be the directory of the
+                    // file that actually resolved. When the dir-relative
+                    // path is absent and the bare path is used, the base is
+                    // that path's directory; else a nested include inside
+                    // the resolved file would be emitted as literal text.
+                    var use = full;
+                    var inc = "";
+                    var incr = vfs_read_text(full, cap_root(2));
+                    match (incr) {
+                        Ok(s) => { inc = s; }
+                        Err(e) => {
+                            if (strcmp(base, "") != 0) {
+                                var incr2 = vfs_read_text(path, cap_root(2));
+                                match (incr2) {
+                                    Ok(s2) => { inc = s2; use = path; }
+                                    Err(e2) => {}
+                                }
+                            }
+                        }
+                    }
+                    if (len(inc) > 0) {
+                        // F1-O3 idempotent inclusion: expand each resolved
+                        // file once; later inclusions splice nothing.
+                        var nkey = path_normalize(use);
+                        // sandbox: relative includes that escape the
+                        // CWD-relative tree (normalizing to a leading `..`)
+                        // fail closed (flagged for main; the content is NOT
+                        // spliced). Absolute paths are explicit user intent
+                        // (ore.sh itself invokes the seed with absolute
+                        // paths, so every nested base is absolute) and stay
+                        // allowed; in-tree `..` that normalizes back inside
+                        // (tests/cases/../../stdlib/...) stays legal. What is
+                        // rejected is ambiguous escape: `..` that leaves the
+                        // tree, which would resolve differently per CWD and
+                        // break hermetic construction identity.
+                        var sandbox_ok = 1;
+                        if (len(nkey) > 2 && code(nkey, 0) == 46 && code(nkey, 1) == 46 && code(nkey, 2) == 47) {
+                            sandbox_ok = 0;
+                        } else {
+                            if (len(nkey) == 2 && code(nkey, 0) == 46 && code(nkey, 1) == 46) {
+                                sandbox_ok = 0;
+                            }
+                        }
+                        if (sandbox_ok == 0) {
+                            g_inc_sandbox_hit = 1;
+                            is_inc = 1;
+                        } else {
+                            if (inc_visited_has(nkey) == 1) {
+                                // a dup-dropped include splices
+                                // nothing, but the including file still
+                                // resumes after its directive line; record
+                                // the resume or later lines map early.
+                                span_seg_add(outline, curfid, srcline + 1);
+                                is_inc = 1;
+                            } else {
+                            if (g_build_inputs == 1) { emit_build_input(use); }
+                            inc_visited_add(nkey);
+                            var fid = span_file_add(use);
+                            span_seg_add(outline, fid, 1);
+                            var chunk = expand_includes(inc, dir_prefix(use), depth + 1, outline, fid);
+                            outline = outline + span_count_lines(chunk) + 1;
+                            // Back in the including file after the splice:
+                            // it resumes after its directive line.
+                            span_seg_add(outline, curfid, srcline + 1);
+                            acc = text_list_add(acc, chunk);
+                            is_inc = 1;
+                            }
+                        }
                     }
                 }
             }
         }
         if (is_inc == 0) {
-            var ln = slice(src, line_start, line_end);
-            if (len(out) > 0) { out = cat(out, "\n"); }
-            out = cat(out, ln);
+            acc = text_list_add(acc, slice(src, line_start, line_end));
+            outline = outline + 1;
         }
         line_start = line_end + 1;
     }
-    return out;
+    return text_list_finish(acc);
 }
 
 fn main() -> int {
     var argc = ore_argc();
     if (argc < 2) {
-        print("usage: obec-ir <file.ore> [--dump-ir|--check|--noopt]\n");
+        print("usage: obec-ir <file.ore> [--dump-ir|--verify-only|--check|--noopt]\n");
         return 1;
     }
     var dump_ir = 0;
     var check = 0;
+    var verify_only = 0;
     var noopt = 0;
     var backend_reg = 0;
     var dump_locs = 0;
+    var dump_spans = 0;
+    var lib = 0;
+    var heap_census = 0;
+    var dump_perf = 0;
+    var opt_tier_arg = 0;
+    var opt_tier_seen = 0;
     var path = ore_arg(1);
     var i = 1;
     while (i < argc) {
@@ -95,55 +302,209 @@ fn main() -> int {
                 if (strcmp(ore_arg(i + 1), "reg") == 0) { backend_reg = 1; }
                 i = i + 1;
             }
+        } else if (strcmp(a, "-o") == 0) {
+            i = i + 1;
         } else if (code(a, 0) != 45) {
             path = a;
         }
+        if (strcmp(a, "--build-inputs") == 0) { g_build_inputs = 1; }
         if (strcmp(a, "--dump-ir") == 0) { dump_ir = 1; }
+        if (strcmp(a, "--verify-only") == 0) { verify_only = 1; }
         if (strcmp(a, "--check") == 0) { check = 1; }
         if (strcmp(a, "--noopt") == 0) { noopt = 1; }
+        // freestanding target mode. Float print is rejected
+        // loudly there (no float runtime); hosted output is unchanged.
+        if (strcmp(a, "--freestanding") == 0) { g_freestanding = 1; }
+        // Test-only S2 ablation opt-in (see front.ore g_s2_ablate_ok):
+        // production compilation ignores source-comment directives.
+        if (strcmp(a, "--allow-s2-disable") == 0) { s2_ablate_allow(); }
+        // FI-REQ-022-B ablation opt-in (test-only): permits unchecked thin
+        // indexing so the ablation can prove the rule is load-bearing.
+        if (strcmp(a, "--allow-022-unsafe") == 0) { b_022b_allow(); }
+        // opt-in strict rejection of unchecked thin indexing.
+        if (strcmp(a, "--deny-unchecked-index") == 0) { b_022b_deny_enable(); }
         if (strcmp(a, "--dump-locs") == 0) { dump_locs = 1; }
+        if (strcmp(a, "--dump-spans") == 0) { dump_spans = 1; }
+        if (strcmp(a, "--heap-census") == 0) { heap_census = 1; }
+        if (strcmp(a, "--dump-perf") == 0) { dump_perf = 1; }
+        if (len(a) >= 11) {
+            if (strcmp(slice(a, 0, 11), "--opt-skip=") == 0) {
+                var rest = slice(a, 11, len(a));
+                var cur = "";
+                var si = 0;
+                while (si < len(rest)) {
+                    if (code(rest, si) == 44) {
+                        opt_diag_set_skip(cur);
+                        cur = "";
+                    } else {
+                        cur = cat(cur, slice(rest, si, si + 1));
+                    }
+                    si = si + 1;
+                }
+                opt_diag_set_skip(cur);
+            }
+        }
+        // OPT-08 ceiling opt-in (--opt-enable=layout). Unknown names are
+        // ignored, mirroring --opt-skip= handling above.
+        if (len(a) >= 13) {
+            if (strcmp(slice(a, 0, 13), "--opt-enable=") == 0) {
+                var erest = slice(a, 13, len(a));
+                var ecur = "";
+                var ei = 0;
+                while (ei < len(erest)) {
+                    if (code(erest, ei) == 44) {
+                        opt_diag_set_enable(ecur);
+                        ecur = "";
+                    } else {
+                        ecur = cat(ecur, slice(erest, ei, ei + 1));
+                    }
+                    ei = ei + 1;
+                }
+                opt_diag_set_enable(ecur);
+            }
+        }
+        if (strcmp(a, "--opt-tier=t0") == 0) { opt_tier_arg = 1; opt_tier_seen = 1; }
+        else if (strcmp(a, "--opt-tier=t2") == 0) { opt_tier_arg = 2; opt_tier_seen = 1; }
+        else if (strcmp(a, "--opt-tier=legacy") == 0) { opt_tier_arg = 0; opt_tier_seen = 1; }
+        else if (len(a) >= 11) {
+            // NOTE: no && here — ORE && is eager, so slice must be
+            // guarded by a nested if (short args would abort).
+            if (strcmp(slice(a, 0, 11), "--opt-tier=") == 0) {
+                // Fail closed on EVERY unknown tier spelling. (Repeated
+                // valid spellings are last-wins, standard CLI behavior;
+                // only unknown spellings reject.)
+                diag("OPT-TIER-INVALID: ");
+                diag(a);
+                diag("\n");
+                return 1;
+            }
+        }
+        if (strcmp(a, "--lib") == 0) { lib = 1; }
+        if (strcmp(a, "--no-start") == 0) { lib = 1; }
         i = i + 1;
     }
-    var src = ore_read_file(path);
-    var expanded = expand_includes(src, dir_prefix(path), 0);
-    var n = 400000;
-    var kinds = new Arr(n);
-    var starts = new Arr(n);
-    var ends = new Arr(n);
-    var ntoks = lex_all(expanded, kinds, starts, ends, n);
+    var ocap: Cap = cap_root(2);
+    var src = vfs_read_text_or_die(path, ocap, "obec-ir: cannot read input");
+    // token-bomb budget (8 MiB input; largest corpus file is
+    // <1 MiB). Unbounded inputs would OOM the lexer/parser with no
+    // diagnostic; reject loudly with the exact bound.
+    if (len(src) > 8388608) {
+        diag("INPUT-TOO-LARGE: input exceeds 8388608 bytes; split the input\n");
+        return 1;
+    }
+    // The target description must be self-consistent before any compilation:
+    // a corrupted target fact fails loudly here, never as a silent
+    // miscompile downstream.
+    if (target_validate() != 0) {
+        diag("TARGET-INVALID: target_aarch64.ore self-check failed\n");
+        return 1;
+    }
+    var modules = resolve_modules(src, path);
+    if (len(modules.err) > 0) {
+        diag("MODULE-FAIL: ");
+        diag(modules.err);
+        diag("\n");
+        return 1;
+    }
+    g_inc_head = null;
+    g_inc_depth_hit = 0;
+    g_inc_sandbox_hit = 0;
+    // Source-provenance tables for the DEV-11 span spine (reset per compile;
+    // deterministic: insertion order is expansion order).
+    span_files_reset();
+    span_segs_reset();
+    span_mods_reset();
+    var rootfid = span_file_add(path);
+    span_seg_add(1, rootfid, 1);
+    if (g_build_inputs == 1) {
+        print("ORE-INPUTS-1"); emit_build_input(path);
+        var dep = g_module_records;
+        while (dep != null) { if (strcmp(dep.path,path)!=0) {emit_build_input(dep.path);} dep=dep.next; }
+    }
+    var expanded = expand_includes(modules.text, dir_prefix(path), 0, 1, rootfid);
+    // expanded-text budget (64 MiB): include multiplication can
+    // blow a small root into gigabytes; reject loudly with the exact bound.
+    if (len(expanded) > 67108864) {
+        diag("INPUT-TOO-LARGE: expanded source exceeds 67108864 bytes (include bomb?); split the input\n");
+        return 1;
+    }
+    // depth overflow and sandbox escapes fail closed here with
+    // named diagnostics (never as confusing downstream parse errors).
+    if (g_inc_depth_hit == 1) {
+        diag("INCLUDE-DEPTH-EXCEEDED: nesting exceeds 8 levels; flatten the include graph\n");
+        return 1;
+    }
+    if (g_inc_sandbox_hit == 1) {
+        diag("INCLUDE-ESCAPES-SANDBOX: an include resolves outside the CWD-relative tree (absolute path or leading `..`); keep includes in-tree\n");
+        return 1;
+    }
+    if (g_build_inputs == 1) {
+        if (g_build_input_error != 0) { diag("unsupported byte in dependency pathname\n"); return 1; }
+        print("ORE-INPUTS-END"); return 0;
+    }
+    var n = len(expanded) + 2;
+    var kinds = fresh_int_slice(n);
+    var starts = fresh_int_slice(n);
+    var ends = fresh_int_slice(n);
+    var ntoks = lex_all(expanded, kinds, starts, ends);
     if (ntoks < 0) {
         diag("LEX FAILED\n");
         return 1;
     }
-    var p = Parser(expanded, kinds, starts, ends, ntoks, 0, 0);
+    var p = Parser(expanded, kinds, starts, ends, ntoks, 0, 0, 0);
     var prog = parse_program(p);
     // FZ-FRONT-016: parse errors must fail the build (diagnostics already
     // went to stderr); never emit asm from a program that did not parse.
-    if (p.nerr > 0) {
+    if (g_parse_nerr > 0) {
         diag("PARSE FAILED\n");
+        return 1;
+    }
+    // `prog` is already the parsed form of `expanded`; check it directly so
+    // the in-machine compiler does not retain a second 901 KB AST/token set.
+    var type_ok = check_prog(expanded, prog, 0);
+    if (type_ok != 0) {
+        diag("TYPE CHECK FAILED\n");
         return 1;
     }
     var ip = lower_prog(prog);
     if (len(ip.err) > 0) {
-        print("LOWER-FAIL: ");
-        print(ip.err);
-        print("\n");
+        diag("LOWER-FAIL: ");
+        diag(ip.err);
+        diag("\n");
         return 1;
     }
     if (noopt == 0) {
+        // T2 trust tiers (frozen entry section 3): default legacy (0)
+        // preserves inherited behavior byte-for-byte; --opt-tier=t0
+        // selects the restricted deterministic subset. Set once here;
+        // opt_prog reads it (no signature change: s0_ablate_opt.sh
+        // calls opt_prog(p, null) positionally).
+        opt_set_tier(opt_tier_arg);
         ip = opt_prog(ip, prog.fns);
+        if (dump_perf == 1) { opt_perf_dump(); }
     }
     // FZ-IR-009: verification runs BEFORE --dump-ir so the dump can never
     // bypass the verifier (the dumped IR is guaranteed verified).
     var errs = verify_prog(ip, prog.fns);
     if (errs > 0) {
-        print("IR VERIFY FAILED: ");
-        print(itoa(errs));
-        print(" errors\n");
+        diag("IR VERIFY FAILED: ");
+        diag(itoa(errs));
+        diag(" errors\n");
         return 1;
+    }
+    if (verify_only == 1) {
+        // Reached only after parse, type, lower, optimize, and verify.
+        print(cat("ORE-IR-VERIFIED ",path));
+        return 0;
     }
     if (dump_ir == 1) {
         print(dump_prog(ip));
+        return 0;
+    }
+    // DEV-11 span snapshot: lowered function spans + inst census. The T1
+    // snapshot gate goldens this output.
+    if (dump_spans == 1) {
+        print(dump_span_snapshot(ip));
         return 0;
     }
     if (dump_locs == 1) {
@@ -172,14 +533,30 @@ fn main() -> int {
     }
     var asm = "";
     if (backend_reg == 1) {
-        asm = reg_emit_prog(ip, prog.fns);
+        asm = reg_emit_prog(ip, prog.fns, lib);
         if (len(asm) == 0) {
-            print("RA-INTERNAL\n");
+            diag("RA-INTERNAL\n");
             return 1;
         }
     } else {
-        asm = k_emit_prog(ip, prog.fns);
+        if (prog_has_atomic(ip) == 1) {
+            diag("stack backend does not support atomic/fence nodes (use the reg backend)\n");
+            return 1;
+        }
+        // the stack backend silently drops V-nodes
+        // (no lowering arms; tag-99 fallthrough emits nothing). Fail closed
+        // exactly like the atomic guard above.
+        if (prog_has_vec(ip) == 1) {
+            diag("stack backend does not support vector nodes (use the reg backend)\n");
+            return 1;
+        }
+        asm = k_emit_prog(ip, prog.fns, lib);
     }
     print(asm);
+    // allocator high-water observability. The artifact prefix above
+    // is complete before this line; the marker line is stripped by the
+    // machine loop before byte comparison and checked against the frozen
+    // 80% headroom criterion. Never affects default output.
+    if (heap_census == 1) { heap_census_print(); }
     return 0;
 }

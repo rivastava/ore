@@ -1,0 +1,16 @@
+// r3n_arena_escape.ore — a region-backed Vec cannot escape through
+// return (structural R2 confinement: the construction call's region
+// origin rejects, no Vec-specific rule).
+#include "../../stdlib/vec.ore"
+fn bad() -> Vec<int> {
+    region arena {
+        var v = vec_new_int_in(arena, 4);
+        vec_push_int(&mut v, 1);
+        return v;
+    }
+    return vec_new_int();
+}
+fn main() -> int {
+    print(1);
+    return 0;
+}

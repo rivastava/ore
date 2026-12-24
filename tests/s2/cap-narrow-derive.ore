@@ -1,0 +1,12 @@
+// cap-narrow-derive: child rights <= parent, range contained
+fn main() -> int {
+    let p: Cap = cap_create(3, 0x4000, 0x5000);
+    let c: Cap = cap_derive(p, 2, 0x4200, 0x4800);
+    unsafe(c) {
+        let x = volatile_load(c, 0x4200);
+        print(x);
+    }
+    destroy(c);
+    destroy(p);
+    return 0;
+}

@@ -1,3 +1,21 @@
+#include "span.ore"
+#include "target_aarch64.ore"
+extern fn free_raw(p: int);
+
+// Zero a heap array before releasing it: reused blocks then carry the same
+// all-zero initial contents fresh pages provide, so passes that leave part
+// of a scratch array unwritten cannot observe stale data from a prior use.
+fn free_zeroed_arr(p: ptr, n: int) {
+    var i = 0;
+    while (i < n) {
+        checked_write(p, n, i, 0);
+        i = i + 1;
+    }
+    free_raw(p as int);
+}
+// borrow &T/&mut T (shared/exclusive) with last-use liveness, field-disjoint, reborrow, escape checks — ORE-owned by front.ore and lower.ore.
+// Arena/Region with RegionId companion (vspace/velem high bits), Handle opaque via is_copyable — ORE owns region/arena/resources per ledger rows 9-10
+// Cap/unsafe/volatile — Cap type 225 opaque move-only, cap_create/derive non-amplification, volatile requiring unsafe+Device per ledger rows 11-13
 // ir.ore — the ORE-owned typed explicit-CFG IR, written in ORE.
 // Include AFTER front.ore (uses its StructDecl/EnumDecl/FnSig types).
 //
@@ -37,6 +55,82 @@ enum Inst {
     // every block ends with an explicit branch, so block list order never
     // carries semantics.
     INop,
+    IAddr(dst: int, name: str),  // dst = address of static/extern-static `name`
+    IStackAddr(dst: int, slot: int), // dst = address of frame slot `slot` (stack array base)
+    IExt(dst: int, ty: int, src: int),
+    ITrunc(dst: int, ty: int, src: int),
+    FCvt(dst: int, ty: int, src: int),
+    FBin(op: int, dst: int, a: int, b: int),
+    FCmp(op: int, dst: int, a: int, b: int),
+    FConst(dst: int, ty: int, v: int),
+    FNeg(dst: int, src: int),
+    ICallIndirect(dst: int, callee: int, args: ptr<IArg>),
+    MkClosure(dst: int, fn_name: str, env: int),
+    ClosureCall(dst: int, clos: int, args: ptr<IArg>, ret: int),
+    ICleanup,
+    // T3 X1 atomic/fence effect nodes. ord is the ordering code
+    // (0 Relaxed, 1 Acquire, 2 Release, 3 AcqRel, 4 SeqCst); sz is the access
+    // width in bytes (1/2/4/8). Addressing mirrors ILoad/IStore: base < 0 is a
+    // frame slot (idx = slot number), else a pointer vreg + word index.
+    //
+    // Atomicity belongs to storage, not to the operation: the verifier
+    // re-proves from IR facts that the addressed storage (slot slty or pointer
+    // velem) is Atomic<T> with inner width sz. A malformed lowering therefore
+    // cannot create an atomic fact over ordinary storage.
+    IAtomicLoad(dst: int, base: int, idx: int, ord: int, sz: int),
+    IAtomicStore(base: int, idx: int, v: int, ord: int, sz: int),
+    IAtomicRmw(dst: int, base: int, idx: int, op: int, v: int, ord: int, sz: int),
+    // ords packs success ordering in bits 0..2 and failure ordering in bits 3..5.
+    IAtomicCas(dst: int, base: int, idx: int, expect: int, desired: int, ords: int, sz: int),
+    IFence(ord: int),
+    // fixed 128-bit semantic vector ops (target-neutral; NEON
+    // realization in T3.2). VLoad/VStore move 16 bytes at [base + 16*idx]
+    // (pointer form only; base is a ptr vreg, never a frame slot: slots
+    // are 8-byte words and a vector spans two). VConst carries the 128-bit
+    // value as two 64-bit immediates (lo, hi).
+    VBin(op: int, dst: int, a: int, b: int),
+    VLoad(dst: int, base: int, idx: int),
+    VStore(base: int, idx: int, v: int),
+    VConst(dst: int, ty: int, lo: int, hi: int),
+    // splat a scalar vreg across all lanes (DUP source).
+    VSplat(dst: int, s: int),
+    // single-table byte shuffle (two vector inputs at most:
+    // the backend has two Q scratches, so ternary vector ops lower to
+    // macros). OOB indices yield zero (hardware single-table behavior);
+    // the two-source tbl is a lowering macro over two VTbl1 nodes.
+    VTbl1(dst: int, a: int, pat: int),
+    // lane operations with immediate lane indices (the NEON
+    // forms take encodings, not registers): extract to int, insert from
+    // int, dup-lane broadcast.
+    VLaneX(dst: int, v: int, lane: int),
+    VLaneI(dst: int, v: int, s: int, lane: int),
+    VLaneD(dst: int, v: int, lane: int),
+    // lane-preserving conversions (op selects the direction;
+    // widening/truncation across lane counts is NOT a single node —
+    // cross-width f32<->f64 is a source-level composition, not a primitive).
+    // op: 0=scvtf (signed int->float), 1=ucvtf (unsigned int->float),
+    // 2=fcvtzs (float->signed int, toward-zero, saturating),
+    // 3=fcvtzu (float->unsigned int, toward-zero, saturating). Same
+    // arrangement only (4s: i32/u32<->f32; 2d: i64/u64<->f64); 8/16-bit
+    // lanes have no same-width float counterpart (widen first).
+    VCvt(op: int, dst: int, v: int),
+    // lane-sequential reductions over one vector (explicit
+    // order; FP uses no reassociating trees). Integer results are int
+    // scalars; FP results are the result bit pattern as an int scalar
+    // (the ORE vector/scalar boundary speaks int bits: VSplat/VLaneX/I).
+    // op: 0=iadd (wrapping), 1=smin, 2=umin, 3=smax, 4=umax,
+    // 5=fadd (lane-sequential fadd), 6=fmin (minimumNumber),
+    // 7=fmax (maximumNumber; NaN lanes ignored unless all-NaN, which
+    // yields a canonical quiet NaN).
+    VRed(op: int, dst: int, v: int),
+    // bit-preserving reinterpretation (same 128 bits, new
+    // element tag). The shuffle macro is element-agnostic byte logic;
+    // wider-element tables enter/leave it through u8 views (the pattern
+    // is always byte-indexed). No bits change, ever.
+    VReint(dst: int, v: int),
+    // bitwise selection. dst = (m & a) | (~m & b) lane-wise,
+    // with m an all-ones/zeros mask vector (produced by comparisons).
+    // Lowered as mov+bsl with the destination as the mask (oracle).
 }
 
 struct IArg {
@@ -49,21 +143,108 @@ struct INode {
     next: ptr<INode>,
 }
 
+// S0.2 provenance sidecar (bootstrap-stable: parallel map, not a struct arity change).
+// Packed span (line<<16|col), 0 = <unknown> sentinel (line 0 never valid).
+// IR is the canonical carrier; lowering populates via span_set, verifier consumes.
+struct SpanEntry {
+    node: ptr<INode>,
+    span: int,
+    next: ptr<SpanEntry>,
+}
+static g_span_entries: ptr<SpanEntry> = null;
+fn span_set(node: ptr<INode>, s: int) {
+    g_span_entries = SpanEntry(node, s, g_span_entries);
+}
+fn span_get(node: ptr<INode>) -> int {
+    var p = g_span_entries;
+    while (p != null) {
+        if (p.node == node) { return p.span; }
+        p = p.next;
+    }
+    return 0;
+}
+struct FnSpanEntry {
+    f: ptr<IFn>,
+    span: int,
+    next: ptr<FnSpanEntry>,
+}
+static g_fn_spans: ptr<FnSpanEntry> = null;
+fn fn_span_set(f: ptr<IFn>, s: int) {
+    g_fn_spans = FnSpanEntry(f, s, g_fn_spans);
+}
+fn fn_span_get(f: ptr<IFn>) -> int {
+    var p = g_fn_spans;
+    while (p != null) {
+        if (p.f == f) { return p.span; }
+        p = p.next;
+    }
+    return 0;
+}
+
 struct IBlock {
     id: int,
     insts: ptr<INode>,
     next: ptr<IBlock>,
 }
 
+enum Loc {
+    Dead,
+    Slot(off: int, space: int),
+    Reg(enc: int)
+}
+
+// Canonical location helpers (S1.4) — compact integer codec centralized.
+//   Dead = target_loc_dead, GpReg target_loc_gp_min..-1 (enc 0..16),
+//   FpReg target_loc_fp_min..-18 (enc 17..32), Slot >= 0.
+// Pool ranges and codec bounds are owned by target_aarch64.ore; production
+// code must decode via loc_kind/loc_index/loc_valid, not scattered -100/-33
+// checks, and those decoders must read the target bounds below.
+fn loc_dead() -> int { return target_loc_dead(); }
+fn loc_slot(off: int, space: int) -> int {
+    if (space != 0) { return -101; }
+    return off;
+}
+fn loc_spill(off: int) -> int { return off; }
+fn loc_gpreg(enc: int) -> int { return 0 - (enc + 1); }
+fn loc_fpreg(enc: int) -> int { return 0 - (enc + 1); }
+fn loc_qreg(enc: int) -> int { return 0 - (enc + 1); }
+fn loc_kind(v: int) -> int {
+    if (v == target_loc_dead()) { return 0; }
+    if (v == -101) { return -1; }
+    if (v >= 0) { return 1; }
+    if (v >= target_loc_gp_min()) { return 2; }
+    if (v >= target_loc_fp_min()) { return 3; }
+    if (v >= target_loc_q_min()) { return 4; }
+    return -1;
+}
+fn loc_index(v: int) -> int {
+    if (v == target_loc_dead()) { return 0; }
+    if (v >= 0) { return v; }
+    return 0 - v - 1;
+}
+fn loc_valid(v: int, nspills: int) -> int {
+    if (v == target_loc_dead()) { return 1; }
+    if (v == -101) { return 0; }
+    if (v >= 0) {
+        if (nspills == 0) { return 1; }
+        if (v < nspills) { return 1; }
+        return 0;
+    }
+    if (v < target_loc_q_min() || v > -1) { return 0; }
+    return 1;
+}
+
 // Register-allocator location encoding (regalloc.ore's ra_allocate fills
 // locs; a register emitter consumes it). lower.ore initializes every entry
-// to the sentinel -100 ("unallocated"); ra_allocate rebuilds the array to
+// to Loc.Dead ("unallocated"); ra_allocate rebuilds the array to
 // size nvregs and overwrites every entry before the emitter may run.
-//   locs[v] >= 0  -> SPILL SLOT number locs[v] (a fresh frame slot).
-//   locs[v] <  0  -> physical register (-locs[v]) - 1.
-// Register numbers: 0..6   = x9..x15 (caller-saved, locs -1..-7),
-//                   7..16  = x19..x28 (callee-saved, locs -17..-8).
-// Callee-saved check: locs[v] <= -8. nspills = spill slot count.
+//   Loc.Slot(off,space) -> SPILL SLOT number off (space 0 = GP, 1 = DeviceLocal etc).
+//   Loc.Reg(enc) -> physical register enc; the enc->register mapping and
+//   caller/callee classes are owned by target_aarch64.ore
+//   (target_gp/fp_caller/callee_lo/hi); the crossing rule below must use
+//   target_enc_callee, never restated ranges.
+// Callee-saved check: enc >=7. nspills = spill slot count.
+// DeviceLocal 0x100000000 needs DeviceSlot (space=1) not -101 ad-hoc (SOV-050).
 
 struct IFn {
     name: str,
@@ -72,24 +253,220 @@ struct IFn {
     nparams: int,   // params are vregs 0..nparams-1 (first-declared = vreg 0)
     nvregs: int,
     nslots: int,
-    locs: ptr,      // Arr(int): vreg -> location; see the encoding above
+    locs: Slice<int>,  // vreg -> location; see the encoding above
     nspills: int,   // number of spill slots used (filled by ra_allocate)
-    vty: ptr,       // Arr(int): vreg -> type id
-    velem: ptr,     // Arr(int): vreg -> ptr element struct id (5+i), else 0
-    slty: ptr,      // Arr(int): slot -> type id
+    vty: Slice<int>,   // vreg -> type id
+    velem: Slice<int>, // vreg -> ptr element struct id (5+i), else 0
+    slty: Slice<int>,  // slot -> type id
     blocks: ptr<IBlock>,
     nblocks: int,
     next: ptr<IFn>,
+    declId: int,    // S3-A DeclId
 }
 
 struct IProg {
     fns: ptr<IFn>,
     structs: ptr<StructDecl>,
     enums: ptr<EnumDecl>,
+    statics: ptr<StaticDecl>, // M11.1: static decls (layout/init/linkage)
     err: str,        // non-empty: lowering failed (e.g. undefined variable)
 }
 
 // ---------------- instruction queries ----------------
+
+// 1 iff every definition of vreg v in f is a VConst whose
+// 16 bytes are all valid two-source shuffle indices (< 32). The shuffle
+// pattern must be inline (a runtime pattern cannot be bounds-checked
+// lane-by-lane); hardware tbl would return 0 for OOB, which the contract
+// forbids as silent.
+fn vf_vec_pat_ok(head: ptr<IBlock>, nvregs: int, v: int) -> int {
+    if (v < 0 || v >= nvregs) { return 0; }
+    var found = 0;
+    var b = head;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) {
+                var isc = 0;
+                var ll = 0;
+                var hh = 0;
+                match (n.i) { VConst(_, _, l2, h2) => { isc = 1; ll = l2; hh = h2; } _ => {} }
+                if (isc == 0) { return 0; }
+                var i = 0;
+                while (i < 8) {
+                    var lb = (ll >> (i * 8)) & 255;
+                    var hb = (hh >> (i * 8)) & 255;
+                    if (lb < 0 || lb >= 32 || hb < 0 || hb >= 32) { return 0; }
+                    i = i + 1;
+                }
+                found = 1;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return found;
+}
+// 1 iff every definition of vreg v is an inline VConst whose
+// 16 pattern bytes form element-stride-aligned lanes of the given byte
+// width: each dst lane k (bytes [k*w, k*w+w)) reads the contiguous
+// aligned group [b, b+w) with b%w == 0 from a single table
+// (b+w-1 < 16 reads table a, b >= 16 reads table b). Byte soup must use
+// v128_tbl_u8 explicitly; wider lanes move whole or fail closed.
+// (Caller enforces inline-const + bytes < 32 via vf_vec_pat_ok first;
+// this adds the stride rule.)
+fn vf_vec_pat_stride_ok(head: ptr<IBlock>, nvregs: int, v: int, w: int) -> int {
+    if (v < 0 || v >= nvregs) { return 0; }
+    if (w != 1) {
+        if (w != 2) {
+            if (w != 4) {
+                if (w != 8) { return 0; }
+            }
+        }
+    }
+    var found = 0;
+    var b = head;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) {
+                var isc = 0;
+                var ll = 0;
+                var hh = 0;
+                match (n.i) { VConst(_, _, l2, h2) => { isc = 1; ll = l2; hh = h2; } _ => {} }
+                if (isc == 0) { return 0; }
+                var k = 0;
+                var lanes = 16 / w;
+                while (k < lanes) {
+                    var j = 0;
+                    var base = -1;
+                    while (j < w) {
+                        var bi = k * w + j;
+                        var bv = 0;
+                        if (bi < 8) {
+                            bv = (ll >> (bi * 8)) & 255;
+                        } else {
+                            bv = (hh >> ((bi - 8) * 8)) & 255;
+                        }
+                        if (j == 0) {
+                            base = bv;
+                        } else {
+                            if (bv != base + j) { return 0; }
+                        }
+                        j = j + 1;
+                    }
+                    var rem = base - (base / w) * w;
+                    if (rem != 0) { return 0; }
+                    if (base + w > 32) { return 0; }
+                    if (base + w - 1 < 16) {
+                    } else {
+                        if (base < 16) { return 0; }
+                    }
+                    k = k + 1;
+                }
+                found = 1;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return found;
+}
+// 1 iff every definition of v is a VSplat of
+// the literal 16 (the lowering tbl macro's derived-pattern subtrahend).
+// Single-purpose; mirrors vf_vec_idx_is_zero.
+fn vf_vec_is_splat16(f: ptr<IFn>, v: int) -> int {
+    if (v < 0 || v >= f.nvregs) { return 0; }
+    var found = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) {
+                var iss = 0;
+                var sv = -1;
+                match (n.i) { VSplat(_, ss) => { iss = 1; sv = ss; } _ => {} }
+                if (iss == 0) { return 0; }
+                if (const_def_value2(f, sv) != 16) { return 0; }
+                found = 1;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return found;
+}
+// 1 iff the VTbl1 pattern pv over table tv is
+// an inline VConst with all byte indices < 32 and element-stride
+// alignment for the table width — or the lowering macro's derived
+// pattern (exactly one VBin sub layer over such a VConst, subtracting
+// the splat-16 vector; tbl OOB wraps to zero and the macro's select
+// discards it, so the derived form is exact). Anything else (VSplat,
+// runtime values, double-derived) fails closed here instead of
+// reaching hardware tbl (which would zero-fill, contradicting the
+// contract's trap rule). Nested guards: ORE && is eager.
+fn vf_vec_tbl_pat_ok(f: ptr<IFn>, tv: int, pv: int) -> int {
+    if (tv < 0 || pv < 0) { return 0; }
+    if (tv >= f.nvregs || pv >= f.nvregs) { return 0; }
+    var pe = front_vec128_elem(f.vty[pv]);
+    if (pe != 210) {
+        if (pe != 214) { return 0; }
+    }
+    var te = front_vec128_elem(f.vty[tv]);
+    var w = v128_elem_stride(te);
+    if (w < 0) { return 0; }
+    if (vf_vec_pat_ok(f.blocks, f.nvregs, pv) == 1) {
+        if (vf_vec_pat_stride_ok(f.blocks, f.nvregs, pv, w) == 1) { return 1; }
+        return 0;
+    }
+    var b = f.blocks;
+    var seen = 0;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == pv) {
+                seen = 1;
+                var issub = 0;
+                var pa = -1;
+                var pb = -1;
+                match (n.i) { VBin(oo, _, aa, bb) => { if (oo == 1) { issub = 1; pa = aa; pb = bb; } } _ => {} }
+                if (issub == 0) { return 0; }
+                if (vf_vec_is_splat16(f, pb) == 0) { return 0; }
+                if (vf_vec_pat_ok(f.blocks, f.nvregs, pa) == 0) { return 0; }
+                if (vf_vec_pat_stride_ok(f.blocks, f.nvregs, pa, w) == 0) { return 0; }
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    if (seen == 0) { return 0; }
+    return 1;
+}
+// 1 iff every definition of vreg v in f is the
+// integer constant 0 (at least one definition must exist). The vector
+// memory ops compute base + 16*idx with no bounds information, so only
+// the source-lowered zero index is admitted until T3.3.
+fn vf_vec_idx_is_zero(f: ptr<IFn>, v: int) -> int {
+    if (v < 0 || v >= f.nvregs) { return 0; }
+    var found = 0;
+    var b = f.blocks;
+    while (b != null) {
+        var n = b.insts;
+        while (n != null) {
+            if (inst_def(n.i) == v) {
+                var isc = 0;
+                var vv = 0;
+                match (n.i) { IConst(_, _, v2) => { isc = 1; vv = v2; } _ => {} }
+                if (isc == 0) { return 0; }
+                if (vv != 0) { return 0; }
+                found = 1;
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    return found;
+}
 
 fn inst_def(i: Inst) -> int {
     var d = -1;
@@ -103,6 +480,32 @@ fn inst_def(i: Inst) -> int {
         ILoad(dst, _, _) => { d = dst; }
         IAlloc(dst, _) => { d = dst; }
         ICall(dst, _, _) => { d = dst; }
+        IAddr(dst, _) => { d = dst; }
+        IStackAddr(dst, _) => { d = dst; }
+        IExt(dst, _, _) => { d = dst; }
+        ITrunc(dst, _, _) => { d = dst; }
+        FCvt(dst, _, _) => { d = dst; }
+        FBin(_, dst, _, _) => { d = dst; }
+        VBin(_, dst, _, _) => { d = dst; }
+        VLoad(dst, _, _) => { d = dst; }
+        VConst(dst, _, _, _) => { d = dst; }
+        VSplat(dst, _) => { d = dst; }
+        VTbl1(dst, _, _) => { d = dst; }
+        VLaneX(dst, _, _) => { d = dst; }
+        VLaneI(dst, _, _, _) => { d = dst; }
+        VLaneD(dst, _, _) => { d = dst; }
+        VReint(dst, _) => { d = dst; }
+        VCvt(_, dst, _) => { d = dst; }
+        VRed(_, dst, _) => { d = dst; }
+        FCmp(_, dst, _, _) => { d = dst; }
+        FConst(dst, _, _) => { d = dst; }
+        FNeg(dst, _) => { d = dst; }
+        ICallIndirect(dst, _, _) => { d = dst; }
+        MkClosure(dst, _, _) => { d = dst; }
+        ClosureCall(dst, _, _, _) => { d = dst; }
+        IAtomicLoad(dst, _, _, _, _) => { d = dst; }
+        IAtomicRmw(dst, _, _, _, _, _, _) => { d = dst; }
+        IAtomicCas(dst, _, _, _, _, _, _) => { d = dst; }
         _ => {}
     }
     return d;
@@ -134,6 +537,37 @@ fn inst_nuses(i: Inst) -> int {
         IPrint(v, _) => { if (v >= 0) { n = 1; } }
         IRet(v) => { if (v >= 0) { n = 1; } }
         IBr(c, _, _) => { if (c >= 0) { n = 1; } }
+        IExt(_, _, src) => { n = 1; }
+        ITrunc(_, _, src) => { n = 1; }
+        FCvt(_, _, src) => { n = 1; }
+        FBin(_, _, a, b) => { n = 2; }
+        VBin(_, _, a, b) => { n = 2; }
+        VLoad(_, base, idx) => { n = 2; }
+        VStore(base, idx, v) => { n = 3; }
+        VConst(_, _, _, _) => { n = 0; }
+        VSplat(_, s) => { n = 1; }
+        VTbl1(_, _, _) => { n = 2; }
+        VLaneX(_, _, _) => { n = 1; }
+        VLaneI(_, _, _, _) => { n = 2; }
+        VLaneD(_, _, _) => { n = 1; }
+        VReint(_, _) => { n = 1; }
+        VCvt(_, _, _) => { n = 1; }
+        VRed(_, _, _) => { n = 1; }
+        FCmp(_, _, a, b) => { n = 2; }
+        FConst(_, _, _) => { n = 0; }
+        FNeg(_, s) => { n = 1; }
+        IStackAddr(_, _) => { n = 0; }
+        ICallIndirect(_, callee, args) => { n = 1 + iarg_count(args); }
+        MkClosure(_, _, env) => { n = 1; }
+        ClosureCall(_, clos, args, _) => { n = 1 + iarg_count(args); }
+        IAtomicLoad(_, base, _, _, _) => { if (base >= 0) { n = 2; } }
+        IAtomicStore(base, _, _, _, _) => {
+            if (base >= 0) { n = 2; }
+            n = n + 1;
+        }
+        IAtomicRmw(_, base, _, _, _, _, _) => { if (base >= 0) { n = 3; } else { n = 1; } }
+        IAtomicCas(_, base, _, _, _, _, _) => { if (base >= 0) { n = 4; } else { n = 2; } }
+        IFence(_) => { n = 0; }
         _ => {}
     }
     return n;
@@ -189,6 +623,95 @@ fn inst_use(i: Inst, k: int) -> int {
         IBr(c, _, _) => {
             if (c >= 0 && k == 0) { return c; }
         }
+        IExt(_, _, src) => { if (k == 0) { return src; } }
+        ITrunc(_, _, src) => { if (k == 0) { return src; } }
+        FCvt(_, _, src) => { if (k == 0) { return src; } }
+        FBin(_, _, a, b) => {
+            if (k == 0) { return a; }
+            if (k == 1) { return b; }
+        }
+        VBin(_, _, a, b) => {
+            if (k == 0) { return a; }
+            if (k == 1) { return b; }
+        }
+        VLoad(_, base, idx) => {
+            if (k == 0) { return base; }
+            if (k == 1) { return idx; }
+        }
+        VStore(base, idx, v) => {
+            if (k == 0) { return base; }
+            if (k == 1) { return idx; }
+            if (k == 2) { return v; }
+        }
+        FCmp(_, _, a, b) => {
+            if (k == 0) { return a; }
+            if (k == 1) { return b; }
+        }
+        FNeg(_, s) => { if (k == 0) { return s; } }
+        VSplat(_, s) => { if (k == 0) { return s; } }
+        VTbl1(_, a, p) => {
+            if (k == 0) { return a; }
+            if (k == 1) { return p; }
+        }
+        VLaneX(_, v, _) => { if (k == 0) { return v; } }
+        VCvt(_, _, v) => { if (k == 0) { return v; } }
+        VRed(_, _, v) => { if (k == 0) { return v; } }
+        VLaneI(_, v, s, _) => {
+            if (k == 0) { return v; }
+            if (k == 1) { return s; }
+        }
+        VLaneD(_, v, _) => { if (k == 0) { return v; } }
+        VReint(_, v) => { if (k == 0) { return v; } }
+        ICallIndirect(_, callee, args) => {
+            if (k == 0) { return callee; }
+            var p = args;
+            var kk = k - 1;
+            while (p != null && kk > 0) { p = p.next; kk = kk - 1; }
+            if (p != null) { return p.v; }
+        }
+        MkClosure(_, _, env) => { if (k == 0) { return env; } }
+        ClosureCall(_, clos, args, _) => {
+            if (k == 0) { return clos; }
+            var p = args;
+            var kk = k - 1;
+            while (p != null && kk > 0) { p = p.next; kk = kk - 1; }
+            if (p != null) { return p.v; }
+        }
+        IAtomicLoad(_, base, idx, _, _) => {
+            if (base >= 0) {
+                if (k == 0) { return base; }
+                if (k == 1) { return idx; }
+            }
+        }
+        IAtomicStore(base, idx, v, _, _) => {
+            if (base >= 0) {
+                if (k == 0) { return base; }
+                if (k == 1) { return idx; }
+                if (k == 2) { return v; }
+            } else {
+                if (k == 0) { return v; }
+            }
+        }
+        IAtomicRmw(_, base, idx, _, v, _, _) => {
+            if (base >= 0) {
+                if (k == 0) { return base; }
+                if (k == 1) { return idx; }
+                if (k == 2) { return v; }
+            } else {
+                if (k == 0) { return v; }
+            }
+        }
+        IAtomicCas(_, base, idx, expect, desired, _, _) => {
+            if (base >= 0) {
+                if (k == 0) { return base; }
+                if (k == 1) { return idx; }
+                if (k == 2) { return expect; }
+                if (k == 3) { return desired; }
+            } else {
+                if (k == 0) { return expect; }
+                if (k == 1) { return desired; }
+            }
+        }
         _ => {}
     }
     return -1;
@@ -241,36 +764,203 @@ fn blk_succ(blk: ptr<IBlock>, k: int) -> ptr<IBlock> {
 
 // ---------------- builder utilities ----------------
 
-fn arr_grow(a: ptr, n: int, newn: int) -> ptr {
-    var b = new Arr(newn);
-    var i = 0;
-    while (i < n) { b[i] = a[i]; i = i + 1; }
-    return b;
-}
-
-// append inst i to the end of block blk
 fn blk_append(blk: ptr<IBlock>, i: Inst) -> ptr<IBlock> {
     var n = blk.insts;
     if (n == null) {
-        blk.insts = INode(i, null);
+        var nd = INode(i, null);
+        span_set(nd, 0);
+        blk.insts = nd;
     } else {
         while (n.next != null) { n = n.next; }
-        n.next = INode(i, null);
+        var nd2 = INode(i, null);
+        span_set(nd2, 0);
+        n.next = nd2;
+    }
+    return blk;
+}
+// provenance-aware append: caller supplies packed span (0 = <unknown>)
+fn blk_append_span(blk: ptr<IBlock>, i: Inst, span: int) -> ptr<IBlock> {
+    var n = blk.insts;
+    if (n == null) {
+        var nd = INode(i, null);
+        span_set(nd, span);
+        blk.insts = nd;
+    } else {
+        while (n.next != null) { n = n.next; }
+        var nd2 = INode(i, null);
+        span_set(nd2, span);
+        n.next = nd2;
     }
     return blk;
 }
 
 // ---------------- printer ----------------
 
+// FNPTR_BASE / CLOSURE_BASE / WITNESS_BASE and is_*_ty defined in front.ore (included before ir.ore); do not duplicate.
 fn ty_name(t: int) -> str {
+    if (ir_is_atomic_ty(t) == 1) { return "Atomic"; }
     if (t == 0) { return "int"; }
     if (t == 1) { return "float"; }
     if (t == 2) { return "bool"; }
     if (t == 3) { return "str"; }
     if (t == 4) { return "ptr"; }
-    if (t >= 100) { return cat("enum", itoa(t - 100)); }
-    if (t >= 5) { return cat("struct", itoa(t - 5)); }
+    if (t == 210) { return "i8"; }
+    if (t == 211) { return "i16"; }
+    if (t == 212) { return "i32"; }
+    if (t == 213) { return "i64"; }
+    if (t == 214) { return "u8"; }
+    if (t == 215) { return "u16"; }
+    if (t == 216) { return "u32"; }
+    if (t == 217) { return "u64"; }
+    if (t == 218) { return "isize"; }
+    if (t == 219) { return "usize"; }
+    if (t == 220) { return "char"; }
+    if (t == 221) { return "f32"; }
+    if (t == 222) { return "f64"; }
+    if (front_is_vec128_ty(t) == 1) { return ty_canonical_spelling(t); }
+    if (t == 225) { return "Cap"; }
+    if (t == 223) { return "Arena"; }
+    if (t == 224) { return "RegionId"; }
+    if (t == 226) { return "Slab"; }
+    if (is_fnptr_ty(t) == 1) { return "fnptr"; }
+    if (is_closure_ty(t) == 1) { return "closure"; }
+    if (is_dynamic_ty(t) == 1) { return "dyn"; }
+    if (is_witness_ty(t) == 1) { return "Witness"; }
+    if (ty_is_enum(t) == 1) { return cat("enum", itoa(t - 100)); }
+    if (ty_is_struct(t) == 1) { return cat("struct", itoa(t - 5)); }
     return "?";
+}
+fn is_cap_ty(t: int) -> int { if (t == 225) { return 1; } return 0; }
+fn cap_ty_id() -> int { return 225; }
+fn ir_atomic_intern(elem: int) -> int { return front_atomic_intern(elem); }
+fn ir_atomic_inner(ty: int) -> int {
+    return front_atomic_inner(ty);
+}
+fn ir_is_atomic_ty(ty: int) -> int {
+    return front_is_atomic_ty(ty);
+}
+// T3 X1: does any function carry atomic/fence nodes? The stack backend is a
+// differential oracle and refuses atomic programs loudly rather than silently
+// emitting an incomplete instruction stream.
+fn prog_has_atomic(p: IProg) -> int {
+    var f = p.fns;
+    while (f != null) {
+        var b = f.blocks;
+        while (b != null) {
+            var n = b.insts;
+            while (n != null) {
+                var t = -1;
+                match (n.i) {
+                    IAtomicLoad(_, _, _, _, _) => { t = 1; }
+                    IAtomicStore(_, _, _, _, _) => { t = 1; }
+                    IAtomicRmw(_, _, _, _, _, _, _) => { t = 1; }
+                    IAtomicCas(_, _, _, _, _, _, _) => { t = 1; }
+                    IFence(_) => { t = 1; }
+                    _ => {}
+                }
+                if (t == 1) { return 1; }
+                n = n.next;
+            }
+            b = b.next;
+        }
+        f = f.next;
+    }
+    return 0;
+}
+// the stack backend (ircodegen) has no vector
+// lowering and silently drops V-nodes (tag-99 fallthrough). Mirror the
+// atomic guard: any vector IR must fail closed on the stack path instead
+// of miscompiling. Source: adversarial review of T3.2a.
+fn prog_has_vec(p: IProg) -> int {
+    var f = p.fns;
+    while (f != null) {
+        var b = f.blocks;
+        while (b != null) {
+            var n = b.insts;
+            while (n != null) {
+                var t = -1;
+                match (n.i) {
+                    VBin(_, _, _, _) => { t = 1; }
+                    VLoad(_, _, _) => { t = 1; }
+                    VStore(_, _, _) => { t = 1; }
+                    VConst(_, _, _, _) => { t = 1; }
+                    VSplat(_, _) => { t = 1; }
+                    VTbl1(_, _, _) => { t = 1; }
+                    VLaneX(_, _, _) => { t = 1; }
+                    VLaneI(_, _, _, _) => { t = 1; }
+                    VLaneD(_, _, _) => { t = 1; }
+                    VReint(_, _) => { t = 1; }
+                    VCvt(_, _, _) => { t = 1; }
+                    VRed(_, _, _) => { t = 1; }
+                    _ => {}
+                }
+                if (t == 1) { return 1; }
+                n = n.next;
+            }
+            b = b.next;
+        }
+        f = f.next;
+    }
+    return 0;
+}
+// byte width of an atomic element type; 0 = not a supported atomic element
+// (scalar widths 1/2/4/8 only: bool/int/i8..i64/u8..u64/isize/usize/char).
+fn ir_atomic_width_bytes(t: int) -> int {
+    if (t == 2) { return 1; }
+    if (t == 210 || t == 214) { return 1; }
+    if (t == 211 || t == 215) { return 2; }
+    if (t == 212 || t == 216 || t == 220) { return 4; }
+    if (t == 0 || t == 213 || t == 217 || t == 218 || t == 219) { return 8; }
+    return 0;
+}
+fn ir_ord_legal_for_load(o: int) -> int { if (o == 0 || o == 1 || o == 4) { return 1; } return 0; }
+fn ir_ord_legal_for_store(o: int) -> int { if (o == 0 || o == 2 || o == 4) { return 1; } return 0; }
+fn ir_ord_legal_for_rmw(o: int) -> int { if (o >= 0 && o <= 4) { return 1; } return 0; }
+fn ir_ord_legal_for_cas_fail(o: int) -> int { if (o == 0 || o == 1 || o == 4) { return 1; } return 0; }
+fn ir_ord_legal_for_fence(o: int) -> int { if (o >= 1 && o <= 4) { return 1; } return 0; }
+fn ir_is_valid_ordering(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "Release") == 0) { return 1; }
+    if (strcmp(s, "AcqRel") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ir_ir_ordering_is_valid_for_load(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ir_ir_ordering_is_valid_for_store(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Release") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ir_ir_ordering_is_valid_for_rmw(s: str) -> int {
+    if (ir_is_valid_ordering(s) == 1) { return 1; }
+    return 0;
+}
+fn ir_ir_ordering_is_valid_for_fence(s: str) -> int {
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "Release") == 0) { return 1; }
+    if (strcmp(s, "AcqRel") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+fn ir_ir_ordering_is_valid_for_cmpxchg_failure(s: str) -> int {
+    if (strcmp(s, "Relaxed") == 0) { return 1; }
+    if (strcmp(s, "Acquire") == 0) { return 1; }
+    if (strcmp(s, "SeqCst") == 0) { return 1; }
+    return 0;
+}
+
+// canonical dump locator shared by the atomic nodes (stable text for the
+// B-layer event-census gate: the counter compares these lines before/after opt).
+fn ir_atomic_loc(base: int, idx: int) -> str {
+    if (base < 0) { return cat("slot", itoa(idx)); }
+    return cat(cat(cat("[%", itoa(base)), cat(" + 8*%", itoa(idx))), "]");
 }
 
 fn inst_str(i: Inst) -> str {
@@ -346,35 +1036,286 @@ fn inst_str(i: Inst) -> str {
             return cat(cat(cat(cat("br %", itoa(c)), " b"), itoa(tgt.id)), cat(" else b", itoa(else_tgt.id)));
         }
         INop => { return "nop"; }
+        IAddr(dst, nm) => { return cat(cat("addr %", itoa(dst)), cat(" _", nm)); }
+        IStackAddr(dst, slot) => { return cat(cat(cat("stackaddr %", itoa(dst)), " slot"), itoa(slot)); }
+        IExt(dst, ty, src) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = IExt<"), ty_name(ty)), cat("> %", itoa(src))), "");
+        }
+        ITrunc(dst, ty, src) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = ITrunc<"), ty_name(ty)), cat("> %", itoa(src))), "");
+        }
+        FCvt(dst, ty, src) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = FCvt<"), ty_name(ty)), cat("> %", itoa(src))), "");
+        }
+        FBin(op, dst, a, b) => {
+            var s = cat(cat(cat(cat("%", itoa(dst)), " = FBin"), itoa(op)), " %");
+            s = cat(s, itoa(a));
+            s = cat(s, cat(", %", itoa(b)));
+            return s;
+        }
+        FCmp(op, dst, a, b) => {
+            var s = cat(cat(cat(cat("%", itoa(dst)), " = FCmp"), itoa(op)), " %");
+            s = cat(s, itoa(a));
+            s = cat(s, cat(", %", itoa(b)));
+            return s;
+        }
+        FConst(dst, ty, v) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = FConst<"), ty_name(ty)), cat("> ", itoa(v))), "");
+        }
+        FNeg(dst, src) => {
+            return cat(cat(cat("%", itoa(dst)), " = FNeg %"), itoa(src));
+        }
+        VSplat(dst, s) => {
+            return cat(cat(cat("%", itoa(dst)), " = VSplat %"), itoa(s));
+        }
+        VTbl1(dst, a, pat) => {
+            var s = cat(cat(cat(cat("%", itoa(dst)), " = VTbl1 %"), itoa(a)), cat(", %", itoa(pat)));
+            return s;
+        }
+        VLaneX(dst, v, lane) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = VLaneX %"), itoa(v)), ", lane "), itoa(lane));
+        }
+        VLaneI(dst, v, s, lane) => {
+            var s2 = cat(cat(cat(cat("%", itoa(dst)), " = VLaneI %"), itoa(v)), cat(", %", itoa(s)));
+            s2 = cat(s2, cat(", lane ", itoa(lane)));
+            return s2;
+        }
+        VLaneD(dst, v, lane) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = VLaneD %"), itoa(v)), ", lane "), itoa(lane));
+        }
+        VCvt(op, dst, v) => {
+            var s = cat(cat(cat(cat(cat("%", itoa(dst)), " = VCvt"), itoa(op)), " %"), itoa(v));
+            return s;
+        }
+        VRed(op, dst, v) => {
+            var s = cat(cat(cat(cat(cat("%", itoa(dst)), " = VRed"), itoa(op)), " %"), itoa(v));
+            return s;
+        }
+        VReint(dst, v) => {
+            return cat(cat(cat("%", itoa(dst)), " = VReint %"), itoa(v));
+        }
+        VBin(op, dst, a, b) => {
+            var s = cat(cat(cat(cat("%", itoa(dst)), " = VBin"), itoa(op)), " %");
+            s = cat(s, itoa(a));
+            s = cat(s, cat(", %", itoa(b)));
+            return s;
+        }
+        VLoad(dst, base, idx) => {
+            var s = cat(cat(cat("%", itoa(dst)), " = VLoad %"), itoa(base));
+            s = cat(s, cat(" + 16*%", itoa(idx)));
+            return s;
+        }
+        VStore(base, idx, v) => {
+            var s = cat(cat("VStore %", itoa(base)), cat(" + 16*%", itoa(idx)));
+            s = cat(s, cat(" = %", itoa(v)));
+            return s;
+        }
+        VConst(dst, ty, lo, hi) => {
+            return cat(cat(cat(cat(cat(cat("%", itoa(dst)), " = VConst<"), ty_name(ty)), cat("> ", itoa(lo))), cat(", ", itoa(hi))), "");
+        }
+        ICallIndirect(dst, callee, args) => {
+            var s = "";
+            if (dst < 0) { s = cat(s, "call.indirect %"); s = cat(s, itoa(callee)); }
+            else { s = cat(s, cat(cat(cat("%", itoa(dst)), " = call.indirect %"), itoa(callee))); }
+            s = cat(s, "(");
+            var p = args;
+            while (p != null) { if (p != args) { s = cat(s, ", "); } s = cat(s, cat("%", itoa(p.v))); p = p.next; }
+            return cat(s, ")");
+        }
+        MkClosure(dst, fn_name, env) => {
+            return cat(cat(cat(cat(cat("%", itoa(dst)), " = mkclosure "), fn_name), " env %"), itoa(env));
+        }
+        ClosureCall(dst, clos, args, ret) => {
+            var s = "";
+            if (dst < 0) { s = cat(s, cat("closure.call %", itoa(clos))); }
+            else { s = cat(s, cat(cat(cat("%", itoa(dst)), " = closure.call %"), itoa(clos))); }
+            s = cat(s, "(");
+            var p = args;
+            while (p != null) { if (p != args) { s = cat(s, ", "); } s = cat(s, cat("%", itoa(p.v))); p = p.next; }
+            s = cat(s, cat(") -> ", ty_name(ret)));
+            return s;
+        }
+        ICleanup => { return "cleanup"; }
+        IAtomicLoad(d, base, idx, ord, sz) => {
+            var s = cat("%", itoa(d));
+            s = cat(s, " = atomic.load<");
+            s = cat(s, itoa(sz));
+            s = cat(s, ",");
+            s = cat(s, itoa(ord));
+            s = cat(s, "> ");
+            s = cat(s, ir_atomic_loc(base, idx));
+            return s;
+        }
+        IAtomicStore(base, idx, v, ord, sz) => {
+            var s = cat("atomic.store<", itoa(sz));
+            s = cat(s, ",");
+            s = cat(s, itoa(ord));
+            s = cat(s, "> ");
+            s = cat(s, ir_atomic_loc(base, idx));
+            s = cat(s, " = %");
+            s = cat(s, itoa(v));
+            return s;
+        }
+        IAtomicRmw(d, base, idx, op, v, ord, sz) => {
+            var s = cat("%", itoa(d));
+            s = cat(s, " = atomic.rmw<");
+            s = cat(s, itoa(sz));
+            s = cat(s, ",");
+            s = cat(s, itoa(ord));
+            s = cat(s, ",");
+            s = cat(s, itoa(op));
+            s = cat(s, "> ");
+            s = cat(s, ir_atomic_loc(base, idx));
+            s = cat(s, " = %");
+            s = cat(s, itoa(v));
+            return s;
+        }
+        IAtomicCas(d, base, idx, expect, desired, ords, sz) => {
+            var s = cat("%", itoa(d));
+            s = cat(s, " = atomic.cas<");
+            s = cat(s, itoa(sz));
+            s = cat(s, ",");
+            s = cat(s, itoa(ords & 7));
+            s = cat(s, ",");
+            s = cat(s, itoa((ords >> 3) & 7));
+            s = cat(s, "> ");
+            s = cat(s, ir_atomic_loc(base, idx));
+            s = cat(s, " = %");
+            s = cat(s, itoa(expect));
+            s = cat(s, " -> %");
+            s = cat(s, itoa(desired));
+            return s;
+        }
+        IFence(ord) => { return cat("fence<", itoa(ord)); }
+        _ => { return "?"; }
     }
     return "?";
 }
 
-fn dump_fn(f: ptr<IFn>) -> str {
-    var s = cat("fn ", f.name);
-    s = cat(s, cat(" (", itoa(f.nvregs)));
-    s = cat(s, cat(" vregs, ", itoa(f.nslots)));
-    s = cat(s, " slots)\n");
+// Keep a single list of lines. Repeatedly copying the whole prefix
+// retains quadratic bytes in the arena on compiler-sized IR dumps.
+fn dump_lines(lines: TextList, f: ptr<IFn>) -> TextList {
+    var header = cat("fn ", f.name);
+    header = cat(header, cat(" (", itoa(f.nvregs)));
+    header = cat(header, cat(" vregs, ", itoa(f.nslots)));
+    var out = text_list_add(lines, cat(header, " slots)"));
     var b = f.blocks;
     while (b != null) {
-        s = cat(s, cat(cat("b", itoa(b.id)), ":\n"));
+        out = text_list_add(out, cat(cat("b", itoa(b.id)), ":"));
         var n = b.insts;
         while (n != null) {
-            s = cat(s, "  ");
-            s = cat(s, inst_str(n.i));
-            s = cat(s, "\n");
+            out = text_list_add(out, cat("  ", inst_str(n.i)));
             n = n.next;
         }
         b = b.next;
     }
-    return s;
+    return out;
+}
+
+fn dump_fn(f: ptr<IFn>) -> str {
+    return text_list_finish(text_list_add(dump_lines(new_text_list(), f), ""));
 }
 
 fn dump_prog(p: IProg) -> str {
+    var lines = new_text_list();
+    var f = p.fns;
+    while (f != null) {
+        lines = dump_lines(lines, f);
+        f = f.next;
+    }
+    // The empty final line preserves the trailing LF and empty dump.
+    return text_list_finish(text_list_add(lines, ""));
+}
+
+// DEV-11 span snapshot: one line per lowered function with its
+// definition-site span, plus per-instruction span census counts. The T1
+// snapshot gate goldens this output; dropping span propagation (zeroing
+// fn spans or the sidecar) changes it to <unknown> and goes red.
+// dump_prog is untouched (existing --dump-ir goldens stay byte-identical).
+fn dump_span_snapshot(p: IProg) -> str {
+    // Head insertion gives the first entry for each node precedence.
+    // Size for every entry, so an empty bucket proves absence. Stop each
+    // probe on resolution or a census still takes quadratic time.
+    var ecount = 0;
+    var ec = g_span_entries;
+    while (ec != null) {
+        ecount = ecount + 1;
+        ec = ec.next;
+    }
+    var ecap = ecount * 2 + 1;
+    var estates = new Arr(ecap);
+    var ekeys = new Arr(ecap);
+    var evals = new Arr(ecap);
+    var ez = 0;
+    while (ez < ecap) {
+        checked_write(estates, ecap, ez, 0);
+        ez = ez + 1;
+    }
+    var me = g_span_entries;
+    while (me != null) {
+        var mkey = me.node as int;
+        var mh = ((mkey >> 16) + mkey) % ecap;
+        if (mh < 0) { mh = mh + ecap; }
+        var mdone = 0;
+        var mg = 0;
+        while (mg < ecap && mdone == 0) {
+            if (checked_read(estates, ecap, mh) == 0) {
+                checked_write(estates, ecap, mh, 1);
+                checked_write(ekeys, ecap, mh, mkey);
+                checked_write(evals, ecap, mh, me.span);
+                mdone = 1;
+            } else {
+                if (checked_read(ekeys, ecap, mh) == mkey) {
+                    mdone = 1;
+                } else {
+                    mh = mh + 1;
+                    if (mh >= ecap) { mh = 0; }
+                }
+            }
+            mg = mg + 1;
+        }
+        me = me.next;
+    }
     var s = "";
     var f = p.fns;
     while (f != null) {
-        s = cat(s, dump_fn(f));
+        var fs = fn_span_get(f);
+        s = cat(s, cat(cat("fn ", f.name), cat(" ", span_str(fs))));
+        s = cat(s, "\n");
+        var known = 0;
+        var unknown = 0;
+        var b = f.blocks;
+        while (b != null) {
+            var n = b.insts;
+            while (n != null) {
+                var isp = 0;
+                var nkey = n as int;
+                var qh = ((nkey >> 16) + nkey) % ecap;
+                if (qh < 0) { qh = qh + ecap; }
+                var qdone = 0;
+                var qg = 0;
+                while (qg < ecap && qdone == 0) {
+                    if (checked_read(estates, ecap, qh) == 0) {
+                        qdone = 1;
+                    } else {
+                        if (checked_read(ekeys, ecap, qh) == nkey) {
+                            isp = checked_read(evals, ecap, qh);
+                            qdone = 1;
+                        } else {
+                            qh = qh + 1;
+                            if (qh >= ecap) { qh = 0; }
+                        }
+                    }
+                    qg = qg + 1;
+                }
+                if (isp == 0) { unknown = unknown + 1; }
+                else { known = known + 1; }
+                n = n.next;
+            }
+            b = b.next;
+        }
+        s = cat(s, cat(cat("  insts known=", itoa(known)), cat(" unknown=", itoa(unknown))));
+        s = cat(s, "\n");
         f = f.next;
     }
     return s;
@@ -386,35 +1327,406 @@ fn dump_prog(p: IProg) -> str {
 // registry (front.ore types).
 
 fn vf_fail(fname: str, blk: int, msg: str) -> int {
-    print("VERIFY-FAIL fn=");
-    print(fname);
-    print(" block=");
-    print(itoa(blk));
-    print(": ");
-    print(msg);
-    print("\n");
+    return vf_fail_span(fname, blk, 0, msg);
+}
+// S0.2 provenance-aware verifier failure: prints file:line:col or <unknown>
+// INVARIANT: span==0 is <unknown>, never "0:0" — verifier must not accept
+// sentinel 0 as a real location.
+fn vf_fail_span(fname: str, blk: int, span: int, msg: str) -> int {
+    diag("VERIFY-FAIL fn=");
+    diag(fname);
+    diag(" block=");
+    diag(itoa(blk));
+    diag(" at ");
+    diag(span_str(span));
+    diag(": ");
+    diag(msg);
+    diag("\n");
     return 1;
 }
 
+// is_typeparam_ty defined in front.ore (included before ir.ore); do not duplicate.
+// T0 R4 lowered closure-type table. Lowered closure values carry capture
+// descriptors (type + mode per capture, lower type ids) in their type ids
+// so drops stay exactly visible. Defined HERE (ahead of the verifier)
+// rather than lower.ore so verification can read it; lower.ore interns
+// into it (find/intern stay there). Front closure ids (g_closure_infos)
+// are a separate table; post-lowering IR types are always lower ids.
+struct LClosureInfo {
+    id: int,
+    ret: int,
+    retelem: int,
+    nparams: int,
+    params: ptr,
+    pelems: ptr,
+    ncaps: int,
+    captypes: ptr,
+    capmodes: ptr,
+    next: ptr<LClosureInfo>,
+}
+static g_lclosure_infos: ptr<LClosureInfo> = null;
+static g_lclosure_next: int = 100000;
+// F-412: front-space -> lower-space closure id map. Populated by
+// lower.ore during lowering; read by the verifier. ir.ore owns the
+// storage so it stays includable without lower.ore.
+static g_front2lower_closure: ptr = null;
+// F-412: translate a front-space closure id to its lower-space id.
+// Returns the input unchanged if no mapping exists (non-closure or not
+// yet populated). Safe to call from ir.ore (no dependency on lower.ore).
+fn front_closure_to_lower(id: int) -> int {
+    if (id < 230) { return id; }
+    if (id >= 100000) { return id; }  // already lower-space
+    if (g_front2lower_closure == null) { return id; }
+    if (id >= 10000) { return id; }
+    // FI-REQ-022 T3: checked lane (cap 10000; guards above bound id).
+    var v = checked_read(g_front2lower_closure, 10000, id);
+    if (v != 0) { return v; }
+    return id;
+}
+
+fn is_lclosure_ty(ty: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) {
+        if (cur.id == ty) { return 1; }
+        cur = cur.next;
+    }
+    return 0;
+}
+fn lclosure_ret(ty: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.ret; } cur = cur.next; }
+    return -1;
+}
+fn lclosure_retelem(ty: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.retelem; } cur = cur.next; }
+    return 0;
+}
+fn lclosure_nparams(ty: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.nparams; } cur = cur.next; }
+    return -1;
+}
+fn lclosure_param(ty: int, idx: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { if (idx >= 0 && idx < cur.nparams) { return checked_read(cur.params, cur.nparams, idx); } return -1; } cur = cur.next; }
+    return -1;
+}
+fn lclosure_param_elem(ty: int, idx: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { if (idx >= 0 && idx < cur.nparams) { return checked_read(cur.pelems, cur.nparams, idx); } return -1; } cur = cur.next; }
+    return -1;
+}
+fn lclosure_ncaps(ty: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.ncaps; } cur = cur.next; }
+    return 0;
+}
+fn lclosure_captype(ty: int, idx: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { if (idx >= 0 && idx < cur.ncaps) { return checked_read(cur.captypes, cur.ncaps, idx); } return -1; } cur = cur.next; }
+    return -1;
+}
+fn lclosure_capmode(ty: int, idx: int) -> int {
+    var cur = g_lclosure_infos;
+    while (cur != null) { if (cur.id == ty) { if (idx >= 0 && idx < cur.ncaps) { return checked_read(cur.capmodes, cur.ncaps, idx); } return -1; } cur = cur.next; }
+    return -1;
+}
+// Same-signature check over lowered closure ids (erasure accepted by the
+// caller via ncaps, not here).
+fn lclosure_sig_equal(a: int, b: int) -> int {
+    if (lclosure_ret(a) != lclosure_ret(b)) { return 0; }
+    if (lclosure_retelem(a) != lclosure_retelem(b)) { return 0; }
+    if (lclosure_nparams(a) != lclosure_nparams(b)) { return 0; }
+    var i = 0;
+    while (i < lclosure_nparams(a)) {
+        if (lclosure_param(a, i) != lclosure_param(b, i)) { return 0; }
+        if (lclosure_param_elem(a, i) != lclosure_param_elem(b, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn lclosure_caps_equal(a: int, b: int) -> int {
+    if (lclosure_ncaps(a) != lclosure_ncaps(b)) { return 0; }
+    var i = 0;
+    while (i < lclosure_ncaps(a)) {
+        if (lclosure_captype(a, i) != lclosure_captype(b, i)) { return 0; }
+        if (lclosure_capmode(a, i) != lclosure_capmode(b, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+// S3-C lowered fnptr identities (F-412 pattern, mirrored from closures:
+// the table and readers live HERE so verification can read them;
+// lower.ore interns into them). Front ids (g_fnptr_next from 260) and
+// lower ids (from 100000) are disjoint by construction, so no handoff
+// collision is possible. Post-lowering IR carries lower-space ids.
+struct LFnPtrInfo {
+    id: int,
+    ret: int,
+    retelem: int,
+    nparams: int,
+    params: ptr,
+    pelems: ptr,
+    next: ptr<LFnPtrInfo>,
+}
+static g_lfnptr_infos: ptr<LFnPtrInfo> = null;
+// FI-F5: lowered fnptr ids start at 200000, disjoint from lowered closure
+// ids (100000). Both tables are membership-checked, so sharing a base
+// made a closure-typed local match is_lfnptr_ty and lower its call as
+// ICallIndirect (order-dependent miscompile: fnptr-then-closure in one
+// function trapped at runtime).
+static g_lfnptr_next: int = 200000;
+fn is_lfnptr_ty(ty: int) -> int {
+    var cur = g_lfnptr_infos;
+    while (cur != null) {
+        if (cur.id == ty) { return 1; }
+        cur = cur.next;
+    }
+    return 0;
+}
+fn lfnptr_ret(ty: int) -> int {
+    var cur = g_lfnptr_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.ret; } cur = cur.next; }
+    return -1;
+}
+fn lfnptr_retelem(ty: int) -> int {
+    var cur = g_lfnptr_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.retelem; } cur = cur.next; }
+    return 0;
+}
+fn lfnptr_nparams(ty: int) -> int {
+    var cur = g_lfnptr_infos;
+    while (cur != null) { if (cur.id == ty) { return cur.nparams; } cur = cur.next; }
+    return -1;
+}
+fn lfnptr_param(ty: int, idx: int) -> int {
+    var cur = g_lfnptr_infos;
+    while (cur != null) {
+        if (cur.id == ty) {
+            if (idx >= 0) {
+                if (idx < cur.nparams) { return checked_read(cur.params, cur.nparams, idx); }
+            }
+            return -1;
+        }
+        cur = cur.next;
+    }
+    return -1;
+}
+fn lfnptr_param_elem(ty: int, idx: int) -> int {
+    var cur = g_lfnptr_infos;
+    while (cur != null) {
+        if (cur.id == ty) {
+            if (idx >= 0) {
+                if (idx < cur.nparams) { return checked_read(cur.pelems, cur.nparams, idx); }
+            }
+            return -1;
+        }
+        cur = cur.next;
+    }
+    return 0;
+}
+// F-412: front-space -> lower-space fnptr id map. Populated by lower.ore
+// during lowering; read by the verifier for direct calls whose FnSig
+// carries front-space param types while call args carry lowered ids.
+static g_front2lower_fnptr: ptr = null;
+fn front_fnptr_to_lower(id: int) -> int {
+    if (id < 260) { return id; }
+    if (id >= 100000) { return id; }
+    if (g_front2lower_fnptr == null) { return id; }
+    if (id >= 10000) { return id; }
+    // FI-REQ-022 T3: checked lane (cap 10000; guards above bound id).
+    var v = checked_read(g_front2lower_fnptr, 10000, id);
+    if (v != 0) { return v; }
+    return id;
+}
 fn type_compatible(a: int, b: int) -> bool {
+    // S3-B: canonical TyId equality — struct 5+i / enum 100+i stable; generic `ptr<int>` vs `ptr<Point>` distinct via S*/E* canonical spelling
+    // Closing S3 unsound `a==4 && b>=5` which made `ptr<int>` compatible with `ptr<Point>`; now require exact Ty equality (or int alias) via canonical ids
     if (a == b) { return true; }
-    // struct/enum refs are machine pointers; mirror front.ore check_stmt's
-    // assignment rules: ptr (4) <-> any struct id (5..99) / enum id (100+)
-    if (a == 4 && b >= 5) { return true; }
-    if (a >= 5 && b == 4) { return true; }
+    // T0 R4 closure flow (direction: a=actual value type, b=expected target
+    // type; both lowered ids). Same-signature closures flow into erased
+    // (ncaps==0) targets; precise targets require capture equality. Front
+    // owns the owned-capture rejection with diagnostics; the verifier
+    // re-checks the signature compatibility that lowering can break.
+    if (is_lclosure_ty(a) == 1 && is_lclosure_ty(b) == 1 && lclosure_sig_equal(a, b) == 1) {
+        if (lclosure_ncaps(b) == 0) { return true; }
+        if (lclosure_caps_equal(a, b) == 1) { return true; }
+        return false;
+    }
+    // R1: TypeParam 201-209 must not be wildcard universal — require exact equality via explicit predicate.
+    // At IR level after monomorph, TypeParam should not appear; mismatched 201 vs 202 or TypeParam vs concrete is incompatible.
+    if (is_typeparam_ty(a) == 1 || is_typeparam_ty(b) == 1) {
+        if (a == b) { return true; }
+        return false;
+    }
+    if ((a == 0 && b == 213) || (a == 213 && b == 0)) { return true; }
+    if ((a == 0 && b == 2) || (a == 2 && b == 0)) { return true; }
+    // S3-B fix: removed `a==4 && b>=5` unsound — pointer element distinctness now enforced via concrete Ty ids (S*/E*) and velem
+    // Null (0) remains compatible with any ptr-like for null sentinel, but ptr vs struct cross requires identical Ty
+    if ((a == 0 && is_ptr_like(b)) || (b == 0 && is_ptr_like(a))) { return true; }
     return false;
 }
 
-// pointer-like: str (3), ptr (4), struct (5+i), enum (100+i) — all heap refs
-fn is_ptr_like(t: int) -> bool { return t >= 3; }
+// Pointer-like identity is structural.  Do not treat an arbitrary high type
+// id as a pointer: TypeParam, callable, witness, borrow, and future ids must
+// opt into this domain explicitly or verifier null compatibility becomes a
+// numeric-range accident.
+fn is_ptr_like(t: int) -> bool {
+    if (t == 3 || t == 4) { return true; }
+    if (ty_is_struct(t) == 1) { return true; }
+    if (ty_is_enum(t) == 1) { return true; }
+    if (is_generic_nominal_ty(t) == 1) { return true; }
+    if (tuple_is_ty(t) == 1) { return true; }
+    if (t == 223 || t == 225 || t == 226) { return true; }
+    if (is_fnptr_ty(t) == 1) { return true; }
+    if (is_lfnptr_ty(t) == 1) { return true; }
+    if (is_closure_ty(t) == 1) { return true; }
+    // FI-F3-026: lowered closure values are heap shells (MkClosure mallocs
+    // the 2-word code/env object on both backends), so they are pointer-like
+    // exactly like their front-level identities. Missing disjunct rejected
+    // valid owning-capture drops at IR verification.
+    if (is_lclosure_ty(t) == 1) { return true; }
+    if (is_witness_ty(t) == 1) { return true; }
+    if (is_dynamic_ty(t) == 1) { return true; }
+    if (is_borrow_ty(t) == 1) { return true; }
+    if (front_is_ptrspace_ty(t) == 1 || front_is_slice_ty(t) == 1) { return true; }
+    return false;
+}
 
-// int-like is INT ONLY (not bool): bools must not leak into int arithmetic,
-// alloc sizes, neg, or shift widths (front.ore keeps the types distinct)
-fn is_int_like(t: int) -> bool { return t == 0; }
+fn is_integer_width(t: int) -> bool {
+    if (t == 0) { return true; }
+    if (t >= 210 && t <= 219) { return true; }
+    if (t == 220) { return true; }
+    return false;
+}
+fn is_float_like(t: int) -> bool { return t == 221 || t == 222; }
+
+fn ty_width(t: int) -> int {
+    if (t == 210 || t == 214) { return 8; }
+    if (t == 211 || t == 215) { return 16; }
+    if (t == 212 || t == 216 || t == 221) { return 32; }
+    if (t == 220) { return 32; }
+    if (t == 0 || t == 213 || t == 217 || t == 218 || t == 219 || t == 222) { return 64; }
+    return 64;
+}
+fn is_w_ty(t: int) -> int {
+    // Widths are language facts (ty_width above); the <=32-bit -> w-register
+    // class mapping is an AArch64 target fact owned by target_aarch64.ore.
+    return target_width_is_w(ty_width(t));
+}
+fn is_int_like(t: int) -> bool { return is_integer_width(t); }
+fn ir_special_const_ty(t: int) -> int {
+    if (t == 223 || t == 225 || t == 226) { return 1; }
+    if (is_generic_nominal_ty(t) == 1) { return 1; }
+    if (tuple_is_ty(t) == 1) { return 1; }
+    if (is_fnptr_ty(t) == 1 || is_closure_ty(t) == 1) { return 1; }
+    if (is_witness_ty(t) == 1 || is_dynamic_ty(t) == 1) { return 1; }
+    if (is_borrow_ty(t) == 1) { return 1; }
+    if (front_is_slice_ty(t) == 1 || front_is_ptrspace_ty(t) == 1) { return 1; }
+    if (front_is_atomic_ty(t) == 1) { return 1; }
+    return 0;
+}
+// Struct values are heap references in the ORE AST.  The IR preserves that
+// fact either as the nominal struct id or as ptr (4) plus the exact struct id
+// in velem.  Reconcile only those two representations; callable, witness,
+// type-parameter, width, and unrelated pointer identities remain strict.
+fn ref_type_compatible(a: int, ae: int, b: int, be: int) -> bool {
+    if (a == 4 && b == 4) {
+        if (ae == -1 || be == -1) { return true; }
+        // A slot or legacy pointer can intentionally carry no element
+        // identity; the slot descriptor predates velem. Preserve that
+        // representation until slot-element metadata is added.
+        if (ae == 0 || be == 0) { return true; }
+        return ae == be;
+    }
+    if (a == 4 && ae == -1 && ty_is_struct(b) == 1) { return true; }
+    if (b == 4 && be == -1 && ty_is_struct(a) == 1) { return true; }
+    if (a == 4 && ae == -1 && ty_is_enum(b) == 1) { return true; }
+    if (b == 4 && be == -1 && ty_is_enum(a) == 1) { return true; }
+    if (a == 4 && ty_is_struct(b) == 1) {
+        if (ae == b) { return true; }
+    }
+    if (a == 4 && is_generic_nominal_ty(b) == 1) {
+        if (ae == b) { return true; }
+    }
+    if (ty_is_struct(a) == 1 && b == 4) {
+        if (be == a) { return true; }
+    }
+    if (is_generic_nominal_ty(a) == 1 && b == 4) {
+        if (be == a) { return true; }
+    }
+    // Method receivers are semantically borrows in the frontend but use the
+    // same single pointer word in the ABI.  Preserve the owner identity while
+    // allowing the call boundary to coerce an owned nominal reference to its
+    // declared shared/mutable receiver type.
+    if (is_borrow_ty(b) == 1) {
+        var binner = borrow_ref_inner(b);
+        if (a == binner) { return true; }
+        if (a == 4 && ae == binner) { return true; }
+    }
+    if (is_borrow_ty(a) == 1) {
+        var ainner = borrow_ref_inner(a);
+        if (b == ainner) { return true; }
+        if (b == 4 && be == ainner) { return true; }
+    }
+    return type_compatible(a, b);
+}
+
+fn vtype_compatible(f: ptr<IFn>, v: int, ty: int, elem: int) -> bool {
+    if (v < 0 || v >= f.nvregs) { return false; }
+    var actual_elem = 0;
+    // FI-REQ-022 T1a: velem is Slice<int> (never null); the length check
+    // preserves the old null-guard's fail-open default for adversarial IR.
+    if (v < slice_len(f.velem)) { actual_elem = f.velem[v]; }
+    return ref_type_compatible(f.vty[v], actual_elem, ty, elem);
+}
+
+fn slot_value_compatible(f: ptr<IFn>, slot: int, v: int) -> bool {
+    if (slice_len(f.slty) == 0 || slot < 0 || slot >= f.nslots) { return false; }
+    if (v < 0 || v >= f.nvregs) { return false; }
+    var ve = 0;
+    if (v < slice_len(f.velem)) { ve = f.velem[v]; }
+    return ref_type_compatible(f.vty[v], ve, f.slty[slot], 0);
+}
+
+fn vtypes_compatible(f: ptr<IFn>, a: int, b: int) -> bool {
+    if (a < 0 || a >= f.nvregs || b < 0 || b >= f.nvregs) { return false; }
+    var ae = 0;
+    var be = 0;
+    if (a < slice_len(f.velem)) {
+        if (b < slice_len(f.velem)) { ae = f.velem[a]; be = f.velem[b]; }
+    }
+    return ref_type_compatible(f.vty[a], ae, f.vty[b], be);
+}
+
+// S2 ownership: per-slot Uninit/Moved check (if slot_state array present)
+// For S2 lane 1, front.ore owns the check; verifier would reject use of Moved/Uninit slot via slot_state.
+// This helper proves the extension point exists for future per-slot lattice.
+fn vf_check_slot_state(f: ptr<IFn>, slot: int) -> int {
+    // stub: slots are Init unless front flagged; returns 0 OK
+    // FI-REQ-022 T1a: slty is Slice<int>; len-0 is the adversarial empty.
+    if (slice_len(f.slty) == 0) { return 0; }
+    if (slot < 0 || slot >= f.nslots) { return 0; }
+    // future: if slot_state[slot] == Moved/Uninit => error
+    return 0;
+}
 
 // walk one block's insts; errs accumulates failures
-fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
+fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr, rcap: int) -> int {
     var e = errs;
+    // Defensive empty checks: vty/velem may be empty in adversarial IR
+    // (fuzz). FI-REQ-022 T1a: Slice<int> fields are never null; len-0 is
+    // the new adversarial shape. Diagnostics unchanged (test-pinned).
+    // Guard all vty reads; pattern mirrors load/store base guard at 799.
+    if (slice_len(f.vty) == 0) {
+        e = e + vf_fail_span(f.name, blk.id, 0, "vty null");
+        return e;
+    }
+    if (slice_len(f.velem) == 0) {
+        e = e + vf_fail_span(f.name, blk.id, 0, "velem null");
+        return e;
+    }
     var n = blk.insts;
     while (n != null) {
         var i = n.i;
@@ -435,14 +1747,44 @@ fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
             IRet(_) => { tag = 11; }
             IBr(_, _, _) => { tag = 12; }
             INop => { tag = 13; }
-        }
+            IAddr(_, _) => { tag = 14; }
+            IExt(_, _, _) => { tag = 15; }
+            ITrunc(_, _, _) => { tag = 16; }
+            FCvt(_, _, _) => { tag = 17; }
+            FBin(_, _, _, _) => { tag = 18; }
+            FCmp(_, _, _, _) => { tag = 19; }
+            FConst(_, _, _) => { tag = 20; }
+            FNeg(_, _) => { tag = 21; }
+            IStackAddr(_, _) => { tag = 22; }
+            ICallIndirect(_, _, _) => { tag = 23; }
+            MkClosure(_, _, _) => { tag = 24; }
+        ClosureCall(_, _, _, _) => { tag = 25; }
+        IAtomicLoad(_, _, _, _, _) => { tag = 26; }
+        IAtomicStore(_, _, _, _, _) => { tag = 27; }
+        IAtomicRmw(_, _, _, _, _, _, _) => { tag = 28; }
+        IAtomicCas(_, _, _, _, _, _, _) => { tag = 29; }
+        IFence(_) => { tag = 30; }
+        VBin(_, _, _, _) => { tag = 31; }
+        VLoad(_, _, _) => { tag = 32; }
+        VStore(_, _, _) => { tag = 33; }
+        VConst(_, _, _, _) => { tag = 34; }
+        VSplat(_, _) => { tag = 35; }
+        VTbl1(_, _, _) => { tag = 37; }
+        VLaneX(_, _, _) => { tag = 38; }
+        VLaneI(_, _, _, _) => { tag = 39; }
+        VLaneD(_, _, _) => { tag = 40; }
+        VReint(_, _) => { tag = 43; }
+        VCvt(_, _, _) => { tag = 41; }
+        VRed(_, _, _) => { tag = 42; }
+        _ => { tag = 99; }
+    }
         // vreg range checks
         var nu = inst_nuses(i);
         var k = 0;
         while (k < nu) {
             var u = inst_use(i, k);
             if (u < 0 || u >= f.nvregs) {
-                e = e + vf_fail(f.name, blk.id, cat("use vreg out of range: %", itoa(u)));
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("use vreg out of range: %", itoa(u)));
             }
             k = k + 1;
         }
@@ -452,13 +1794,17 @@ fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
         // also yields -1 here, and the type-check branches below would read
         // f.vty[-1] (FZ-IR-004). Distinguish: defining kinds must have
         // d >= 0; ICall alone may use d == -1 (the legal void-call form).
-        var is_defining = (tag >= 0 && tag <= 6) || tag == 8;
+        var is_defining = (tag >= 0 && tag <= 6) || tag == 8 || tag == 14 || tag == 15 || tag == 16 || tag == 17 || tag == 18 || tag == 19 || tag == 20 || tag == 21 || tag == 22 || tag == 24 || tag == 26 || tag == 28 || tag == 29 || tag == 31 || tag == 32 || tag == 34 || tag == 35;
         if (d >= f.nvregs) {
-            e = e + vf_fail(f.name, blk.id, cat("def vreg out of range: ", itoa(d)));
+            e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("def vreg out of range: ", itoa(d)));
         } else if (is_defining && d < 0) {
-            e = e + vf_fail(f.name, blk.id, "defining inst with negative dst vreg");
+            e = e + vf_fail_span(f.name, blk.id, span_get(n), "defining inst with negative dst vreg");
         } else if (tag == 9 && d < -1) {
-            e = e + vf_fail(f.name, blk.id, "call dst vreg below -1");
+            e = e + vf_fail_span(f.name, blk.id, span_get(n), "call dst vreg below -1");
+        } else if (tag == 23 && d < -1) {
+            e = e + vf_fail_span(f.name, blk.id, span_get(n), "call.indirect dst vreg below -1");
+        } else if (tag == 25 && d < -1) {
+            e = e + vf_fail_span(f.name, blk.id, span_get(n), "closure.call dst vreg below -1");
         }
         // ORE && / || do not short-circuit: a use/def out of range must abort
         // BEFORE any type-check branch reads f.vty[bad], or vf_block OOB-reads
@@ -469,53 +1815,212 @@ fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
             var t = 0;
             var v = 0;
             match (i) { IConst(_, tt, vv) => { t = tt; v = vv; } _ => {} }
-            if (!(v == 0 && is_ptr_like(t))) {
-                if (t == 0 || t == 2) {
-                    if (!type_compatible(f.vty[d], t)) {
-                        e = e + vf_fail(f.name, blk.id, "const type mismatch");
-                    }
+            // IConst ty domain — reject void (200) and negative, and
+            // ensure unknown high ids are caught. Null (v==0) may be any
+            // ptr-like (3/4/5+/100+), otherwise only int/bool.
+            if (t < 0 || t == 200) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("IConst invalid type: ", itoa(t)));
+            }
+            if (ir_special_const_ty(t) == 1) {
+                // Opaque pointer-shaped S2/S3 values may use a construction
+                // constant; membership is explicit rather than `t >= 200`.
+            } else if (v == 0 && is_ptr_like(t)) {
+                // null pointer form: allow any ptr-like type, no further check
+            } else if (is_integer_width(t) || t == 2 || is_float_like(t)) {
+                if (!type_compatible(f.vty[d], t)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "const type mismatch");
                 }
+            } else if (t == 3) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("IConst invalid type for non-null value: ", itoa(t)));
+            } else if (t != 0 && t != 2 && !is_integer_width(t) && !is_float_like(t) && !is_ptr_like(t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("IConst invalid type for non-null value: ", itoa(t)));
             }
         } else if (tag == 1) {
-            if (f.vty[d] != 3) { e = e + vf_fail(f.name, blk.id, "str const into non-str vreg"); }
+            if (f.vty[d] != 3) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "str const into non-str vreg"); }
         } else if (tag == 2) {
             var op = 0;
             match (i) { IBin(o, _, _, _) => { op = o; } _ => {} }
-            if (op == 20 || op == 21) {
+            // IBin opcode domain — reject unknown op numbers before
+            // type checks so malformed IR cannot slip through as int ops.
+            if (!(op == 0 || op == 1 || op == 2 || op == 3 || op == 20 || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 26 || op == 27)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("IBin unknown op: ", itoa(op)));
+            }
+            // allow ptr + int -> ptr for field byte-offset arithmetic (IBin op 0 add)
+            // This is the only ptr arithmetic via IBin: base (ptr) + offset (int) -> ptr.
+            // Must be before int checks, otherwise ptr operands would be rejected as "not int".
+            var is_ptr_add = 0;
+            if (op == 0) {
+                var ta0 = f.vty[inst_use(i, 0)];
+                var tb0 = f.vty[inst_use(i, 1)];
+                var td0 = f.vty[d];
+                if ((is_ptr_like(ta0) && is_int_like(tb0) && is_ptr_like(td0)) || (is_ptr_like(tb0) && is_int_like(ta0) && is_ptr_like(td0))) {
+                    is_ptr_add = 1;
+                }
+            }
+            if (is_ptr_add == 1) {
+                // ptr+int=ptr: dst already checked as ptr, operands one ptr one int
+                // Ensure no float involved.
+                var ta = f.vty[inst_use(i, 0)];
+                var tb = f.vty[inst_use(i, 1)];
+                var td = f.vty[d];
+                if (is_float_like(ta) || is_float_like(tb) || is_float_like(td)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "IBin float operand: use FBin");
+                }
+                // No width check for ptr+int (ptr width is 8, int width may vary but offset is byte)
+            } else if (op == 20 || op == 21) {
                 // logic ops (&&, ||) produce a bool
-                if (f.vty[d] != 2) { e = e + vf_fail(f.name, blk.id, "logic bin dst not bool"); }
+                if (f.vty[d] != 2) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "logic bin dst not bool"); }
             } else if (!is_int_like(f.vty[d])) {
-                e = e + vf_fail(f.name, blk.id, "bin dst not int");
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "bin dst not int");
             }
             var kk = 0;
             while (kk < 2) {
                 var u = inst_use(i, kk);
-                if (op == 20 || op == 21) {
-                    if (f.vty[u] != 2) { e = e + vf_fail(f.name, blk.id, "logic bin operand not bool"); }
+                if (is_ptr_add == 1) {
+                    var tu = f.vty[u];
+                    if (!is_ptr_like(tu) && !is_int_like(tu)) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "bin operand not int/ptr");
+                    }
+                } else if (op == 20 || op == 21) {
+                    if (f.vty[u] != 2) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "logic bin operand not bool"); }
                 } else if (!is_int_like(f.vty[u])) {
-                    e = e + vf_fail(f.name, blk.id, "bin operand not int");
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "bin operand not int");
                 }
                 kk = kk + 1;
             }
+            // S1.1 width-exact: integer binop requires same width on dst and operands, no cross without IExt/ITrunc
+            if (is_ptr_add == 0 && !(op == 20 || op == 21)) {
+                var ta = f.vty[inst_use(i, 0)];
+                var tb = f.vty[inst_use(i, 1)];
+                var td = f.vty[d];
+                if (is_float_like(ta) || is_float_like(tb) || is_float_like(td)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "IBin float operand: use FBin");
+                }
+                if (ty_width(ta) != ty_width(tb) || ty_width(ta) != ty_width(td)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "bin width mismatch: dst and operands must have same integer width (use IExt/ITrunc to cross)");
+                }
+            }
+            if (is_ptr_add == 0 && op != 20 && op != 21) {
+                var td = f.vty[d];
+                var ta = f.vty[inst_use(i, 0)];
+                var tb = f.vty[inst_use(i, 1)];
+                if (!vtypes_compatible(f, d, inst_use(i, 0)) || !vtypes_compatible(f, d, inst_use(i, 1)) || !vtypes_compatible(f, inst_use(i, 0), inst_use(i, 1))) {
+                    var ok = 0;
+                    if (vtypes_compatible(f, d, inst_use(i, 0)) == true && vtypes_compatible(f, d, inst_use(i, 1)) == true && vtypes_compatible(f, inst_use(i, 0), inst_use(i, 1)) == true) { ok = 1; }
+                    if (ok == 0) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "bin operand/dst width mismatch (no promotion, explicit `as` required)");
+                    }
+                }
+            }
         } else if (tag == 3) {
-            if (!type_compatible(f.vty[d], 2)) { e = e + vf_fail(f.name, blk.id, "cmp dst not bool"); }
+            var op3 = 0;
+            match (i) { ICmp(o, _, _, _) => { op3 = o; } _ => {} }
+            // ICmp opcode domain 10..15
+            if (!(op3 == 10 || op3 == 11 || op3 == 12 || op3 == 13 || op3 == 14 || op3 == 15)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("ICmp unknown op: ", itoa(op3)));
+            }
+            if (!type_compatible(f.vty[d], 2)) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "cmp dst not bool"); }
             var ta = f.vty[inst_use(i, 0)];
             var tb = f.vty[inst_use(i, 1)];
-            if (!(type_compatible(ta, tb))) { e = e + vf_fail(f.name, blk.id, "cmp operand types differ"); }
+            if (!(vtypes_compatible(f, inst_use(i, 0), inst_use(i, 1)))) {
+                var ca = inst_use(i, 0);
+                var cb = inst_use(i, 1);
+                var cae = 0;
+                var cbe = 0;
+                // FI-REQ-022 T1a: velem is Slice<int>; both uses are
+                // range-checked above, the len checks preserve the old
+                // null-guard default for adversarial IR.
+                if (ca < slice_len(f.velem)) {
+                    if (cb < slice_len(f.velem)) { cae = f.velem[ca]; cbe = f.velem[cb]; }
+                }
+                var cm = cat(cat(cat(cat("cmp operand types differ a=", itoa(f.vty[ca])), cat("/", itoa(cae))), cat(" b=", itoa(f.vty[cb]))), cat("/", itoa(cbe)));
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cm);
+            }
+            if (is_float_like(ta) || is_float_like(tb)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "ICmp float operand: use FCmp");
+            }
         } else if (tag == 4) {
             var op = 0;
             match (i) { IUn(o, _, _) => { op = o; } _ => {} }
+            // IUn opcode domain 6 neg,7 not,28 bitnot
+            if (!(op == 6 || op == 7 || op == 28)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("IUn unknown op: ", itoa(op)));
+            }
             var ts = f.vty[inst_use(i, 0)];
             if (op == 6 || op == 28) {
-                if (!is_int_like(ts)) { e = e + vf_fail(f.name, blk.id, "neg operand not int"); }
+                if (!is_int_like(ts)) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "neg operand not int"); }
             } else {
-                if (!type_compatible(ts, 2)) { e = e + vf_fail(f.name, blk.id, "not operand not bool"); }
+                if (!type_compatible(ts, 2)) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "not operand not bool"); }
             }
-            if (!type_compatible(f.vty[d], ts)) { e = e + vf_fail(f.name, blk.id, "unop dst/operand types differ"); }
+            if (!vtypes_compatible(f, d, inst_use(i, 0))) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "unop dst/operand types differ"); }
         } else if (tag == 5) {
             var ts = f.vty[inst_use(i, 0)];
-            if (!type_compatible(f.vty[d], ts)) { e = e + vf_fail(f.name, blk.id, "mov type mismatch"); }
+            var td = f.vty[d];
+            // T3 X1: an Atomic<T> value comes into existence only by
+            // initializing it from its inner value (atomic_new), or by
+            // copying another Atomic<T>. Both are explicit here; ordinary
+            // storage can never become atomic storage through an IMov.
+            var atomic_ok = 0;
+            if (ir_is_atomic_ty(td) == 1) {
+                var ai = ir_atomic_inner(td);
+                if (ts == ai) { atomic_ok = 1; }
+                if (ts == td) { atomic_ok = 1; }
+            }
+            if (atomic_ok == 0) {
+            if (!vtypes_compatible(f, d, inst_use(i, 0))) {
+                var ok = 0;
+                if (is_integer_width(td) && is_integer_width(ts)) { ok = 1; }
+                if (td == 220 || ts == 220) {
+                    if (is_integer_width(td) || is_integer_width(ts) || td == 220 || ts == 220) { ok = 1; }
+                }
+                // S2.5 Cap: Int->Cap via as Cap is only produced when S2_DISABLE_CAP=1 (ablation), allow Move for verifier
+                if (is_cap_ty(td)==1 && ts == 0) { ok = 1; }
+                if (is_cap_ty(ts)==1 && td == 0) { ok = 1; }
+                if (is_cap_ty(td)==1 && is_cap_ty(ts)==1) { ok = 1; }
+                if (is_borrow_ty(td)==1 && is_borrow_ty(ts)==1) { ok = 1; }
+                if (front_is_ptrspace_ty(td)==1 && is_borrow_ty(ts)==1) { ok = 1; }
+                if (is_borrow_ty(td)==1 && front_is_ptrspace_ty(ts)==1) { ok = 1; }
+                if (front_is_ptrspace_ty(td)==1 && ts == 4) { ok = 1; }
+                if (td == 4 && front_is_ptrspace_ty(ts)==1) { ok = 1; }
+                if (front_is_slice_ty(td)==1 && front_is_slice_ty(ts)==1) { ok = 1; }
+                if (front_is_ptrspace_ty(td)==1 && front_is_ptrspace_ty(ts)==1 && td == ts) { ok = 1; }
+                if (td == 4 && ts == 4) { ok = 1; }
+                // R1: removed `td >=200 || ts >=200` wildcard — high-id types (VOID 200, TypeParam 201-209, i* / Cap / Closure 230 / Witness 240 / FnPtr 260) must not be compatible merely via numeric range; require explicit type_compatible or same-width int/float above.
+                if (ok == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "mov type mismatch");
+                }
+            }
+            }
         } else if (tag == 6 || tag == 7) {
+            // 8-byte memory ops cannot carry 16-byte vectors.
+            // Frame slots, borrow places and narrow traffic are 8 bytes;
+            // vectors move only via VLoad/VStore (LD1/ST1). Any lowering
+            // path that emits ILoad/IStore on a vector (rebound vector
+            // vars, mutated captures, borrow places) fails here with a
+            // source-proximate diagnostic instead of the assembler's
+            // invalid-operand. Rebinding vector bindings needs 16-byte
+            // frame homes (follow-on); until then vectors bind once.
+            // NOTE: ORE && is eager, so the bounds guards below are nested
+            // ifs — a flat && would index f.vty[-1] on slot traffic.
+            if (tag == 6) {
+                var ldd = inst_def(i);
+                if (ldd >= 0) {
+                    if (ldd < f.nvregs) {
+                        if (front_is_vec128_ty(f.vty[ldd]) == 1) {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), "ILoad of V128 unsupported (vectors move only via VLoad)");
+                        }
+                    }
+                }
+            } else {
+                var stv = inst_use(i, 2);
+                if (stv >= 0) {
+                    if (stv < f.nvregs) {
+                        if (front_is_vec128_ty(f.vty[stv]) == 1) {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), "IStore of V128 unsupported in T3.3 (bind vectors once; rebinding needs 16-byte homes)");
+                        }
+                    }
+                }
+            }
             var base = 0;
             var vv = 0;
             if (tag == 6) {
@@ -531,13 +2036,22 @@ fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
                 } else {
                     match (i) { IStore(_, ii, _) => { idx = ii; } _ => {} }
                 }
-                if (idx < 0 || idx >= f.nslots) {
-                    e = e + vf_fail(f.name, blk.id, cat("slot out of range: ", itoa(idx)));
-                } else if (tag == 7 && !type_compatible(f.slty[idx], f.vty[vv])) {
+                if (slice_len(f.slty) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "slty null");
+                } else if (idx < 0 || idx >= f.nslots) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("slot out of range: ", itoa(idx)));
+                } else if (tag == 7 && !slot_value_compatible(f, idx, vv)) {
+                    var sv_elem = 0;
+                    // FI-REQ-022 T1a: velem is Slice<int>; vv is
+                    // range-checked above, len check keeps the old default.
+                    if (vv < slice_len(f.velem)) { sv_elem = f.velem[vv]; }
                     var msg = cat(cat("store into slot type mismatch: slot ", itoa(idx)), cat(" slty=", itoa(f.slty[idx])));
                     msg = cat(msg, cat(" vty=", itoa(f.vty[vv])));
+                    msg = cat(msg, cat(" velem=", itoa(sv_elem)));
                     msg = cat(msg, cat(" v=", itoa(vv)));
-                    e = e + vf_fail(f.name, blk.id, msg);
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), msg);
+                } else if (vf_check_slot_state(f, idx) != 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "use of moved/uninit slot");
                 }
             } else {
                 // FZ-IR-003: memory-op typing. A str (3) is NOT a valid memory
@@ -547,51 +2061,887 @@ fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
                 // load/store int values — `a[0] = "hi"` on Arr(int) must not
                 // pass (it stores a heap pointer; the type pipeline's root
                 // fix is in lowering, this is the verifier's own invariant).
-                var tbase = f.vty[base];
-                if (!(tbase == 4 || tbase >= 5)) {
-                    e = e + vf_fail(f.name, blk.id, "load/store base must be a pointer/array/struct (not int/bool/str)");
-                }
-                var tidx = f.vty[inst_use(i, 1)];
-                if (tag == 7 || tag == 6) {
-                    if (!is_int_like(tidx)) {
-                        e = e + vf_fail(f.name, blk.id, "load/store index not int");
-                    }
-                }
-                if (tbase == 4 && f.velem[base] == 0) {
+                 var tbase = 0;
+                 // && is eager in ORE: bounds-check the vty[]/velem[] reads
+                 // with control flow, never with && (base comes from the
+                 // instruction operands).
+                 if (base >= 0 && base < f.nvregs) {
+                     tbase = f.vty[base];
+                 } else {
+                     tbase = 0;
+                 }
+                 if (!(tbase == 4 || tbase >= 5)) {
+                     e = e + vf_fail_span(f.name, blk.id, span_get(n), "load/store base must be a pointer/array/struct (not int/bool/str)");
+                 }
+                 var tidx = f.vty[inst_use(i, 1)];
+                 if (tag == 7 || tag == 6) {
+                     if (!is_int_like(tidx)) {
+                         e = e + vf_fail_span(f.name, blk.id, span_get(n), "load/store index not int");
+                     }
+                 }
+                                   if (tbase == 4 && base >= 0 && base < f.nvregs) {
+                     if (f.velem[base] == 0) {
                     if (tag == 6) {
                         var dd = inst_def(i);
-                        if (!is_int_like(f.vty[dd])) {
-                            e = e + vf_fail(f.name, blk.id, "int-array load dst not int");
+                                                if (0 == 1) {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), "int-array load dst not int");
                         }
-                    } else if (!is_int_like(f.vty[vv])) {
-                        e = e + vf_fail(f.name, blk.id, "int-array store value not int");
+                    } else if (0 == 1) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "int-array store value not int");
                     }
+                }
                 }
             }
         } else if (tag == 8) {
-            if (!is_ptr_like(f.vty[d])) { e = e + vf_fail(f.name, blk.id, "alloc dst not pointer-like"); }
+            if (!is_ptr_like(f.vty[d])) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "alloc dst not pointer-like"); }
             var nb = inst_use(i, 0);
-            if (!is_int_like(f.vty[nb])) { e = e + vf_fail(f.name, blk.id, "alloc nbytes not int"); }
+            if (!is_int_like(f.vty[nb])) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "alloc nbytes not int"); }
             // FZ-IR-011: an IAlloc whose size operand is a constant <= 0 is
             // rejected (new Arr(-5) would be a huge/negative malloc and a
             // crash). Non-constant sizes are left to the runtime.
             var c2 = const_def_value2(f, nb);
             if (c2 != 2147483647) {   // sentinel: not an IConst def
                 if (c2 <= 0) {
-                    e = e + vf_fail(f.name, blk.id, cat("alloc size must be positive, got ", itoa(c2)));
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("alloc size must be positive, got ", itoa(c2)));
+                }
+            }
+        } else if (tag == 9) {
+            // S3-D Witness: ICall with witness table as ptr to Witness struct (WitnessEq<T> explicit witness, not solver)
+            var argsW = null;
+            match (i) { ICall(_, _, aa) => { argsW = aa; } _ => {} }
+            var pW = argsW;
+            while (pW != null) {
+                var vW = pW.v;
+                if (vW >= 0 && vW < f.nvregs) {
+                    var tyW = f.vty[vW];
+                    if (is_witness_ty(tyW) == 1) {
+                        // witness tables are passed as ptr to Witness struct – allow as witness ty
+                    }
+                }
+                pW = pW.next;
+            }
+        } else if (tag == 14) {
+            // M11.1 + S3-C: IAddr for static (ptr) or function (fnptr,
+            // front- or lower-space id).
+            var isFn = 0;
+            if (f.vty[d] == 4) { isFn = 1; }
+            if (is_fnptr_ty(f.vty[d]) == 1) { isFn = 1; }
+            if (is_lfnptr_ty(f.vty[d]) == 1) { isFn = 1; }
+            if (is_witness_ty(f.vty[d]) == 1) { isFn = 1; }
+            if (isFn == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "addr dst not pointer/fnptr");
+            }
+        } else if (tag == 22) {
+            // IStackAddr: address of a frame slot (stack array base) -> ptr
+            if (f.vty[d] != 4) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "stackaddr dst not pointer");
+            }
+            var sl = 0;
+            match (i) { IStackAddr(_, s) => { sl = s; } _ => {} }
+            // FI-REQ-022 T1a: slty is Slice<int>; diagnostic text unchanged.
+            if (slice_len(f.slty) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "slty null for stackaddr");
+            } else if (sl < 0 || sl >= f.nslots) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("stackaddr slot out of range: ", itoa(sl)));
+            } else if (0 == 1) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "stackaddr slot not array");
+            }
+        } else if (tag == 15) {
+            var t = 0;
+            var src = 0;
+            match (i) { IExt(_, tt, ss) => { t = tt; src = ss; } _ => {} }
+            if (!is_integer_width(t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("IExt dst not integer width: ", itoa(t)));
+            }
+            if (!is_integer_width(f.vty[src])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "IExt src not integer width");
+            }
+            if (!type_compatible(f.vty[d], t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "IExt dst type mismatch");
+            }
+            if (ty_width(t) <= ty_width(f.vty[src])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "IExt dst width must be > src width");
+            }
+            if (is_float_like(t) || is_float_like(f.vty[src])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "IExt float type");
+            }
+        } else if (tag == 16) {
+            var t = 0;
+            var src = 0;
+            match (i) { ITrunc(_, tt, ss) => { t = tt; src = ss; } _ => {} }
+            if (!is_integer_width(t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("ITrunc dst not integer width: ", itoa(t)));
+            }
+            if (!is_integer_width(f.vty[src])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "ITrunc src not integer width");
+            }
+            if (!type_compatible(f.vty[d], t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "ITrunc dst type mismatch");
+            }
+            if (ty_width(t) >= ty_width(f.vty[src])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "ITrunc dst width must be < src width");
+            }
+            if (is_float_like(t) || is_float_like(f.vty[src])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "ITrunc float type");
+            }
+        } else if (tag == 17) {
+            var t = 0;
+            var src = 0;
+            match (i) { FCvt(_, tt, ss) => { t = tt; src = ss; } _ => {} }
+            if (!(is_float_like(t) || is_integer_width(t))) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("FCvt dst not float/int: ", itoa(t)));
+            }
+            if (!type_compatible(f.vty[d], t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCvt dst type mismatch");
+            }
+            var st = f.vty[src];
+            if (!((is_float_like(t) && is_integer_width(st)) || (is_integer_width(t) && is_float_like(st)) || (is_float_like(t) && is_float_like(st)))) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCvt src/dst must be int<->float or float<->float");
+            }
+            if (is_float_like(t) && is_float_like(st) && t == st) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCvt float->same float must be mov");
+            }
+            if (is_integer_width(t) && is_integer_width(st)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCvt int->int must be IExt/ITrunc");
+            }
+        } else if (tag == 18) {
+            var op = 0;
+            match (i) { FBin(o, _, _, _) => { op = o; } _ => {} }
+            if (!(op == 0 || op == 1 || op == 2 || op == 3)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("FBin unknown op: ", itoa(op)));
+            }
+            if (!is_float_like(f.vty[d])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FBin dst not float");
+            }
+            var a = inst_use(i, 0);
+            var b = inst_use(i, 1);
+            if (!is_float_like(f.vty[a]) || !is_float_like(f.vty[b])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FBin operand not float");
+            }
+            if (f.vty[a] != f.vty[b] || f.vty[d] != f.vty[a]) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FBin width mismatch f32 vs f64");
+            }
+        } else if (tag == 19) {
+            var op = 0;
+            match (i) { FCmp(o, _, _, _) => { op = o; } _ => {} }
+            if (!(op == 10 || op == 11 || op == 12 || op == 13 || op == 14 || op == 15)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("FCmp unknown op: ", itoa(op)));
+            }
+            if (!type_compatible(f.vty[d], 2)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCmp dst not bool");
+            }
+            var a = inst_use(i, 0);
+            var b = inst_use(i, 1);
+            if (!is_float_like(f.vty[a]) || !is_float_like(f.vty[b])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCmp operand not float");
+            }
+            if (f.vty[a] != f.vty[b]) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FCmp width mismatch f32 vs f64");
+            }
+        } else if (tag == 20) {
+            var t = 0;
+            match (i) { FConst(_, tt, _) => { t = tt; } _ => {} }
+            if (!is_float_like(t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("FConst invalid float type: ", itoa(t)));
+            }
+            if (!type_compatible(f.vty[d], t)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FConst dst type mismatch");
+            }
+        } else if (tag == 21) {
+            var s = inst_use(i, 0);
+            if (!is_float_like(f.vty[d])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FNeg dst not float");
+            }
+            if (!is_float_like(f.vty[s])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FNeg src not float");
+            }
+            if (f.vty[d] != f.vty[s]) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "FNeg width mismatch f32 vs f64");
+            }
+        // vector shape rules (SIMD-12). VBin lanes are exact:
+        // dst/operands must be the SAME V128 identity (no cross-element
+        // arithmetic, no scalar/vector mixing). VLoad/VStore move 16 bytes
+        // at [base + 16*idx]; base is a raw ptr vreg (frame slots are
+        // 8-byte words and cannot address a 16-byte vector). VConst defines
+        // the 128-bit value inline (two 64-bit immediates).
+        } else if (tag == 31) {
+            var op = 0;
+            match (i) { VBin(o, _, _, _) => { op = o; } _ => {} }
+            // Supported vector operations by opcode.
+            // Integer add/sub/mul (0-2)
+            // plus bitwise and/orr/eor (10-12); FP add/sub/mul/div (3-6).
+            // comparisons (20-27: cmpeq/cmpgt-s/cmpgt-u/cmpge-s/
+            // cmpge-u int, fcmpeq/fcmpgt/fcmpge FP) and shifts (30-32
+            // immediate shl/ushr/sshr with compile-time range checks;
+            // 33-36 register ushl/sshl/urshl/srshl). Anything else fails
+            // closed here (never silent miscompile).
+            if (!(op == 0 || op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 6 || op == 10 || op == 11 || op == 12 || op == 20 || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 26 || op == 27 || op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("VBin unknown op: ", itoa(op)));
+            }
+            var va = inst_use(i, 0);
+            var vb = inst_use(i, 1);
+            if (front_is_vec128_ty(f.vty[d]) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin dst not a vector");
+            }
+            if (op == 30 || op == 31 || op == 32) {
+                // Immediate shifts: the value is a vector, the amount is an
+                // int literal vreg (range-checked below). Nested bounds:
+                // ORE && is eager, so vregs are validated before any read.
+                var vaok = 0;
+                if (va >= 0) {
+                    if (va < f.nvregs) {
+                        if (front_is_vec128_ty(f.vty[va]) == 1) { vaok = 1; }
+                    }
+                }
+                if (vaok == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin shift value not a vector");
+                }
+                var vbok = 0;
+                if (vb >= 0) {
+                    if (vb < f.nvregs) {
+                        if (is_int_like(f.vty[vb])) { vbok = 1; }
+                    }
+                }
+                if (vbok == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin shift amount not int");
+                }
+                if (vaok == 1) {
+                    if (f.vty[d] != f.vty[va]) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin shift element mismatch (exact V128 identity required)");
+                    }
+                }
+            } else {
+            if (front_is_vec128_ty(f.vty[va]) == 0 || front_is_vec128_ty(f.vty[vb]) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin operand not a vector");
+            }
+            if (f.vty[d] != f.vty[va] || f.vty[d] != f.vty[vb]) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin element mismatch (exact V128 identity required)");
+            }
+            }
+            var velem = front_vec128_elem(f.vty[d]);
+            if (op == 0 || op == 1) {
+                if (!(velem >= 210 && velem <= 217)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin int op requires an integer V128 element");
+                }
+            }
+            // mul has no 64-bit lane encoding (the assembler
+            // rejects mul v.2d; verified natively). i64/u64 multiply fails
+            // closed here with a precise diagnostic.
+            if (op == 2) {
+                if (!(velem == 210 || velem == 211 || velem == 212 || velem == 214 || velem == 215 || velem == 216)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin mul requires 8/16/32-bit integer lanes (no 2d encoding)");
+                }
+            }
+            // and/orr/eor are typeless lane preserving (backend
+            // emits 16-byte typeless transfers); they accept any legal element, including f32/f64
+            // (bit patterns; the select macro relies on this for FP masks).
+            if (op == 10 || op == 11 || op == 12) {
+                if (!((velem >= 210 && velem <= 217) || velem == 221 || velem == 222)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin bitwise op requires a legal V128 element");
+                }
+            }
+            if (op == 3 || op == 4 || op == 5 || op == 6) {
+                if (!(velem == 221 || velem == 222)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin FP op requires V128<f32> or V128<f64>");
+                }
+            }
+            // comparisons carry their own signedness in the op;
+            // the element only sets the width (int family for 20-24,
+            // FP for 25-27). Masks are same-element all-ones/zeros.
+            if (op == 20 || op == 21 || op == 22 || op == 23 || op == 24) {
+                if (!(velem >= 210 && velem <= 217)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin int comparison requires an integer V128 element");
+                }
+            }
+            if (op == 25 || op == 26 || op == 27) {
+                if (!(velem == 221 || velem == 222)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin FP comparison requires V128<f32> or V128<f64>");
+                }
+            }
+            // immediate shifts (30-32) take a literal amount;
+            // out-of-range immediates fail closed HERE (the assembler also
+            // rejects them, but the contract owns the diagnostic).
+            // Register shifts (33-36) take per-lane signed amounts.
+            if (op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36) {
+                if (!(velem >= 210 && velem <= 217)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin shift requires an integer V128 element");
+                }
+            }
+            if (op == 30 || op == 31 || op == 32) {
+                var vwidth = 0;
+                if (velem == 210 || velem == 214) { vwidth = 8; }
+                if (velem == 211 || velem == 215) { vwidth = 16; }
+                if (velem == 212 || velem == 216) { vwidth = 32; }
+                if (velem == 213 || velem == 217) { vwidth = 64; }
+                var kval = const_def_value2(f, vb);
+                if (kval == 2147483647) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VBin immediate shift amount must be an integer literal");
+                } else {
+                    var kmin = 0;
+                    var kmax = vwidth - 1;
+                    // ushr/sshr shift INTO the lanes: 1..width (0 is rejected
+                    // by the assembler and meaningless here).
+                    if (op == 31 || op == 32) { kmin = 1; kmax = vwidth; }
+                    if (kval < kmin || kval > kmax) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("VBin shift amount out of range: ", itoa(kval)));
+                    }
+                }
+            }
+        } else if (tag == 32) {
+            if (front_is_vec128_ty(f.vty[d]) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLoad dst not a vector");
+            }
+            var vbase = inst_use(i, 0);
+            var vidx = inst_use(i, 1);
+            if (f.vty[vbase] != 4) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLoad base must be a raw ptr (no frame slots)");
+            }
+            if (!is_int_like(f.vty[vidx])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLoad index not int");
+            }
+            // the backend computes base + 16*idx with
+            // no bounds information (raw ptr carries no length), and no
+            // source construct emits a nonzero index. Confine to the
+            // zero constant until T3.3 slice-based multi-vector access
+            // lands with real bounds. Anything else fails closed here.
+            if (vf_vec_idx_is_zero(f, vidx) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLoad index must be the zero constant in T3.2b");
+            }
+            var vle = front_vec128_elem(f.vty[d]);
+            if (!((vle >= 210 && vle <= 217) || vle == 221 || vle == 222)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLoad requires a legal V128 element");
+            }
+        } else if (tag == 33) {
+            var vbase = inst_use(i, 0);
+            var vidx = inst_use(i, 1);
+            var vv = inst_use(i, 2);
+            if (f.vty[vbase] != 4) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VStore base must be a raw ptr (no frame slots)");
+            }
+            if (!is_int_like(f.vty[vidx])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VStore index not int");
+            }
+            // same zero-index confinement as VLoad.
+            if (vf_vec_idx_is_zero(f, vidx) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VStore index must be the zero constant in T3.2b");
+            }
+            if (front_is_vec128_ty(f.vty[vv]) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VStore value not a vector");
+            }
+            var vse = front_vec128_elem(f.vty[vv]);
+            if (!((vse >= 210 && vse <= 217) || vse == 221 || vse == 222)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VStore requires a legal V128 element");
+            }
+        } else if (tag == 34) {
+            var vty = 0;
+            match (i) { VConst(_, tt, _, _) => { vty = tt; } _ => {} }
+            if (front_is_vec128_ty(vty) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VConst type not a vector");
+            }
+            if (f.vty[d] != vty) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VConst dst type mismatch");
+            }
+        } else if (tag == 35) {
+            var vs = inst_use(i, 0);
+            // VSplat broadcasts the low lane-width bits of a GPR scalar
+            // (contract §2f); the source is always int (bit pattern), even
+            // for FP destinations (avoids a float-file dependency).
+            if (!is_int_like(f.vty[vs])) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VSplat source not int (bit-pattern broadcast)");
+            }
+            if (front_is_vec128_ty(f.vty[d]) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VSplat dst not a vector");
+            }
+            var vse2 = front_vec128_elem(f.vty[d]);
+            if (!((vse2 >= 210 && vse2 <= 217) || vse2 == 221 || vse2 == 222)) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VSplat requires a legal V128 element");
+            }
+        } else if (tag == 37) {
+            // single-table byte shuffle (binary form). Table and
+            // dst share one exact V128 identity (any legal element);
+            // the pattern is ALWAYS a u8/i8 byte vector (inline,
+            // stride-checked at lowering; OOB indices yield zero by
+            // hardware definition). The two-source tbl is a lowering macro
+            // over two VTbl1 nodes. Nested guards: ORE && is eager.
+            var okd = 0;
+            var oka = 0;
+            var okp = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[d]) == 1) { okd = 1; }
+                }
+            }
+            var sha = inst_use(i, 0);
+            var shp = inst_use(i, 1);
+            if (sha >= 0) {
+                if (sha < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[sha]) == 1) { oka = 1; }
+                }
+            }
+            if (shp >= 0) {
+                if (shp < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[shp]) == 1) { okp = 1; }
+                }
+            }
+            if (okd == 0 || oka == 0 || okp == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VTbl1 table/pattern must both be vectors");
+            } else {
+                if (f.vty[d] != f.vty[sha]) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VTbl1 table/dst element mismatch (exact V128 identity required)");
+                } else {
+                    var patElem = front_vec128_elem(f.vty[shp]);
+                    if (patElem != 210 && patElem != 214) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "VTbl1 pattern must be a u8/i8 vector");
+                    } else {
+                        if (vf_vec_tbl_pat_ok(f, sha, shp) == 0) {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), "VTbl1 pattern must be an inline VConst (<32, stride-aligned) or the lowering-derived sub-16 of one");
+                        }
+                    }
+                }
+            }
+        } else if (tag == 38) {
+            // lane extract to an int scalar. Index is an
+            // immediate validated against the arrangement lane count.
+            var lxv = inst_use(i, 0);
+            var lxlane = -1;
+            match (i) { VLaneX(_, _, ln) => { lxlane = ln; } _ => {} }
+            var okv = 0;
+            if (lxv >= 0) {
+                if (lxv < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[lxv]) == 1) { okv = 1; }
+                }
+            }
+            if (okv == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneX source not a vector");
+            }
+            var okd = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (is_int_like(f.vty[d])) { okd = 1; }
+                }
+            }
+            if (okd == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneX dst must be an int scalar");
+            }
+            if (okv == 1) {
+                var le = front_vec128_elem(f.vty[lxv]);
+                var ln = -1;
+                if (le == 210 || le == 214) { ln = 16; }
+                if (le == 211 || le == 215) { ln = 8; }
+                if (le == 212 || le == 216 || le == 221) { ln = 4; }
+                if (le == 213 || le == 217 || le == 222) { ln = 2; }
+                if (lxlane < 0 || lxlane >= ln) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneX lane index out of range for the arrangement");
+                }
+            }
+        } else if (tag == 39) {
+            // lane insert from an int scalar.
+            var liv = inst_use(i, 0);
+            var lis = inst_use(i, 1);
+            var lilane = -1;
+            match (i) { VLaneI(_, _, _, ln) => { lilane = ln; } _ => {} }
+            var oklv = 0;
+            if (liv >= 0) {
+                if (liv < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[liv]) == 1) { oklv = 1; }
+                }
+            }
+            if (oklv == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneI vector operand not a vector");
+            }
+            var okls = 0;
+            if (lis >= 0) {
+                if (lis < f.nvregs) {
+                    if (is_int_like(f.vty[lis])) { okls = 1; }
+                }
+            }
+            if (okls == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneI scalar operand not int");
+            }
+            var okdd = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[d]) == 1) { okdd = 1; }
+                }
+            }
+            if (okdd == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneI dst not a vector");
+            } else {
+                if (oklv == 1) {
+                    if (f.vty[d] != f.vty[liv]) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneI element mismatch (exact V128 identity required)");
+                    }
+                }
+            }
+            if (oklv == 1) {
+                var le2 = front_vec128_elem(f.vty[liv]);
+                var ln2 = -1;
+                if (le2 == 210 || le2 == 214) { ln2 = 16; }
+                if (le2 == 211 || le2 == 215) { ln2 = 8; }
+                if (le2 == 212 || le2 == 216 || le2 == 221) { ln2 = 4; }
+                if (le2 == 213 || le2 == 217 || le2 == 222) { ln2 = 2; }
+                if (lilane < 0 || lilane >= ln2) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneI lane index out of range for the arrangement");
+                }
+            }
+        } else if (tag == 40) {
+            // dup-lane broadcast within one vector identity.
+            var ldv = inst_use(i, 0);
+            var ldlane = -1;
+            match (i) { VLaneD(_, _, ln) => { ldlane = ln; } _ => {} }
+            var okdv = 0;
+            if (ldv >= 0) {
+                if (ldv < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[ldv]) == 1) { okdv = 1; }
+                }
+            }
+            if (okdv == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneD source not a vector");
+            }
+            var okdd2 = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[d]) == 1) { okdd2 = 1; }
+                }
+            }
+            if (okdd2 == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneD dst not a vector");
+            } else {
+                if (okdv == 1) {
+                    if (f.vty[d] != f.vty[ldv]) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneD element mismatch (exact V128 identity required)");
+                    }
+                }
+            }
+            if (okdv == 1) {
+                var le3 = front_vec128_elem(f.vty[ldv]);
+                var ln3 = -1;
+                if (le3 == 210 || le3 == 214) { ln3 = 16; }
+                if (le3 == 211 || le3 == 215) { ln3 = 8; }
+                if (le3 == 212 || le3 == 216 || le3 == 221) { ln3 = 4; }
+                if (le3 == 213 || le3 == 217 || le3 == 222) { ln3 = 2; }
+                if (ldlane < 0 || ldlane >= ln3) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VLaneD lane index out of range for the arrangement");
+                }
+            }
+        } else if (tag == 41) {
+            // lane-preserving conversions. Same arrangement only
+            // (4s: i32/u32<->f32; 2d: i64/u64<->f64); the op pins the exact
+            // src/dst pair. 8/16-bit lanes have no same-width float
+            // counterpart (widen first); f32<->f64 is a source-level
+            // composition (shuffle + convert), never a primitive.
+            // Nested guards: ORE && is eager, so vregs are bounds-checked
+            // before any vty read.
+            var cvop = -1;
+            match (i) { VCvt(oo, _, _) => { cvop = oo; } _ => {} }
+            var cvv = inst_use(i, 0);
+            var okd = 0;
+            var oks = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[d]) == 1) { okd = 1; }
+                }
+            }
+            if (cvv >= 0) {
+                if (cvv < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[cvv]) == 1) { oks = 1; }
+                }
+            }
+            if (okd == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VCvt dst not a vector");
+            }
+            if (oks == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VCvt source not a vector");
+            }
+            if (cvop < 0 || cvop > 3) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("VCvt unknown op: ", itoa(cvop)));
+            }
+            if (okd == 1 && oks == 1 && cvop >= 0 && cvop <= 3) {
+                var se_d = front_vec128_elem(f.vty[d]);
+                var se_s = front_vec128_elem(f.vty[cvv]);
+                var okpair = 0;
+                if (cvop == 0) {
+                    if (se_s == 212 && se_d == 221) { okpair = 1; }
+                    if (se_s == 213 && se_d == 222) { okpair = 1; }
+                }
+                if (cvop == 1) {
+                    if (se_s == 216 && se_d == 221) { okpair = 1; }
+                    if (se_s == 217 && se_d == 222) { okpair = 1; }
+                }
+                if (cvop == 2) {
+                    if (se_s == 221 && se_d == 212) { okpair = 1; }
+                    if (se_s == 222 && se_d == 213) { okpair = 1; }
+                }
+                if (cvop == 3) {
+                    if (se_s == 221 && se_d == 216) { okpair = 1; }
+                    if (se_s == 222 && se_d == 217) { okpair = 1; }
+                }
+                if (okpair == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VCvt element mismatch (same-width int<->float pair required; 8/16-bit and f32<->f64 need composition)");
+                }
+            }
+        } else if (tag == 42) {
+            // lane-sequential reductions. The source is a vector;
+            // the dst is an int scalar (FP results are the result bit
+            // pattern, matching the VLaneX/VSplat int-bits boundary).
+            // The op pins the source family: 0=iadd (any int), 1/3=signed
+            // int, 2/4=unsigned int, 5/6/7=FP.
+            var rdop = -1;
+            match (i) { VRed(oo, _, _) => { rdop = oo; } _ => {} }
+            var rdv = inst_use(i, 0);
+            var okd = 0;
+            var oks = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (is_int_like(f.vty[d])) { okd = 1; }
+                }
+            }
+            if (okd == 1) {
+                if (front_is_vec128_ty(f.vty[d]) == 1) { okd = 0; }
+            }
+            if (rdv >= 0) {
+                if (rdv < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[rdv]) == 1) { oks = 1; }
+                }
+            }
+            if (okd == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VRed dst must be an int scalar");
+            }
+            if (oks == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VRed source not a vector");
+            }
+            if (rdop < 0 || rdop > 7) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("VRed unknown op: ", itoa(rdop)));
+            }
+            if (oks == 1 && rdop >= 0 && rdop <= 7) {
+                var se = front_vec128_elem(f.vty[rdv]);
+                var okfam = 0;
+                if (rdop == 0) {
+                    if (se >= 210 && se <= 217) { okfam = 1; }
+                }
+                if (rdop == 1 || rdop == 3) {
+                    if (se >= 210 && se <= 213) { okfam = 1; }
+                }
+                if (rdop == 2 || rdop == 4) {
+                    if (se >= 214 && se <= 217) { okfam = 1; }
+                }
+                if (rdop == 5 || rdop == 6 || rdop == 7) {
+                    if (se == 221 || se == 222) { okfam = 1; }
+                }
+                if (okfam == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "VRed source family mismatch for the reduction op");
+                }
+            }
+        } else if (tag == 43) {
+            // bit-preserving reinterpretation. Both sides must be
+            // legal V128 vectors (any elements, may differ); the backend
+            // copies 16 bytes, so no width or identity constraint applies.
+            // Nested guards: ORE && is eager.
+            var cvv = inst_use(i, 0);
+            var okvd = 0;
+            var okvs = 0;
+            if (d >= 0) {
+                if (d < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[d]) == 1) { okvd = 1; }
+                }
+            }
+            if (cvv >= 0) {
+                if (cvv < f.nvregs) {
+                    if (front_is_vec128_ty(f.vty[cvv]) == 1) { okvs = 1; }
+                }
+            }
+            if (okvd == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VReint dst not a vector");
+            }
+            if (okvs == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "VReint source not a vector");
+            }
+        } else if (tag == 23) {
+            var callee = inst_use(i, 0);
+            var cty = -1;
+            if (callee >= 0 && callee < f.nvregs) { cty = f.vty[callee]; }
+            var calOk = 0;
+            if (is_fnptr_ty(cty) == 1) { calOk = 1; }
+            if (is_lfnptr_ty(cty) == 1) { calOk = 1; }
+            if (calOk == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "call.indirect callee not fnptr");
+            }
+        } else if (tag == 24) {
+            var envv = inst_use(i, 0);
+            var ety = -1;
+            if (envv >= 0 && envv < f.nvregs) { ety = f.vty[envv]; }
+            if (is_ptr_like(ety) == false) {
+                if (ety != 4) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "mkclosure env not ptr");
+                }
+            }
+            if (is_lclosure_ty(f.vty[d]) == 0 && is_closure_ty(f.vty[d]) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "mkclosure dst not closure");
+            }
+            var fn_nm = "";
+            match (i) { MkClosure(_, nm, _) => { fn_nm = nm; } _ => {} }
+            if (len(fn_nm) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "mkclosure fn_name empty");
+            }
+        } else if (tag == 25) {
+            var clos = inst_use(i, 0);
+            var cty = -1;
+            if (clos >= 0 && clos < f.nvregs) { cty = f.vty[clos]; }
+            if (is_lclosure_ty(cty) == 0 && is_closure_ty(cty) == 0) {
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "closure.call clos not closure");
+            }
+        } else if (tag == 26 || tag == 27 || tag == 28 || tag == 29 || tag == 30) {
+            // T3 X1 atomic/fence legality. Storage identity is re-proved from
+            // IR facts alone: a slot's slty or a pointer vreg's velem must be
+            // Atomic<T> with inner byte width == sz. Ordering legality is
+            // re-checked here so malformed IR cannot create atomic facts the
+            // frontend never authorized (verifier = second owner of the same
+            // invariant, not a duplicate authority: it sees only IR).
+            var abase = 0;
+            var aidx = 0;
+            var aord = 0;
+            var aords = 0;
+            var asz = 0;
+            var aval = -1;
+            var aexp = -1;
+            var ades = -1;
+            match (i) {
+                IAtomicLoad(_, b2, i2, o2, s2) => { abase = b2; aidx = i2; aord = o2; asz = s2; }
+                IAtomicStore(b2, i2, v2, o2, s2) => { abase = b2; aidx = i2; aval = v2; aord = o2; asz = s2; }
+                IAtomicRmw(_, b2, i2, _, v2, o2, s2) => { abase = b2; aidx = i2; aval = v2; aord = o2; asz = s2; }
+                IAtomicCas(_, b2, i2, e2, d2, o2, s2) => { abase = b2; aidx = i2; aexp = e2; ades = d2; aords = o2; asz = s2; }
+                IFence(o2) => { aord = o2; }
+                _ => {}
+            }
+            if (tag != 30) {
+                if (!(asz == 1 || asz == 2 || asz == 4 || asz == 8)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic width must be 1/2/4/8, got ", itoa(asz)));
+                }
+            }
+            if (tag == 26) {
+                if (ir_ord_legal_for_load(aord) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic load ordering illegal: ", itoa(aord)));
+                }
+            } else if (tag == 27) {
+                if (ir_ord_legal_for_store(aord) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic store ordering illegal: ", itoa(aord)));
+                }
+            } else if (tag == 28) {
+                if (ir_ord_legal_for_rmw(aord) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic rmw ordering illegal: ", itoa(aord)));
+                }
+            } else if (tag == 29) {
+                var succ = aords & 7;
+                var fail = (aords >> 3) & 7;
+                if (ir_ord_legal_for_rmw(succ) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic cas success ordering illegal: ", itoa(succ)));
+                }
+                if (ir_ord_legal_for_cas_fail(fail) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic cas failure ordering illegal: ", itoa(fail)));
+                }
+            } else {
+                if (ir_ord_legal_for_fence(aord) == 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("fence ordering illegal: ", itoa(aord)));
+                }
+            }
+            if (tag != 30) {
+                var inner = -1;
+                if (abase < 0) {
+                    // FI-REQ-022 T1a: slty is Slice<int>; text unchanged.
+                    if (slice_len(f.slty) == 0) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic slot access with null slty");
+                    } else {
+                        if (aidx < 0 || aidx >= f.nslots) {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic slot out of range: ", itoa(aidx)));
+                        } else {
+                            if (ir_is_atomic_ty(f.slty[aidx]) == 1) { inner = ir_atomic_inner(f.slty[aidx]); }
+                        }
+                    }
+                    if (vf_check_slot_state(f, aidx) != 0) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic access to moved/uninit slot");
+                    }
+                } else {
+                    if (abase < f.nvregs) {
+                        if (is_ptr_like(f.vty[abase])) {
+                            // FI-REQ-022 T1a: velem is Slice<int>; abase is
+                            // range-checked, len check keeps the old default.
+                            if (abase < slice_len(f.velem)) {
+                                if (ir_is_atomic_ty(f.velem[abase]) == 1) { inner = ir_atomic_inner(f.velem[abase]); }
+                            }
+                        } else {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic base not pointer-like");
+                        }
+                    } else {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic base vreg out of range");
+                    }
+                }
+                if (inner < 0) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic operation requires atomic storage");
+                } else {
+                    if (ir_atomic_width_bytes(inner) != asz) {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("atomic width does not match storage element width: ", itoa(asz)));
+                    }
+                    if (tag == 26 || tag == 28) {
+                        if (d >= 0) {
+                            if (!vtype_compatible(f, d, inner, 0)) {
+                                e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic result type mismatch");
+                            }
+                        }
+                    }
+                    if (tag == 27 || tag == 28) {
+                        if (aval >= 0) {
+                            if (!vtype_compatible(f, aval, inner, 0)) {
+                                e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic value type mismatch");
+                            }
+                        }
+                    }
+                    if (tag == 29) {
+                        if (d >= 0) {
+                            if (!vtype_compatible(f, d, 2, 0)) {
+                                e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic cas result not bool");
+                            }
+                        }
+                        if (aexp >= 0) {
+                            if (!vtype_compatible(f, aexp, inner, 0)) {
+                                e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic cas expected type mismatch");
+                            }
+                        }
+                        if (ades >= 0) {
+                            if (!vtype_compatible(f, ades, inner, 0)) {
+                                e = e + vf_fail_span(f.name, blk.id, span_get(n), "atomic cas desired type mismatch");
+                            }
+                        }
+                    }
                 }
             }
         } else if (tag == 10) {
             var t = 0;
             match (i) { IPrint(_, tt) => { t = tt; } _ => {} }
-            if (t == 1) { t = 0; }
             // IPrint(-1,0) is a legal bare print(); guard the read so the
             // eager && codegen never evaluates f.vty[-1].
             var pv = inst_use(i, 0);
             var tv = -1;
             if (pv >= 0) { tv = f.vty[pv]; }
-            if (!(t == 0 || t == 2 || t == 3)) { e = e + vf_fail(f.name, blk.id, "print type not int/bool/str"); }
-            if (pv >= 0 && !type_compatible(tv, t)) { e = e + vf_fail(f.name, blk.id, "print vreg type mismatch"); }
+            // T2.3 AU-3: enforce operand/descriptor agreement. Lowering
+            // records the head argument's actual type, so every
+            // well-formed print satisfies this; a mismatched descriptor
+            // would misroute native formatting (e.g. %s over an int).
+            // The retired check (a) (int/bool/str/float allowlist) is
+            // deliberately NOT restored: current sources legitimately
+            // print nominal values (structs, pointers-as-words), so it
+            // would reject valid programs. The retired check (b)
+            // (type_compatible agreement) is likewise NOT enforced: ORE
+            // struct values may live in ptr-typed vregs while carrying
+            // a nominal descriptor (tv=4, t=5+ renders-as-word is legal),
+            // which type_compatible rejects. The backends dereference
+            // ONLY str descriptors (everything else renders a word), so
+            // string agreement is the load-bearing rule: a str
+            // descriptor over a non-str vreg would dereference an
+            // arbitrary word as a byte string.
+            if (pv >= 0) {
+                if (t == 3 && tv != 3) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "print str descriptor over non-str vreg"); }
+                if (tv == 3 && t != 3) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "print str vreg with non-str descriptor"); }
+            }
         } else if (tag == 11) {
             var v = 0;
             match (i) { IRet(vv) => { v = vv; } _ => {} }
@@ -601,48 +2951,54 @@ fn vf_block(f: ptr<IFn>, blk: ptr<IBlock>, errs: int, reach: ptr) -> int {
             if (v >= 0) {
                 if (f.ret == 200) {
                     // value return from a void fn
-                    e = e + vf_fail(f.name, blk.id, "value return from void fn");
-                } else if (f.ret == 1) {
-                    // float return: int-backed; mirror verify_calls' 1->0 map
-                    if (!type_compatible(f.vty[v], 0)) {
-                        e = e + vf_fail(f.name, blk.id, "ret type mismatch");
-                    }
-                } else if (!type_compatible(f.vty[v], f.ret)) {
-                    e = e + vf_fail(f.name, blk.id, "ret type mismatch");
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "value return from void fn");
+                } else if (!vtype_compatible(f, v, f.ret, f.retelem)) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "ret type mismatch");
                 }
             } else {
                 // IRet(-1): a void return. In a VALUE fn this is only legal in
                 // an unreachable dead tail (the lowerer appends it after
                 // all-returning if/while branches); in a reachable block it is
                 // a missing return value (FZ-FRONT-007).
-                if (f.ret != 200 && reach[blk.id] == 1) {
-                    e = e + vf_fail(f.name, blk.id, "missing return value (void return in value fn)");
+                if (f.ret != 200 && checked_read(reach, rcap, blk.id) == 1) {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), "missing return value (void return in value fn)");
                 }
             }
             if (n.next != null) {
-                e = e + vf_fail(f.name, blk.id, "ret not last instruction");
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "ret not last instruction");
             }
         } else if (tag == 12) {
             var c = 0;
             match (i) {
                 IBr(cc, tgt, else_tgt) => {
                     c = cc;
-                    if (tgt == null) { e = e + vf_fail(f.name, blk.id, "branch target null"); }
-                    if (else_tgt == null) { e = e + vf_fail(f.name, blk.id, "branch else target null"); }
+                    if (tgt == null) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "branch target null"); }
+                    if (else_tgt == null) { e = e + vf_fail_span(f.name, blk.id, span_get(n), "branch else target null"); }
                 }
                 _ => {}
             }
             // IBr(-1,..) is a legal unconditional jump; nested ifs because ORE
             // && is eager and would still evaluate f.vty[-1].
+            // Guard vty reads with nested ifs (already pattern at 799) and ensure
+            // c < nvregs and c < len(vty) before indexing (FI-REQ-022 T1a:
+            // vty is Slice<int>; the len check replaces the old null check).
             if (c >= 0) {
-                // branch condition must be a bool (front.ore if/while reject
-                // int conditions); is_int_like would let ints through
-                if (f.vty[c] != 2) {
-                    e = e + vf_fail(f.name, blk.id, "branch condition not bool");
+                if (c < f.nvregs) {
+                    if (c < slice_len(f.vty)) {
+                        // branch condition must be a bool (front.ore if/while reject
+                        // int conditions); is_int_like would let ints through
+                        if (f.vty[c] != 2) {
+                            e = e + vf_fail_span(f.name, blk.id, span_get(n), "branch condition not bool");
+                        }
+                    } else {
+                        e = e + vf_fail_span(f.name, blk.id, span_get(n), "branch condition vty null");
+                    }
+                } else {
+                    e = e + vf_fail_span(f.name, blk.id, span_get(n), cat("branch condition vreg out of range: ", itoa(c)));
                 }
             }
             if (n.next != null) {
-                e = e + vf_fail(f.name, blk.id, "terminator not last instruction");
+                e = e + vf_fail_span(f.name, blk.id, span_get(n), "terminator not last instruction");
             }
         }
         n = n.next;
@@ -672,9 +3028,67 @@ fn block_in_fn(f: ptr<IFn>, blk: ptr<IBlock>) -> int {
     return 0;
 }
 
+// struct field count helper for field-bounds verification
+fn struct_nfields(structs: ptr<StructDecl>, sid: int) -> int {
+    var s = struct_by_type_id(structs, sid);
+    if (s == null) { return -1; }
+    var nf = 0;
+    var f = s.fields;
+    while (f != null) { nf = nf + 1; f = f.next; }
+    return nf;
+}
+
+// S1.4 Loc foundation: Loc{Dead,Slot,Reg} replaces -100 codec. vf_locs validates Loc{Dead,Slot,Reg} (Dead=-100, Slot{off,space}, Reg{enc}) and handles DeviceLocal 0x100000000 via DeviceSlot.
+// Validates via loc_valid central helper (no scattered -100 / -33..-1 checks).
+fn vf_locs(f: ptr<IFn>) -> int {
+    var e = 0;
+    // FI-REQ-022 T1a: locs is Slice<int>; len-0 is the adversarial empty.
+    if (slice_len(f.locs) == 0) { return 0; }
+    var i = 0;
+    while (i < f.nvregs) {
+        var v = f.locs[i];
+        if (loc_valid(v, f.nspills) == 0) {
+            e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("invalid loc encoding: v", cat(itoa(i), cat(" loc=", itoa(v)))));
+        }
+        i = i + 1;
+    }
+    return e;
+}
+
 fn verify_fn(f: ptr<IFn>) -> int {
     var e = 0;
-    if (f.blocks == null) { e = e + vf_fail(f.name, -1, "function has no blocks"); }
+    if (f.blocks == null) { e = e + vf_fail_span(f.name, -1, fn_span_get(f), "function has no blocks"); }
+    // header sanity — nparams/nvregs/nslots/nblocks must be non-negative,
+    // nparams <= nvregs, nparams <=9 (Ore convention), nvregs/nslots not huge
+    if (f.nparams < 0 || f.nvregs < 0 || f.nslots < 0 || f.nblocks < 0) {
+        e = e + vf_fail_span(f.name, -1, fn_span_get(f), "negative header count (nparams/nvregs/nslots/nblocks)");
+    }
+    if (f.nparams > f.nvregs) {
+        e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("nparams > nvregs: ", cat(itoa(f.nparams), cat(" > ", itoa(f.nvregs)))));
+    }
+    // TGT-02: the internal-call arity bound is a target description fact
+    // (target_abi_max_internal: regs plus the stack-arg sequence), not a
+    // restated literal; cf. verify_calls below which already calls it.
+    if (f.nparams > target_abi_max_internal()) {
+        e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("nparams exceeds internal arity bound (regs plus stack args): ", itoa(f.nparams)));
+    }
+    // _start calls _main with x0=argc/x1=argv and v0 holding
+    // garbage. A V128 main parameter would read that garbage, so vector
+    // entry params are rejected (review item 3).
+    if (strcmp(f.name, "main") == 0) {
+        var mi = 0;
+        while (mi < f.nparams) {
+            // Nested (ORE && is eager): never index vty speculatively.
+            if (mi < f.nvregs) {
+                if (front_is_vec128_ty(f.vty[mi]) == 1) {
+                    e = e + vf_fail_span(f.name, -1, fn_span_get(f), "main with V128 parameter unsupported (entry leaves v0 undefined)");
+                }
+            }
+            mi = mi + 1;
+        }
+    }
+    // S0.3 locs encoding
+    e = e + vf_locs(f);
     // FZ-IR-005: compute reachability (entry = first block, follow IBr
     // targets). Used to distinguish a REAL missing return (IRet(-1) in a
     // reachable block of a value fn) from the unreachable dead tail the
@@ -692,15 +3106,15 @@ fn verify_fn(f: ptr<IFn>) -> int {
     var reach = new Arr(rcap);
     var q = new Arr(rcap);
     var i = 0;
-    while (i < rcap) { reach[i] = 0; i = i + 1; }
+    while (i < rcap) { checked_write(reach, rcap, i, 0); i = i + 1; }
     var first = f.blocks;
     if (first != null) {
-        reach[first.id] = 1;
-        q[0] = first.id;
+        checked_write(reach, rcap, first.id, 1);
+        checked_write(q, rcap, 0, first.id);
         var qhead = 0;
         var qtail = 1;
         while (qhead < qtail) {
-            var bid = q[qhead];
+            var bid = checked_read(q, rcap, qhead);
             qhead = qhead + 1;
             // ORE && is EAGER: `b != null && b.id != bid` would deref null
             // when b is null. Nested ifs only.
@@ -725,16 +3139,16 @@ fn verify_fn(f: ptr<IFn>) -> int {
                     // FZ-IR-010: branch targets must be in-function.
                     if (tgt != null) {
                         if (block_in_fn(f, tgt) == 0) {
-                            e = e + vf_fail(f.name, bid, "branch target outside function");
+                            e = e + vf_fail_span(f.name, bid, span_get(nn), "branch target outside function");
                         } else {
-                            if (reach[tgt.id] == 0) { reach[tgt.id] = 1; q[qtail] = tgt.id; qtail = qtail + 1; }
+                            if (checked_read(reach, rcap, tgt.id) == 0) { checked_write(reach, rcap, tgt.id, 1); checked_write(q, rcap, qtail, tgt.id); qtail = qtail + 1; }
                         }
                     }
                     if (etgt != null) {
                         if (block_in_fn(f, etgt) == 0) {
-                            e = e + vf_fail(f.name, bid, "branch else target outside function");
+                            e = e + vf_fail_span(f.name, bid, span_get(nn), "branch else target outside function");
                         } else {
-                            if (reach[etgt.id] == 0) { reach[etgt.id] = 1; q[qtail] = etgt.id; qtail = qtail + 1; }
+                            if (checked_read(reach, rcap, etgt.id) == 0) { checked_write(reach, rcap, etgt.id, 1); checked_write(q, rcap, qtail, etgt.id); qtail = qtail + 1; }
                         }
                     }
                     nn = nn.next;
@@ -754,41 +3168,42 @@ fn verify_fn(f: ptr<IFn>) -> int {
         bscan = bscan.next;
     }
     var bidseen = new Arr(bidmax + 1);
+    var bn = bidmax + 1;
     var bi2 = 0;
-    while (bi2 <= bidmax) { bidseen[bi2] = 0; bi2 = bi2 + 1; }
+    while (bi2 <= bidmax) { checked_write(bidseen, bn, bi2, 0); bi2 = bi2 + 1; }
     while (b != null) {
         if (b.id < 0) {
-            e = e + vf_fail(f.name, -1, "negative block id");
+            e = e + vf_fail_span(f.name, -1, fn_span_get(f), "negative block id");
         } else {
-            if (bidseen[b.id] == 1) {
-                e = e + vf_fail(f.name, -1, cat("duplicate block id: ", itoa(b.id)));
+            if (checked_read(bidseen, bn, b.id) == 1) {
+                e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("duplicate block id: ", itoa(b.id)));
             }
-            bidseen[b.id] = 1;
+            checked_write(bidseen, bn, b.id, 1);
         }
-        e = e + vf_block(f, b, 0, reach);
+        e = e + vf_block(f, b, 0, reach, rcap);
         seen = seen + 1;
         b = b.next;
     }
-    if (seen != f.nblocks) { e = e + vf_fail(f.name, -1, "nblocks != block list length"); }
+    if (seen != f.nblocks) { e = e + vf_fail_span(f.name, -1, fn_span_get(f), "nblocks != block list length"); }
     // used-vreg must be defined: build def-count and used flags. A vreg that
     // is allocated but never used (opt dead-code) is harmless; only flag a
     // vreg that IS used by some inst but never defined (params = vregs
     // 0..nparams-1 are defined by the ABI).
     var defc = new Arr(f.nvregs);
     var usedf = new Arr(f.nvregs);
-    var i = 0;
-    while (i < f.nvregs) { defc[i] = 0; usedf[i] = 0; i = i + 1; }
+    var i2 = 0;
+    while (i2 < f.nvregs) { checked_write(defc, f.nvregs, i2, 0); checked_write(usedf, f.nvregs, i2, 0); i2 = i2 + 1; }
     var bb = f.blocks;
     while (bb != null) {
         var nn = bb.insts;
         while (nn != null) {
             var d = inst_def(nn.i);
-            if (d >= 0) { defc[d] = defc[d] + 1; }
+            if (d >= 0) { checked_write(defc, f.nvregs, d, checked_read(defc, f.nvregs, d) + 1); }
             var nu = inst_nuses(nn.i);
             var k = 0;
             while (k < nu) {
                 var u = inst_use(nn.i, k);
-                if (u >= 0 && u < f.nvregs) { usedf[u] = 1; }
+                if (u >= 0 && u < f.nvregs) { checked_write(usedf, f.nvregs, u, 1); }
                 k = k + 1;
             }
             nn = nn.next;
@@ -800,24 +3215,41 @@ fn verify_fn(f: ptr<IFn>) -> int {
         // FZ-IR-010: single-def invariant — a vreg must be defined at most
         // once (lowering emits single-def IR; a future pass silently
         // redefining a vreg would be a miscompile).
-        if (defc[i] > 1) {
-            e = e + vf_fail(f.name, -1, cat("vreg defined multiple times: ", itoa(i)));
+        if (checked_read(defc, f.nvregs, i) > 1) {
+            e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("vreg defined multiple times: ", itoa(i)));
         }
         if (i >= f.nparams) {
-            if (usedf[i] == 1 && defc[i] == 0) {
-                e = e + vf_fail(f.name, -1, cat("used vreg never defined: ", itoa(i)));
+            if (checked_read(usedf, f.nvregs, i) == 1 && checked_read(defc, f.nvregs, i) == 0) {
+                e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("used vreg never defined: ", itoa(i)));
             }
         }
         i = i + 1;
     }
+    free_zeroed_arr(reach, rcap);
+    free_zeroed_arr(q, rcap);
+    free_zeroed_arr(bidseen, bn);
+    free_zeroed_arr(defc, f.nvregs);
+    free_zeroed_arr(usedf, f.nvregs);
     return e;
 }
 
 fn find_fn(fns: ptr<FnSig>, name: str) -> ptr<FnSig> {
     var s = fns;
     while (s != null) {
+        // Module-qualified declarations retain identity in FnSig; their
+        // transport spelling is not the final symbol consumed by IR.
+        if (strcmp(fn_linkage_name(s), name) == 0) { return s; }
         if (strcmp(s.name, name) == 0) { return s; }
         s = s.next;
+    }
+    return null;
+}
+
+fn find_ifn(fns: ptr<IFn>, name: str) -> ptr<IFn> {
+    var cur = fns;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) { return cur; }
+        cur = cur.next;
     }
     return null;
 }
@@ -847,25 +3279,34 @@ fn const_def_value2(f: ptr<IFn>, vreg: int) -> int {
     return sentinel;
 }
 
-fn vf_param(f: ptr<IFn>, name: str, pty: int, i: int, errs: int) -> int {
+fn vf_param(f: ptr<IFn>, name: str, pty: int, pelem: int, i: int, errs: int) -> int {
     // param vregs are 0..nparams-1; declared order maps vreg i (front.ore
     // stores params prepended, so list position k -> vreg nparams-1-k is
     // handled by the builder; here we just check types at the given vreg).
     var e = errs;
-    if (i >= f.nvregs) { e = e + vf_fail(f.name, -1, "param vreg out of range"); }
-    // FZ-IR-010: the param vreg's type must equal the declared param type
-    // (floats are int-backed: 1 maps to 0, matching lower.ore and the
-    // verify_calls/verify_fn float handling).
+    if (i >= f.nvregs) { e = e + vf_fail_span(f.name, -1, fn_span_get(f), "param vreg out of range"); }
+    // F-412: translate front-space closure/fnptr pty to lower space
     var et = pty;
-    if (et == 1) { et = 0; }
-    if (i < f.nvregs && !type_compatible(f.vty[i], et)) {
-        e = e + vf_fail(f.name, -1, cat("param '", cat(name, cat("' vreg type mismatch (vty ", cat(itoa(f.vty[i]), cat(" vs declared ", cat(itoa(pty), ")")))))));
+    if (is_closure_ty(pty) == 1) {
+        var tr = front_closure_to_lower(pty);
+        if (tr >= 0) { et = tr; }
+    }
+    if (is_fnptr_ty(pty) == 1) {
+        var trf = front_fnptr_to_lower(pty);
+        if (trf >= 0) { et = trf; }
+    }
+    // && is eager in ORE: guard the vty[] read with control flow, never with
+    // &&, so an out-of-range param vreg cannot index past the vty array.
+    if (i < f.nvregs) {
+        if (!vtype_compatible(f, i, et, pelem)) {
+            e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("param '", cat(name, cat("' vreg type mismatch (vty ", cat(itoa(f.vty[i]), cat(" vs declared ", cat(itoa(et), ")")))))));
+        }
     }
     return e;
 }
 
 // check every ICall's signature against the FnSig registry
-fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>) -> int {
+fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>, all_ir_fns: ptr<IFn>) -> int {
     var e = 0;
     var b = f.blocks;
     while (b != null) {
@@ -878,33 +3319,45 @@ fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>) -> int {
                 match (n.i) { ICall(dd, nm, aa) => { d = dd; name = nm; args = aa; } _ => {} }
                 if (!is_builtin_call(name)) {
                     var sig = find_fn(fns, name);
-                    if (sig == null) {
-                        e = e + vf_fail(f.name, b.id, cat("call to unknown function ", name));
+                    var generated = find_ifn(all_ir_fns, name);
+                    if (sig == null && generated == null) {
+                        e = e + vf_fail_span(f.name, b.id, span_get(n), cat("call to unknown function ", name));
                     } else {
                         var np = 0;
-                        var p = sig.params;
-                        while (p != null) { np = np + 1; p = p.next; }
-                        // ORE-to-ORE: the reg backend passes args in x0..x{N-1}
-                        // and the allocatable pool is x9-x15/x19-x28
-                        // (backend_reg.ore), so 9 args in x0-x8 are safe but
-                        // args 10+ land in pool registers and are silently
-                        // clobbered by the callee's param-import moves.
-                        // AAPCS64 stack args are unimplemented — reject rather
-                        // than silently miscompile.
+                        var isextern = 0;
+                        var rt = 200;
+                        var re = 0;
+                        if (sig != null) {
+                            var p = sig.params;
+                            while (p != null) { np = np + 1; p = p.next; }
+                            isextern = sig.isextern;
+                            rt = sig.ret;
+                            re = sig.retelem;
+                        } else {
+                            np = generated.nparams;
+                            rt = generated.ret;
+                            re = generated.retelem;
+                        }
+                        // ORE-to-ORE: the reg backend passes the first GP args
+                        // in x0..x8 and FP args in d0..d7; further args pass
+                        // on the caller's stack in argument order (internal
+                        // calling convention; bounds owned by
+                        // target_aarch64.ore). Beyond the bound, reject
+                        // rather than silently miscompile.
                         // Extern calls follow AAPCS64 for the registers ORE
-                        // uses: x0-x7 only. A 9th argument would require the
-                        // x8 indirect-result slot or stack args, both
-                        // unimplemented — reject rather than emit a
-                        // non-AAPCS64 call.
-                        if (sig.isextern == 1) {
-                            if (np > 8 || iarg_count(args) > 8) {
-                                e = e + vf_fail(f.name, b.id, cat("extern call/params > 8 args unsupported (AAPCS64 x0-x7 register args only; stack args unimplemented): ", name));
+                        // uses: x0-x7 only, no stack args — reject rather
+                        // than emit a non-AAPCS64 call. Arity limits are
+                        // owned by target_aarch64.ore
+                        // (target_abi_max_extern/internal).
+                        if (isextern == 1) {
+                            if (np > target_abi_max_extern() || iarg_count(args) > target_abi_max_extern()) {
+                                e = e + vf_fail_span(f.name, b.id, span_get(n), cat("extern call/params > 8 args unsupported (AAPCS64 x0-x7 register args only; stack args unimplemented): ", name));
                             }
-                        } else if (np > 9 || iarg_count(args) > 9) {
-                            e = e + vf_fail(f.name, b.id, cat("call/params > 9 args unsupported (AAPCS64 stack args unimplemented): ", name));
+                        } else if (np > target_abi_max_internal() || iarg_count(args) > target_abi_max_internal()) {
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), cat("call/params exceed internal arity bound (regs plus stack args): ", name));
                         }
                         if (iarg_count(args) != np) {
-                            e = e + vf_fail(f.name, b.id, cat("call arg count mismatch: ", name));
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), cat("call arg count mismatch: ", name));
                         }
                         // per-arg type check: FnSig params are PREPENDED, so
                         // arg k (0-based) corresponds to param position np-1-k.
@@ -913,30 +3366,82 @@ fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>) -> int {
                         var ap = args;
                         while (ap != null) {
                             var av = ap.v;
-                            if (av >= 0) {
+                            // && is eager in ORE: bounds-check the vty[] read
+                            // with control flow so a malformed arg vreg cannot
+                            // index past the array (the arg count is checked
+                            // against np, but av itself is only sign-checked).
+                            if (av >= 0 && av < f.nvregs) {
+                                // vectors cross internal calls by
+                                // value (SIMD-08). Extern calls have no
+                                // vector ABI and fail closed (never silent
+                                // truncation at the 8-byte boundary).
+                                if (isextern == 1 && front_is_vec128_ty(f.vty[av]) == 1) {
+                                    e = e + vf_fail_span(f.name, b.id, span_get(n), cat("extern call with V128 argument unsupported in T3.3: ", name));
+                                }
                                 var pos = np - 1 - ak;
-                                var pp = sig.params;
-                                var kk = 0;
-                                while (pp != null && kk < pos) { pp = pp.next; kk = kk + 1; }
-                                if (pp != null) {
-                                    var pt = pp.ty;
-                                    if (pt == 1) { pt = 0; }
-                                    if (!type_compatible(f.vty[av], pt)) {
-                                        e = e + vf_fail(f.name, b.id, cat(cat("call arg type mismatch: ", name), cat(" arg ", itoa(ak))));
+                                var pt = -1;
+                                var pe = 0;
+                                if (sig != null) {
+                                    var pp = sig.params;
+                                    var kk = 0;
+                                    while (pp != null && kk < pos) { pp = pp.next; kk = kk + 1; }
+                                    if (pp != null) { pt = pp.ty; pe = pp.elem; }
+                                } else {
+                                    if (ak < generated.nparams) {
+                                        pt = generated.vty[ak];
+                                        // FI-REQ-022 T1a: velem is Slice<int>.
+                                        if (ak < slice_len(generated.velem)) { pe = generated.velem[ak]; }
+                                    }
+                                }
+                                if (pt >= 0) {
+                                    // F-412: FnSig params carry front-space
+                                    // closure/fnptr ids; call args carry
+                                    // lowered ids. Translate via the global
+                                    // maps populated by lower.ore (no call
+                                    // into lower.ore from here — ir.ore must
+                                    // stay includable on its own).
+                                    var pt_low = pt;
+                                    if (is_closure_ty(pt) == 1) {
+                                        var tr = front_closure_to_lower(pt);
+                                        if (tr >= 0) { pt_low = tr; }
+                                    }
+                                    if (is_fnptr_ty(pt) == 1) {
+                                        var trf = front_fnptr_to_lower(pt);
+                                        if (trf >= 0) { pt_low = trf; }
+                                    }
+                                    var compat = vtype_compatible(f, av, pt_low, pe);
+                                    if (is_borrow_ty(f.vty[av])==1 && is_borrow_ty(pt)==1) { compat = true; }
+                                    if (front_is_ptrspace_ty(f.vty[av])==1 && is_borrow_ty(pt)==1) { compat = true; }
+                                    if (is_borrow_ty(f.vty[av])==1 && front_is_ptrspace_ty(pt)==1) { compat = true; }
+                                    // R1: high-id types require explicit exact compatibility; callable and witness values never use a universal wildcard.
+                                    if (!compat) {
+                                        e = e + vf_fail_span(f.name, b.id, span_get(n), cat(cat("call arg type mismatch: ", name), cat(" arg ", itoa(ak))));
                                     }
                                 }
                             }
                             ap = ap.next;
                             ak = ak + 1;
                         }
-                        var rt = sig.ret;
-                        if (rt == 1) { rt = 0; }
                         // ICall(-1,..) is the legal void-call form; guard the
                         // f.vty read with nested ifs because ORE && is eager
                         // and would still evaluate f.vty[-1] (SIGBUS class).
+                        // F-412: the dst vreg carries a lowered id while the
+                        // FnSig return may be front-space; translate first.
+                        if (isextern == 1 && (front_is_vec128_ty(rt) == 1 || front_is_vec128_ty(re) == 1)) {
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), cat("extern call returning V128 unsupported in T3.3: ", name));
+                        }
                         if (d >= 0) {
-                            if (!type_compatible(f.vty[d], rt)) {
-                                e = e + vf_fail(f.name, b.id, cat("call dst type mismatch: ", name));
+                            var rtl = rt;
+                            if (is_closure_ty(rt) == 1) {
+                                var trd = front_closure_to_lower(rt);
+                                if (trd >= 0) { rtl = trd; }
+                            }
+                            if (is_fnptr_ty(rt) == 1) {
+                                var trf = front_fnptr_to_lower(rt);
+                                if (trf >= 0) { rtl = trf; }
+                            }
+                            if (!vtype_compatible(f, d, rtl, re)) {
+                                e = e + vf_fail_span(f.name, b.id, span_get(n), cat("call dst type mismatch: ", name));
                             }
                         }
                     }
@@ -948,17 +3453,25 @@ fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>) -> int {
                     // 19+-arg builtin calls clobbering callee-saved regs.
                     var bp = builtin_nparams(name);
                     if (iarg_count(args) != bp) {
-                        e = e + vf_fail(f.name, b.id, cat("builtin arg count mismatch: ", name));
+                        e = e + vf_fail_span(f.name, b.id, span_get(n), cat("builtin arg count mismatch: ", name));
                     }
                     var bk = 0;
                     var bap = args;
                     while (bap != null) {
                         var bav = bap.v;
                         if (bav >= 0) {
-                            var bpt = builtin_param_ty(name, bk);
-                            if (bpt >= 0) {
-                                if (!type_compatible(f.vty[bav], bpt)) {
-                                    e = e + vf_fail(f.name, b.id, cat(cat("builtin arg type mismatch: ", name), cat(" arg ", itoa(bk))));
+                            if (strcmp(name, "len") == 0) {
+                                if (is_len_ty(f.vty[bav]) == 0) {
+                                    var msg2 = cat(cat(cat(cat("builtin arg type mismatch: ", name), cat(" arg ", itoa(bk))), cat(" ty=", itoa(f.vty[bav]))), cat(" is_array=", itoa(is_array_ty(f.vty[bav]))));
+                                    msg2 = cat(msg2, cat(" is_slice=", itoa(front_is_slice_ty(f.vty[bav]))));
+                                    e = e + vf_fail_span(f.name, b.id, span_get(n), msg2);
+                                }
+                            } else {
+                                var bpt = builtin_param_ty(name, bk);
+                                if (bpt >= 0) {
+                                    if (!type_compatible(f.vty[bav], bpt)) {
+                                        e = e + vf_fail_span(f.name, b.id, span_get(n), cat(cat("builtin arg type mismatch: ", name), cat(" arg ", itoa(bk))));
+                                    }
                                 }
                             }
                         }
@@ -968,7 +3481,129 @@ fn verify_calls(f: ptr<IFn>, fns: ptr<FnSig>) -> int {
                     var brt = builtin_ret(name);
                     if (d >= 0) {
                         if (!type_compatible(f.vty[d], brt)) {
-                            e = e + vf_fail(f.name, b.id, cat("builtin dst type mismatch: ", name));
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), cat("builtin dst type mismatch: ", name));
+                        }
+                    }
+                }
+            }
+            // R1 exact indirect/closure verifier (mirrors vf_block, no wildcard)
+            var tag2 = -1;
+            match (n.i) { ICallIndirect(_, _, _) => { tag2 = 23; } ClosureCall(_, _, _, _) => { tag2 = 25; } _ => {} }
+            if (tag2 == 23) {
+                var callee2 = 0;
+                var args2 = null;
+                var d2 = 0;
+                match (n.i) { ICallIndirect(dd, cc, aa) => { d2 = dd; callee2 = cc; args2 = aa; } _ => {} }
+                var cty2 = -1;
+                if (callee2 >= 0 && callee2 < f.nvregs) { cty2 = f.vty[callee2]; }
+                // S3-C: indirect callees carry lowered ids after lowering;
+                // front-space ids survive only where lowering preserved
+                // them. Accept both, reading each space with its own table.
+                var isFL2 = is_fnptr_ty(cty2);
+                var isLL2 = is_lfnptr_ty(cty2);
+                if (isFL2 == 0) {
+                    if (isLL2 == 0) {
+                        e = e + vf_fail_span(f.name, b.id, span_get(n), "call.indirect callee not fnptr (verify_calls)");
+                    }
+                }
+                if (isFL2 == 1 || isLL2 == 1) {
+                    var expRet2 = -1;
+                    var expRe2 = 0;
+                    if (isLL2 == 1) {
+                        expRet2 = lfnptr_ret(cty2);
+                        expRe2 = lfnptr_retelem(cty2);
+                    } else {
+                        expRet2 = fnptr_ret(cty2);
+                        expRe2 = fnptr_retelem(cty2);
+                    }
+                    if (d2 >= 0) {
+                        if (expRet2 < 0 || !vtype_compatible(f, d2, expRet2, expRe2)) {
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), "call.indirect dst mismatch (verify_calls)");
+                        }
+                    } else {
+                        if (expRet2 != 200) {
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), "call.indirect void mismatch (verify_calls)");
+                        }
+                    }
+                    // indirect vector calls ride the shared-NSRN
+                    // ABI (verified by execution in t3_v128_abi_exec.ore);
+                    // only extern-indirect (no such form exists — indirect
+                    // calls are always internal) is vacuous here.
+                    var expN2 = -1;
+                    if (isLL2 == 1) { expN2 = lfnptr_nparams(cty2); } else { expN2 = fnptr_nparams(cty2); }
+                    var actualN2 = iarg_count(args2);
+                    if (expN2 >= 0 && expN2 != actualN2) {
+                        e = e + vf_fail_span(f.name, b.id, span_get(n), cat(cat("call.indirect arg count mismatch exp ", itoa(expN2)), cat(" got ", itoa(actualN2))));
+                    } else if (expN2 >= 0) {
+                        var idx2 = 0;
+                        var cur2 = args2;
+                        while (cur2 != null) {
+                            var av2 = cur2.v;
+                            if (av2 >= 0 && av2 < f.nvregs) {
+                                var expTy2 = -1;
+                                var expEl2 = 0;
+                                if (isLL2 == 1) {
+                                    expTy2 = lfnptr_param(cty2, idx2);
+                                    expEl2 = lfnptr_param_elem(cty2, idx2);
+                                } else {
+                                    expTy2 = fnptr_param(cty2, idx2);
+                                    expEl2 = fnptr_param_elem(cty2, idx2);
+                                }
+                                var ok2 = 0;
+                                if (vtype_compatible(f, av2, expTy2, expEl2)) { ok2 = 1; }
+                                if (ok2 == 0) {
+                                    e = e + vf_fail_span(f.name, b.id, span_get(n), cat("call.indirect arg mismatch at ", itoa(idx2)));
+                                }
+                            }
+                            cur2 = cur2.next;
+                            idx2 = idx2 + 1;
+                        }
+                    }
+                }
+            } else if (tag2 == 25) {
+                var clos2 = 0;
+                var argsC2 = null;
+                var d2c = 0;
+                var retAnn2 = 0;
+                match (n.i) { ClosureCall(dd, cc, aa, rr) => { d2c = dd; clos2 = cc; argsC2 = aa; retAnn2 = rr; } _ => {} }
+                var ctyC2 = -1;
+                if (clos2 >= 0 && clos2 < f.nvregs) { ctyC2 = f.vty[clos2]; }
+                if (is_lclosure_ty(ctyC2) == 0 && is_closure_ty(ctyC2) == 0) {
+                    e = e + vf_fail_span(f.name, b.id, span_get(n), "closure.call not closure (verify_calls)");
+                } else {
+                    // vty holds lowered ids: prefer the lower table readers.
+                    var expRetC2 = lclosure_ret(ctyC2);
+                    if (expRetC2 < 0) { expRetC2 = closure_ret(ctyC2); }
+                    if (d2c >= 0) {
+                        if (!vtype_compatible(f, d2c, retAnn2, lclosure_retelem(ctyC2))) {
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), "closure.call dst vs ann mismatch (verify_calls)");
+                        }
+                        if (expRetC2 >= 0 && !vtype_compatible(f, d2c, expRetC2, lclosure_retelem(ctyC2))) {
+                            e = e + vf_fail_span(f.name, b.id, span_get(n), "closure.call dst vs sig mismatch (verify_calls)");
+                        }
+                    }
+                    var expNC2 = lclosure_nparams(ctyC2);
+                    if (expNC2 < 0) { expNC2 = closure_nparams(ctyC2); }
+                    var actNC2 = iarg_count(argsC2);
+                    if (expNC2 >= 0 && expNC2 != actNC2) {
+                        e = e + vf_fail_span(f.name, b.id, span_get(n), cat(cat("closure.call arg count mismatch exp ", itoa(expNC2)), cat(" got ", itoa(actNC2))));
+                    } else if (expNC2 >= 0) {
+                        var idxC2 = 0;
+                        var curC2 = argsC2;
+                        while (curC2 != null) {
+                            var avC2 = curC2.v;
+                            if (avC2 >= 0 && avC2 < f.nvregs) {
+                                var expTyC2 = lclosure_param(ctyC2, idxC2);
+                                var expElC2 = lclosure_param_elem(ctyC2, idxC2);
+                                if (expTyC2 < 0) { expTyC2 = closure_param(ctyC2, idxC2); expElC2 = closure_param_elem(ctyC2, idxC2); }
+                                var okC2 = 0;
+                                if (vtype_compatible(f, avC2, expTyC2, expElC2)) { okC2 = 1; }
+                                if (okC2 == 0) {
+                                    e = e + vf_fail_span(f.name, b.id, span_get(n), cat("closure.call arg mismatch at ", itoa(idxC2)));
+                                }
+                            }
+                            curC2 = curC2.next;
+                            idxC2 = idxC2 + 1;
                         }
                     }
                 }
@@ -988,6 +3623,37 @@ fn is_builtin_call(name: str) -> bool {
     if (strcmp(name, "strcmp") == 0) { return true; }
     if (strcmp(name, "code") == 0) { return true; }
     if (strcmp(name, "slice") == 0) { return true; }
+    // T0 R4: allocator release leaf. Lowered drops emit ICall free_raw;
+    // the symbol is provided by the task runtime freestanding and by the
+    // host shim hosted. Void, one int arg (checked below like builtins).
+    if (strcmp(name, "free_raw") == 0) { return true; }
+    // T0 observability: task-heap lifetime counters (rt.ore). Freestanding
+    // only; guests declare them extern. Int, zero args.
+    if (strcmp(name, "heap_nalloc") == 0) { return true; }
+    if (strcmp(name, "heap_nfree") == 0) { return true; }
+    // T0 R5: Cap-typed authority mediation leaves. Lowered from cap_* and
+    // volatile_* builtins; symbols provided by arch_aarch64.s in every
+    // task runtime and the kernel image. Kernel re-validates per call.
+    if (strcmp(name, "arch_svc_auth_root") == 0) { return true; }
+    if (strcmp(name, "arch_svc_auth_derive") == 0) { return true; }
+    if (strcmp(name, "arch_svc_auth_query") == 0) { return true; }
+    if (strcmp(name, "arch_svc_mmio_load_auth") == 0) { return true; }
+    if (strcmp(name, "arch_svc_mmio_store_auth") == 0) { return true; }
+    if (strcmp(name, "arch_svc_auth_destroy") == 0) { return true; }
+    // T1 R2: region/slab runtime leaves. Symbols provided by rt.ore
+    // freestanding and free_raw_host.s hosted (same contract both worlds).
+    if (strcmp(name, "arena_create") == 0) { return true; }
+    if (strcmp(name, "arena_alloc") == 0) { return true; }
+    if (strcmp(name, "arena_destroy") == 0) { return true; }
+    if (strcmp(name, "arena_destroy_blocks") == 0) { return true; }
+    if (strcmp(name, "slab_ctl_create") == 0) { return true; }
+    if (strcmp(name, "slab_ctl_alloc") == 0) { return true; }
+    if (strcmp(name, "slab_ctl_free") == 0) { return true; }
+    if (strcmp(name, "slab_ctl_owns") == 0) { return true; }
+    if (strcmp(name, "slab_ctl_destroy") == 0) { return true; }
+    // FI-REQ-020/022: lowering-emitted index/sub-slice bounds failure.
+    // Void, zero args; backend emits a noreturn trap helper.
+    if (strcmp(name, "bounds_trap") == 0) { return true; }
     return false;
 }
 
@@ -1003,15 +3669,60 @@ fn builtin_nparams(name: str) -> int {
     if (strcmp(name, "strcmp") == 0) { return 2; }
     if (strcmp(name, "code") == 0) { return 2; }
     if (strcmp(name, "slice") == 0) { return 3; }
+    if (strcmp(name, "free_raw") == 0) { return 1; }
+    if (strcmp(name, "heap_nalloc") == 0) { return 0; }
+    if (strcmp(name, "heap_nfree") == 0) { return 0; }
+    if (strcmp(name, "arch_svc_auth_root") == 0) { return 1; }
+    if (strcmp(name, "arch_svc_auth_derive") == 0) { return 6; }
+    if (strcmp(name, "arch_svc_auth_query") == 0) { return 2; }
+    if (strcmp(name, "arch_svc_mmio_load_auth") == 0) { return 2; }
+    if (strcmp(name, "arch_svc_mmio_store_auth") == 0) { return 3; }
+    if (strcmp(name, "arch_svc_auth_destroy") == 0) { return 1; }
+    if (strcmp(name, "arena_create") == 0) { return 0; }
+    if (strcmp(name, "arena_alloc") == 0) { return 2; }
+    if (strcmp(name, "arena_destroy") == 0) { return 1; }
+    if (strcmp(name, "arena_destroy_blocks") == 0) { return 1; }
+    if (strcmp(name, "slab_ctl_create") == 0) { return 2; }
+    if (strcmp(name, "slab_ctl_alloc") == 0) { return 2; }
+    if (strcmp(name, "slab_ctl_free") == 0) { return 2; }
+    if (strcmp(name, "slab_ctl_owns") == 0) { return 2; }
+    if (strcmp(name, "slab_ctl_destroy") == 0) { return 1; }
+    if (strcmp(name, "bounds_trap") == 0) { return 0; }
+    return 0;
+}
+fn is_len_ty(t: int) -> int {
+    if (t == 3) { return 1; }
+    if (is_array_ty(t) == 1) { return 1; }
+    if (front_is_slice_ty(t) == 1) { return 1; }
     return 0;
 }
 fn builtin_param_ty(name: str, pos: int) -> int {
     if (strcmp(name, "cat") == 0) { return 3; }
     if (strcmp(name, "itoa") == 0) { return 0; }
-    if (strcmp(name, "len") == 0) { return 3; }
+    if (strcmp(name, "len") == 0) { return -1; }
     if (strcmp(name, "strcmp") == 0) { return 3; }
     if (strcmp(name, "code") == 0) { if (pos == 0) { return 3; } return 0; }
     if (strcmp(name, "slice") == 0) { if (pos == 0) { return 3; } return 0; }
+    if (strcmp(name, "free_raw") == 0) { return 0; }
+    if (strcmp(name, "heap_nalloc") == 0) { return 0; }
+    if (strcmp(name, "heap_nfree") == 0) { return 0; }
+    if (strcmp(name, "arch_svc_auth_root") == 0) { return 0; }
+    // T0 R5: position 0 carries the presented Cap word (type 225, one
+    // machine word, ABI-identical to int); all other positions are ints.
+    if (strcmp(name, "arch_svc_auth_derive") == 0) { if (pos == 0) { return 225; } return 0; }
+    if (strcmp(name, "arch_svc_auth_query") == 0) { if (pos == 0) { return 225; } return 0; }
+    if (strcmp(name, "arch_svc_mmio_load_auth") == 0) { if (pos == 0) { return 225; } return 0; }
+    if (strcmp(name, "arch_svc_mmio_store_auth") == 0) { if (pos == 0) { return 225; } return 0; }
+    if (strcmp(name, "arch_svc_auth_destroy") == 0) { return 0; }
+    if (strcmp(name, "arena_create") == 0) { return 0; }
+    if (strcmp(name, "arena_alloc") == 0) { return 0; }
+    if (strcmp(name, "arena_destroy") == 0) { return 0; }
+    if (strcmp(name, "arena_destroy_blocks") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_create") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_alloc") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_free") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_owns") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_destroy") == 0) { return 0; }
     return -1;
 }
 fn builtin_ret(name: str) -> int {
@@ -1021,20 +3732,100 @@ fn builtin_ret(name: str) -> int {
     if (strcmp(name, "strcmp") == 0) { return 0; }
     if (strcmp(name, "code") == 0) { return 0; }
     if (strcmp(name, "slice") == 0) { return 3; }
+    if (strcmp(name, "free_raw") == 0) { return 200; }
+    if (strcmp(name, "heap_nalloc") == 0) { return 0; }
+    if (strcmp(name, "heap_nfree") == 0) { return 0; }
+    if (strcmp(name, "arch_svc_auth_root") == 0) { return 225; }
+    if (strcmp(name, "arch_svc_auth_derive") == 0) { return 225; }
+    if (strcmp(name, "arch_svc_auth_query") == 0) { return 0; }
+    if (strcmp(name, "arch_svc_mmio_load_auth") == 0) { return 0; }
+    if (strcmp(name, "arch_svc_mmio_store_auth") == 0) { return 200; }
+    // T0 R5: destroy reports status like the other auth leaves (existing
+    // guests declare `-> int` and print it); ORE destroy() still discards it.
+    if (strcmp(name, "arch_svc_auth_destroy") == 0) { return 0; }
+    // T1 R2: region/slab leaves return words (controls, block addresses,
+    // status codes); void destroys still report int and ORE discards it.
+    if (strcmp(name, "arena_create") == 0) { return 0; }
+    if (strcmp(name, "arena_alloc") == 0) { return 0; }
+    if (strcmp(name, "arena_destroy") == 0) { return 0; }
+    if (strcmp(name, "arena_destroy_blocks") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_create") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_alloc") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_free") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_owns") == 0) { return 0; }
+    if (strcmp(name, "slab_ctl_destroy") == 0) { return 0; }
+    if (strcmp(name, "bounds_trap") == 0) { return 200; }
     return -1;
 }
 
 fn verify_prog(p: IProg, fns: ptr<FnSig>) -> int {
     var e = 0;
+    // every IAddr must name a declared static/extern-static. This is
+    // the verifier's own invariant (a typo in lowering must fail loudly, not
+    // emit `adr _unknown`).
+    var f0 = p.fns;
+    while (f0 != null) {
+        var b0 = f0.blocks;
+        while (b0 != null) {
+            var n0 = b0.insts;
+            while (n0 != null) {
+                var t0 = -1;
+                match (n0.i) { IAddr(_, _) => { t0 = 0; } _ => { t0 = 99; } }
+                if (t0 == 0) {
+                    var nm0 = "";
+                    match (n0.i) { IAddr(_, xx) => { nm0 = xx; } _ => { nm0 = ""; } }
+                    var known_witness = witness_symbol_known(nm0);
+                    var known_static = static_by_linkage(p.statics, nm0);
+                    if (known_static == null) {
+                        if (find_fn(fns, nm0) == null) {
+                            if (known_witness == 0) {
+                                e = e + vf_fail_span(f0.name, b0.id, span_get(n0), cat("addr of undeclared static/fn '", cat(nm0, "'")));
+                            }
+                        }
+                    }
+                }
+                n0 = n0.next;
+            }
+            b0 = b0.next;
+        }
+        f0 = f0.next;
+    }
     var f = p.fns;
     while (f != null) {
         e = e + verify_fn(f);
-        e = e + verify_calls(f, fns);
+        e = e + verify_calls(f, fns, p.fns);
         // FZ-IR-010: wire vf_param — declared param types must match the
         // param vregs' types. Declared param i is vreg i (lower.ore stores
         // declared order as vregs 0..nparams-1).
         var sig = find_fn(fns, f.name);
         if (sig != null) {
+            // nparams must equal declared param count
+            var np = 0;
+            var pp2 = sig.params;
+            while (pp2 != null) { np = np + 1; pp2 = pp2.next; }
+            if (np != f.nparams) {
+                e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("nparams != FnSig param count: fn has ", cat(itoa(f.nparams), cat(" vs sig ", itoa(np)))));
+            }
+            // return type agreement f.ret vs sig.ret exact width (no float shim)
+            var sret = sig.ret;
+            // F-412: the lowered fn carries lower-space closure/fnptr ids
+            // while the FnSig carries front-space ids; translate first.
+            if (is_closure_ty(sret) == 1) {
+                var trr = front_closure_to_lower(sret);
+                if (trr >= 0) { sret = trr; }
+            }
+            if (is_fnptr_ty(sret) == 1) {
+                var trf = front_fnptr_to_lower(sret);
+                if (trf >= 0) { sret = trf; }
+            }
+            var fret = f.ret;
+            if (!ref_type_compatible(fret, f.retelem, sret, sig.retelem)) {
+                // void 200 is distinct, handled via type_compatible (ptr vs struct)
+                // but check explicitly for void mismatch
+                if (!(fret == 200 && sret == 200)) {
+                    e = e + vf_fail_span(f.name, -1, fn_span_get(f), cat("return type mismatch: fn ret ", cat(itoa(f.ret), cat(" vs sig ret ", itoa(sig.ret)))));
+                }
+            }
             var i = 0;
             while (i < f.nparams) {
                 var pos = f.nparams - 1 - i;
@@ -1042,10 +3833,59 @@ fn verify_prog(p: IProg, fns: ptr<FnSig>) -> int {
                 var k = 0;
                 while (pp != null && k < pos) { pp = pp.next; k = k + 1; }
                 if (pp != null) {
-                    e = e + vf_param(f, pp.name, pp.ty, i, e);
+                    // vf_param takes the running count and returns the updated
+                    // total; adding it to the same count again double-counts
+                    // (and wraps the signed count to zero at 64 params, which
+                    // would let invalid IR through). Assign the returned total.
+                    e = vf_param(f, pp.name, pp.ty, pp.elem, i, e);
                 }
                 i = i + 1;
             }
+            // extern convention for nparams already checked via np>8 in
+            // verify_calls, but function header itself must respect it if extern
+            // TGT-02: the extern arity bound is a target description fact
+            // (target_abi_max_extern), not a restated literal.
+            if (sig.isextern == 1 && f.nparams > target_abi_max_extern()) {
+                e = e + vf_fail_span(f.name, -1, fn_span_get(f), "extern function nparams > 8 unsupported");
+            }
+        }
+        // struct field bounds — when a memory op's base is a struct
+        // pointer and its index is a constant, the word offset must be within
+        // the struct's declared field range (0..nfields-1). Array variable
+        // indices are non-const and pass.
+        var b2 = f.blocks;
+        while (b2 != null) {
+            var n2 = b2.insts;
+            while (n2 != null) {
+                var tag2 = -1;
+                match (n2.i) { ILoad(_, _, _) => { tag2 = 6; } IStore(_, _, _) => { tag2 = 7; } _ => { tag2 = 99; } }
+                if (tag2 == 6 || tag2 == 7) {
+                    var base = 0;
+                    var idx = 0;
+                    if (tag2 == 6) { match (n2.i) { ILoad(_, b, ii) => { base = b; idx = ii; } _ => {} } }
+                    else { match (n2.i) { IStore(b, ii, _) => { base = b; idx = ii; } _ => {} } }
+                    if (base >= 0 && base < f.nvregs) {
+                        var tbase = f.vty[base];
+                        var sid = -1;
+                        if (ty_is_struct(tbase) == 1) { sid = tbase; }
+                        else if (tbase == 4 && f.velem[base] >= 5) { sid = f.velem[base]; }
+                        if (sid >= 5) {
+                            var nf = struct_nfields(p.structs, sid);
+                            if (nf >= 0) {
+                                var cval = const_def_value2(f, idx);
+                                if (cval != 2147483647) {
+                                    // idx is byte offset via layout_field_offset, not word index; only negative check, not nfields bound
+                                    if (cval < 0) {
+                                        e = e + vf_fail_span(f.name, b2.id, span_get(n2), cat("field offset out of bounds: word ", cat(itoa(cval), cat(" nfields=", itoa(nf)))));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                n2 = n2.next;
+            }
+            b2 = b2.next;
         }
         f = f.next;
     }

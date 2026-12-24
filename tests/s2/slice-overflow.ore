@@ -1,0 +1,9 @@
+// slice-overflow: offset overflow
+fn main() -> int {
+    let p: ptr<int, Heap> = new Arr(3);
+    p[0] = 1;
+    let q = p + 1000000;
+    let v = *q;
+    print(v);
+    return 0;
+}

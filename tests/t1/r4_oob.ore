@@ -1,0 +1,21 @@
+// r4_oob.ore -- T1 R4 checked-index trap proof (QEMU-only).
+// Out-of-range String indexing traps loud through the checked bounds
+// lane (the same governing code-bounds rule as R3): PRE prints, the
+// "index out of range" diagnostic follows, POST never prints. Pinned by
+// t1_r4_gate (present/present/absent).
+#include "../../stdlib/string.ore"
+
+fn main() -> int {
+    var r = string_from_str("ab");
+    match (r) {
+        SOk(s) => {
+            print("R4-OOB-PRE");
+            var v = string_get(&s, 5);
+            print("R4-OOB-POST");
+            if (v == 0 - 1) { print("unreached"); }
+            string_destroy(s);
+        }
+        SErr(e) => { print("FAIL mk"); return 1; }
+    }
+    return 0;
+}

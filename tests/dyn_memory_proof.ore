@@ -1,0 +1,377 @@
+#include "stdlib/arch.ore"
+extern fn arch_svc_auth_derive(parent: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_auth_revoke(target: int) -> int;
+extern fn arch_svc_auth_destroy(target: int) -> int;
+extern fn arch_svc_dyn_alloc(parent: int, holder: int, size: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_dyn_map(authId: int, vaddr: int, size: int, rights: int) -> int;
+extern fn arch_svc_dyn_free(authId: int) -> int;
+extern fn arch_mmio_read64(addr: int) -> int;
+extern fn arch_mmio_write64(addr: int, val: int);
+
+fn uart_putc(c: int) {
+    // raw EL0 UART is EL1-only; use authority-checked SVC 1 path.
+    arch_svc_putchar(c);
+}
+fn print_str(s: str) {
+    var i = 0;
+    var n = len(s);
+    while (i < n) {
+        uart_putc(code(s, i));
+        i = i + 1;
+    }
+}
+fn print_int(v: int) {
+    if (v < 0) { uart_putc(45); v = 0 - v; }
+    if (v == 0) { uart_putc(48); return; }
+    var buf = new Arr(20);
+    var len = 0;
+    var tmp = v;
+    while (tmp > 0) {
+        buf[len] = tmp % 10;
+        tmp = tmp / 10;
+        len = len + 1;
+    }
+    var i = len - 1;
+    while (i >= 0) {
+        uart_putc(48 + buf[i]);
+        i = i - 1;
+    }
+}
+fn check(name: str, cond: bool) -> int {
+    if (cond) {
+        print_str("PASS ");
+        print_str(name);
+        print_str("\n");
+        return 1;
+    } else {
+        print_str("FAIL ");
+        print_str(name);
+        print_str("\n");
+        return 0;
+    }
+}
+fn _ore_task() -> int {
+    var passed = 0;
+    var total = 0;
+    // Use heap authority 5 (0x42000000-0xC0000000 RW holder 3) as parent
+    // DYN pool is at 0x43000000-0x43100000, inside heap
+    var heap_parent = 5;
+    // M4-P1: valid allocation
+    total = total + 1;
+    var id1 = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+    if (check("M4-P1 alloc valid", id1 != -1) == 1) { passed = passed + 1; }
+    // M4-N1: fabricated parent
+    total = total + 1;
+    var id_fab = arch_svc_dyn_alloc(999, 3, 4096, 0, 0);
+    if (check("M4-N1 fabricated parent", id_fab == -1) == 1) { passed = passed + 1; }
+    // M4-N2: wrong principal's authority (priv0 id 16 holder 1)
+    total = total + 1;
+    var id_cross = arch_svc_dyn_alloc(16, 3, 4096, 0, 0);
+    if (check("M4-N2 cross-principal alloc", id_cross == -1) == 1) { passed = passed + 1; }
+    // M4-N3: allocation outside parent bounds (try to allocate beyond heap)
+    // Our dyn_alloc always allocates inside pool (0x43000000), which is inside heap, so to test bounds we need to try via auth_derive with bad bounds
+    // Instead test that dyn_alloc with heap parent but requesting size that would exceed pool is handled (should succeed if within pool, but we test with a huge size)
+    total = total + 1;
+    var id_big = arch_svc_dyn_alloc(heap_parent, 3, 0x200000, 0, 0);
+    if (check("M4-N3 big alloc fails or succeeds", id_big == -1) == 1) { passed = passed + 1; }
+    // If big alloc succeeded, free it
+    if (id_big != -1) { arch_svc_dyn_free(id_big); }
+    // M4-P2: real mapping and EL0 access
+    if (id1 != -1) {
+        total = total + 1;
+        var r = arch_svc_dyn_map(id1, 0x43000000, 4096, 0);
+        if (check("M4-P2 map valid", r == 0) == 1) { passed = passed + 1; }
+        total = total + 1;
+        // EL0 write/read
+        arch_mmio_write8(0x43000000, 42);
+        var v = arch_mmio_read8(0x43000000);
+        if (check("M4-P2 EL0 R/W", v == 42) == 1) { passed = passed + 1; }
+        // M4-P3: rights attenuation RO
+        total = total + 1;
+        var id_ro = arch_svc_dyn_alloc(heap_parent, 3, 4096, 2, 0);
+        var ok_ro = 0;
+        if (id_ro != -1) {
+            // Map RO at 0x43001000. The kernel maps rights==2 as hardware RO
+            // (AP=3), so reads succeed and writes fault. Write denial is
+            // probed deliberately at the end of the proof and asserted
+            // host-side (ISOL-KILL EC=24 W=1 VA=0x43001000); this check must
+            // never assert write success — that would pass exactly when the
+            // hardware-RO mechanism is broken.
+            var r2 = arch_svc_dyn_map(id_ro, 0x43001000, 4096, 2);
+            if (r2 == 0) {
+                // The allocator zeroes every allocation, so a read proves the
+                // AP=3 mapping is live and readable.
+                if (arch_mmio_read8(0x43001000) == 0) { ok_ro = 1; }
+            }
+        }
+        if (check("M4-P3 RO alloc/map + read", ok_ro == 1) == 1) { passed = passed + 1; }
+        // Test that RW map for RO authority fails
+        total = total + 1;
+        var r3 = 0;
+        if (id_ro != -1) {
+            r3 = arch_svc_dyn_map(id_ro, 0x43001000, 4096, 0);
+        }
+        if (check("M4-N4 RW map for RO fails", r3 == -1) == 1) { passed = passed + 1; }
+        // M4-P4: cross-principal delegation
+        total = total + 1;
+        var id_deleg = arch_svc_dyn_alloc(heap_parent, 1, 4096, 0, 0);
+        var ok_deleg = 0;
+        if (id_deleg != -1) {
+            // Try to map as compiler (holder 1, cur 3) should fail
+            var r4 = arch_svc_dyn_map(id_deleg, 0x43002000, 4096, 0);
+            if (r4 == -1) { ok_deleg = 1; }
+        }
+        if (check("M4-P4 cross-principal map fails", ok_deleg == 1) == 1) { passed = passed + 1; }
+        // Clean up deleg test
+        if (id_deleg != -1) { arch_svc_dyn_free(id_deleg); }
+        // M4-P5: revoke realization - need to test descendant invalidation
+        // Create a parent allocation and a child via derive
+        total = total + 1;
+        var id_parent = arch_svc_dyn_alloc(heap_parent, 3, 8192, 0, 1);
+        var ok_p5 = 0;
+        if (id_parent != -1) {
+            // Derive a child from it at 0x43002000 subrange
+            var child = arch_svc_auth_derive(id_parent, 3, 0x43002000, 0x43003000, 0, 0);
+            if (child != -1) {
+                var r5 = arch_svc_dyn_map(child, 0x43002000, 4096, 0);
+                if (r5 == 0) {
+                    // Write to child mapping
+                    arch_mmio_write8(0x43002000, 77);
+                    // Revoke parent (should keep parent, kill child)
+                    var rev = arch_svc_auth_revoke(id_parent);
+                    if (rev == 0) {
+                        // Child mapping should be unmapped (EL0 access should fault, but we test that map with child now fails)
+                        var r6 = arch_svc_dyn_map(child, 0x43002000, 4096, 0);
+                        if (r6 == -1) { ok_p5 = 1; }
+                        // Parent should still be valid, try to map parent's other part
+                        var r7 = arch_svc_dyn_map(id_parent, 0x43000000, 4096, 0);
+                        // Parent's mapping at 0x43000000 should still be valid (but we already have mapping there, so overlap would fail, so we test that parent still alive via derive)
+                        var child2 = arch_svc_auth_derive(id_parent, 3, 0x43003000, 0x43004000, 0, 0);
+                        if (child2 != -1) { ok_p5 = ok_p5 + 0; } // just check we can still derive from parent
+                    }
+                }
+            }
+        }
+        // Simplified check for P5
+        if (check("M4-P5 revoke descendant", ok_p5 == 1) == 1) { passed = passed + 1; }
+        // Clean up parent
+        if (id_parent != -1) { arch_svc_dyn_free(id_parent); }
+        // M4-P6: destroy
+        total = total + 1;
+        var id_d = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        var ok_d = 0;
+        if (id_d != -1) {
+            var r8 = arch_svc_dyn_map(id_d, 0x43002000, 4096, 0);
+            if (r8 == 0) {
+                var des = arch_svc_dyn_free(id_d);
+                if (des == 0) {
+                    var r9 = arch_svc_dyn_map(id_d, 0x43002000, 4096, 0);
+                    if (r9 == -1) { ok_d = 1; }
+                }
+            }
+        }
+        if (check("M4-P6 destroy", ok_d == 1) == 1) { passed = passed + 1; }
+        // M4-P7/P8/P9: reclaim, reuse, zeroing. id1 must be freed BEFORE the
+        // reuse probe: only then does first-fit hand id1's block (0x43000000)
+        // to id_a, and only then is the old mapping gone, so the new map at
+        // 0x43000000 is not an overlap and the reused block is really the
+        // freed one (zeroed by the free path).
+        if (id1 != -1) { arch_svc_dyn_free(id1); }
+        total = total + 1;
+        var id_a = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        var base_a = 0x43000000;
+        var ok_reuse = 0;
+        if (id_a != -1) {
+            var ra = arch_svc_dyn_map(id_a, base_a, 4096, 0);
+            if (ra == 0) {
+                arch_mmio_write8(base_a, 123);
+                var va = arch_mmio_read8(base_a);
+                if (va == 123) {
+                    var fr = arch_svc_dyn_free(id_a);
+                    if (fr == 0) {
+                        // Old id should fail
+                        var r_old = arch_svc_dyn_map(id_a, base_a, 4096, 0);
+                        if (r_old == -1) {
+                            // Allocate again, should reuse same phys base with new id
+                            var id_b = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+                            if (id_b != -1 && id_b != id_a) {
+                                var rb = arch_svc_dyn_map(id_b, base_a, 4096, 0);
+                                if (rb == 0) {
+                                    var vb = arch_mmio_read8(base_a);
+                                    if (vb == 0) { // zeroed
+                                        ok_reuse = 1;
+                                    }
+                                    arch_mmio_write8(base_a, 99);
+                                    arch_svc_dyn_free(id_b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (check("M4-P7/8/9 reuse zeroed", ok_reuse == 1) == 1) { passed = passed + 1; }
+        // id1 was already freed before the P7/8/9 reuse probe (the N5 double-free
+        // below re-checks it). id_ro is deliberately kept live: its AP=3
+        // mapping at 0x43001000 is the target of the hardware write-denial
+        // probe that runs after the summary lines.
+        // Test double free should fail
+        total = total + 1;
+        var df = arch_svc_dyn_free(id1);
+        if (check("M4-N5 double free fails", df == -1) == 1) { passed = passed + 1; }
+        // M13.4F: kind must be heap
+        total = total + 1;
+        var id_kind = arch_svc_dyn_alloc(2, 3, 4096, 0, 0);
+        if (check("M13.4F kind must be heap", id_kind == -1) == 1) { passed = passed + 1; }
+        if (id_kind != -1) { arch_svc_dyn_free(id_kind); }
+        // M13.4F: kalloc exclusion
+        total = total + 1;
+        var k1 = arch_svc_alloc(4096);
+        var ok_kalloc = 1;
+        if (k1 == 0x43000000) { ok_kalloc = 0; }
+        if (k1 != 0) { arch_svc_free(k1, 4096); }
+        if (check("M13.4F kalloc not in dyn pool", ok_kalloc == 1) == 1) { passed = passed + 1; }
+        // M13.4F: malformed
+        total = total + 1;
+        var id_bad = arch_svc_dyn_alloc(heap_parent, 3, -1, 0, 0);
+        if (check("M13.4F bad size -1", id_bad == -1) == 1) { passed = passed + 1; }
+        total = total + 1;
+        var id_zero = arch_svc_dyn_alloc(heap_parent, 3, 0, 0, 0);
+        if (check("M13.4F zero size", id_zero == -1) == 1) { passed = passed + 1; }
+        // M13.4F: overlap
+        total = total + 1;
+        var id_o1 = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        var id_o2 = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        var ok_overlap = 0;
+        if (id_o1 != -1 && id_o2 != -1) {
+            var ro1 = arch_svc_dyn_map(id_o1, 0x43000000, 4096, 0);
+            var ro2 = arch_svc_dyn_map(id_o2, 0x43000000, 4096, 0);
+            if (ro1 == 0 && ro2 == -1) { ok_overlap = 1; }
+            arch_svc_dyn_free(id_o1);
+            arch_svc_dyn_free(id_o2);
+        } else {
+            if (id_o1 != -1) { arch_svc_dyn_free(id_o1); }
+            if (id_o2 != -1) { arch_svc_dyn_free(id_o2); }
+        }
+        if (check("M13.4F overlap", ok_overlap == 1) == 1) { passed = passed + 1; }
+        // M13.4F: capacity
+        total = total + 1;
+        var cap_ok = 1;
+        var cap_ids = new Arr(33);
+        var cap_n = 0;
+        while (cap_n < 33) {
+            var cid = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+            if (cid == -1) { break; }
+            cap_ids[cap_n] = cid;
+            cap_n = cap_n + 1;
+        }
+        var cid_extra = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        if (cid_extra != -1) { cap_ok = 0; arch_svc_dyn_free(cid_extra); }
+        var ci = 0;
+        while (ci < cap_n) {
+            arch_svc_dyn_free(cap_ids[ci]);
+            ci = ci + 1;
+        }
+        if (check("M13.4F capacity", cap_ok == 1) == 1) { passed = passed + 1; }
+        // M13.4G: A->B delegation where B actually maps/uses via TCB 1
+        total = total + 1;
+        var ok_ab = 0;
+        // id_ab must really cover the child range [0x43002000, 0x43003000):
+        // a 0x3000-byte allocation spans that range from either first-fit
+        // base (0x43000000 when the pool is fully free, 0x43002000 while
+        // id_ro holds 0x43001000), so B's map of the derived child is backed
+        // by a real allocation — never by a hole.
+        var id_ab = arch_svc_dyn_alloc(heap_parent, 3, 0x3000, 0, 1);
+        if (id_ab != -1) {
+            var child_ab = arch_svc_auth_derive(id_ab, 1, 0x43002000, 0x43003000, 0, 0);
+            if (child_ab != -1) {
+                // A (3) must fail to map B's child
+                var r_ab_fail = arch_svc_dyn_map(child_ab, 0x43002000, 4096, 0);
+                if (r_ab_fail == -1) {
+                    // Drive B (1) via kernel mbox (M13.5: UART scratch is EL1-only)
+                    var tries = 0;
+                    while (tries < 100) {
+                        if (arch_svc_mbox_recv() == 0) { break; }
+                        tries = tries + 1;
+                    }
+                    arch_svc_mbox_send(1, 1, child_ab);
+                    var spin = 0;
+                    var res = -2;
+                    while (spin < 500) {
+                        var packed = arch_svc_mbox_recv();
+                        if (packed != 0) {
+                            // task_a replies via mbox_send(target=3, cmd=result, arg=0);
+                            // mbox_recv packs (cmd<<32)|arg, so the result is the high word.
+                            res = packed >> 32;
+                            break;
+                        }
+                        spin = spin + 1;
+                    }
+                    if (res == 1) { ok_ab = 1; }
+                    // Cleanup B's mapping via destroy (B's mapping is at 0x43002000, but we can destroy the authority which will unmap)
+                }
+            }
+            arch_svc_dyn_free(id_ab);
+            if (child_ab != -1) {
+                // After B's use, destroy child
+                // Need to do as B? But A can destroy if A is holder of parent? No, child holder is 1, so A (3) cannot destroy child, but parent's destroy will clean descendant
+                // So just let parent's free handle it, or try as A and expect fail, then as B would succeed - for test we just check
+                var d = arch_svc_auth_destroy(child_ab);
+                if (d == -1) {
+                    // Expected: A cannot destroy B's child, but parent's revoke already cleaned? For now, just check
+                    ok_ab = ok_ab + 0;
+                }
+            }
+        }
+        if (check("M13.4G A->B delegation B maps", ok_ab == 1) == 1) { passed = passed + 1; }
+        // mbox cleaned by recv
+        // M13.4G-neighbor: two adjacent allocations, both mapped inside the pool
+        // and both R/W. The pool is [0x43000000, 0x43100000) (DYN_POOL_END),
+        // so a 4096-byte map must end at or before 0x43100000; the second
+        // half is id_n2's own first-fit block (0x43002000), never 0x43100000,
+        // which the kernel rejects as past the pool end.
+        total = total + 1;
+        var neigh_ok = 1;
+        var id_n1 = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        var id_n2 = arch_svc_dyn_alloc(heap_parent, 3, 4096, 0, 0);
+        if (id_n1 != -1 && id_n2 != -1) {
+            var rn1 = arch_svc_dyn_map(id_n1, 0x43000000, 4096, 0);
+            var rn2 = arch_svc_dyn_map(id_n2, 0x43002000, 4096, 0);
+            if (rn1 != 0 || rn2 != 0) { neigh_ok = 0; }
+            if (rn1 == 0 && rn2 == 0) {
+                arch_mmio_write8(0x43000000, 11);
+                arch_mmio_write8(0x43002000, 22);
+                if (arch_mmio_read8(0x43000000) != 11 || arch_mmio_read8(0x43002000) != 22) { neigh_ok = 0; }
+            }
+            arch_svc_dyn_free(id_n1);
+            arch_svc_dyn_free(id_n2);
+        } else {
+            if (id_n1 != -1) { arch_svc_dyn_free(id_n1); }
+            if (id_n2 != -1) { arch_svc_dyn_free(id_n2); }
+            neigh_ok = 0;
+        }
+        if (check("M13.4G neighbor pair inside pool", neigh_ok == 1) == 1) { passed = passed + 1; }
+    } else {
+        print_str("SKIP remaining due to id1 fail\n");
+    }
+    print_str("TOTAL ");
+    print_int(total);
+    print_str(" PASSED ");
+    print_int(passed);
+    print_str("\n");
+    if (passed == total) {
+        print_str("DYN-MEMORY-PROOF PASS\n");
+        // Hardware write-denial probe: id_ro's AP=3 mapping at 0x43001000 is
+        // still live. This deliberate EL0 store must fault — the kernel
+        // prints ISOL-KILL EC=24 W=1 VA=0x43001000 and kills this task — and
+        // the gate asserts that line host-side. If the RO PTE were weakened
+        // to writable, the store would succeed, no ISOL-KILL line would
+        // appear, and the gate would go RED.
+        arch_mmio_write8(0x43001000, 55);
+    } else {
+        print_str("DYN-MEMORY-PROOF FAIL\n");
+    }
+    arch_svc_exit(0);
+    return 0;
+}
+fn main() -> int { return 0; }

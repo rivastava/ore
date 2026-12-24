@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: Apache-2.0
+// One typed owner for hosted and freestanding Arena/Slab; storage leaves
+// malloc/free_raw/region_load_word/region_store_word arrive from the caller.
+// ---- T1 R2 Arena/Region runtime ----
+//
+// Arena is the region owner: one malloc'd control block plus intrusive
+// per-allocation blocks. Layouts (all words 8 bytes, all blocks
+// 16-aligned so every payload is 16-aligned):
+//
+//   control (32B): +0 ARENA_MAGIC, +8 live (1/0), +16 head (first block
+//     base, 0 when empty). Freed exactly once at region exit.
+//   block (16+n B): +0 owning control, +8 next block base,
+//     payload at base+16.
+//
+// The payload is INTERIOR (base+16, not an R1 base): free_raw and
+// heap_usable_size fail closed on it in rt.ore (R1 provenance), so region storage
+// can only be reclaimed through arena_destroy*, never by sprinkling
+// free_raw. Scope-exit member drops stay safe the same way: dropping a
+// member is a real release, dropping an arena shell is ignored, and the
+// base is freed exactly once by the region owner.
+//
+// Foundation is RAW-nullable like R1 RAW: OOM or use of a dead arena
+// returns 0 and the faulting use traps loudly. Language-level safety
+// comes from the front-end region checker (static escape/move/destroy
+// rejection); there is deliberately no silent success.
+fn arena_magic() -> int { return 0x4152454E41313233; }
+fn arena_create() -> int {
+    var c = malloc(32);
+    if (c == 0) { return 0; }
+    region_store_word(c, arena_magic());
+    region_store_word(c + 8, 1);
+    region_store_word(c + 16, 0);
+    region_store_word(c + 24, 0);
+    return c;
+}
+fn arena_live(a: int) -> int {
+    if (a == 0) { return 0; }
+    if (region_load_word(a) != arena_magic()) { return 0; }
+    return region_load_word(a + 8);
+}
+fn arena_alloc(a: int, n: int) -> int {
+    if (arena_live(a) == 0) { return 0; }
+    if (n < 0 || n > 0x7fffffffffffffff - 16) { return 0; }
+    var b = malloc(16 + n);
+    if (b == 0) { return 0; }
+    region_store_word(b, a);
+    region_store_word(b + 8, region_load_word(a + 16));
+    region_store_word(a + 16, b);
+    return b + 16;
+}
+// Release every block but keep the control: explicit destroy(arena).
+// Idempotent and fail-closed (bad/dead input is a no-op); the control
+// itself is freed exactly once by arena_destroy at region exit.
+fn arena_destroy_blocks(a: int) {
+    if (arena_live(a) == 0) { return; }
+    var cur = region_load_word(a + 16);
+    region_store_word(a + 16, 0);
+    region_store_word(a + 8, 0);
+    while (cur != 0) {
+        // Runtime provenance check: every block must name this arena.
+        // Anything else stops the walk fail-closed rather than freeing
+        // foreign storage.
+        if (region_load_word(cur) != a) { return; }
+        var nxt = region_load_word(cur + 8);
+        free_raw(cur);
+        cur = nxt;
+    }
+}
+// Whole-region reclaim: blocks (if still live) then the control.
+fn arena_destroy(a: int) {
+    arena_destroy_blocks(a);
+    if (a == 0) { return; }
+    if (region_load_word(a) != arena_magic()) { return; }
+    free_raw(a);
+}
+
+// ---- T1 R2 Slab runtime ----
+//
+// Slab is the smallest general fixed-stride freelist with explicit owner.
+// One control plus a chain of chunks; every slot carries its own state so
+// a double release or a stale handle fails closed instead of duplicating
+// a live slot:
+//
+//   control (56B): +0 SLAB_MAGIC, +8 stride, +16 per_chunk,
+//     +24 free_head, +32 chunks_head, +40 bump_ptr, +48 bump_idx.
+//   chunk: +0 next chunk, +8 nslots, slots at +16+i*(16+stride).
+//   slot: +0 state (SLAB_SLOT_MAGIC live / next pointer when free),
+//     +8 owning control, payload at slot+16.
+//
+// Payloads are interior like arena payloads (freestanding free_raw ignores them).
+// Growth is by whole chunks; capacity is per-chunk (candidate), reclamation
+// is by owning slab_destroy. OOM fails closed to 0 exactly like Arena.
+fn slab_magic() -> int { return 0x534C414231323334; }
+fn slab_slot_magic() -> int { return 0x534C4F54534C5401; }
+fn slab_ctl_valid(s: int) -> int {
+    if (s == 0) { return 0; }
+    if (region_load_word(s) != slab_magic()) { return 0; }
+    return 1;
+}
+fn slab_grow(s: int) -> int {
+    var stride = region_load_word(s + 8);
+    var per = region_load_word(s + 16);
+    // Reject before the multiply, including all signed-wrap cases.
+    if (stride <= 0 || stride > 0x7fffffffffffffff - 16 || per <= 0) { return 0; }
+    var each = 16 + stride;
+    if (per > (0x7fffffffffffffff - 16) / each) { return 0; }
+    var bytes = 16 + per * each;
+    var ch = malloc(bytes);
+    if (ch == 0) { return 0; }
+    region_store_word(ch, region_load_word(s + 32));
+    region_store_word(ch + 8, per);
+    region_store_word(s + 32, ch);
+    region_store_word(s + 40, ch);
+    region_store_word(s + 48, 0);
+    return 1;
+}
+fn slab_ctl_create(stride: int, per_chunk: int) -> int {
+    if (stride <= 0 || (stride & 7) != 0) { return 0; }
+    if (per_chunk <= 0) { return 0; }
+    var s = malloc(56);
+    if (s == 0) { return 0; }
+    region_store_word(s, slab_magic());
+    region_store_word(s + 8, stride);
+    region_store_word(s + 16, per_chunk);
+    region_store_word(s + 24, 0);
+    region_store_word(s + 32, 0);
+    region_store_word(s + 40, 0);
+    region_store_word(s + 48, 0);
+    if (slab_grow(s) == 0) { free_raw(s); return 0; }
+    return s;
+}
+fn slab_ctl_alloc(s: int, n: int) -> int {
+    if (slab_ctl_valid(s) == 0) { return 0; }
+    // The value must fit the fixed stride; oversized values fail closed
+    // (a silent slot overflow would corrupt neighbors).
+    if (n < 0 || n > region_load_word(s + 8)) { return 0; }
+    var stride = region_load_word(s + 8);
+    var fh = region_load_word(s + 24);
+    if (fh != 0) {
+        region_store_word(s + 24, region_load_word(fh));
+        region_store_word(fh, slab_slot_magic());
+        region_store_word(fh + 8, s);
+        return fh + 16;
+    }
+    var bp = region_load_word(s + 40);
+    var bi = region_load_word(s + 48);
+    var per = region_load_word(s + 16);
+    if (bp == 0 || bi >= per) {
+        if (slab_grow(s) == 0) { return 0; }
+        bp = region_load_word(s + 40);
+        bi = region_load_word(s + 48);
+    }
+    var slot = bp + 16 + bi * (16 + stride);
+    region_store_word(s + 48, bi + 1);
+    region_store_word(slot, slab_slot_magic());
+    region_store_word(slot + 8, s);
+    return slot + 16;
+}
+// Returns 0 on release, -1 on any rejection (foreign slot, misaligned,
+// dead slot, stale handle). A rejected release changes nothing.
+fn slab_ctl_free(s: int, p: int) -> int {
+    if (slab_ctl_valid(s) == 0) { return -1; }
+    if (p == 0) { return 0; }
+    var stride = region_load_word(s + 8);
+    var slot = p - 16;
+    var ch = region_load_word(s + 32);
+    var found = 0;
+    while (ch != 0) {
+        var per = region_load_word(ch + 8);
+        var lo = ch + 16;
+        var hi = lo + per * (16 + stride);
+        if (slot >= lo && slot < hi) {
+            if ((slot - lo) % (16 + stride) != 0) { return -1; }
+            found = 1;
+            break;
+        }
+        ch = region_load_word(ch);
+    }
+    if (found == 0) { return -1; }
+    if (region_load_word(slot) != slab_slot_magic()) { return -1; }
+    if (region_load_word(slot + 8) != s) { return -1; }
+    region_store_word(slot, region_load_word(s + 24));
+    region_store_word(s + 24, slot);
+    return 0;
+}
+// Ownership without liveness: 1 when p names a slot of this slab.
+fn slab_ctl_owns(s: int, p: int) -> int {
+    if (slab_ctl_valid(s) == 0) { return 0; }
+    if (p == 0) { return 0; }
+    var stride = region_load_word(s + 8);
+    var slot = p - 16;
+    var ch = region_load_word(s + 32);
+    while (ch != 0) {
+        var per = region_load_word(ch + 8);
+        var lo = ch + 16;
+        var hi = lo + per * (16 + stride);
+        if (slot >= lo && slot < hi) {
+            if ((slot - lo) % (16 + stride) != 0) { return 0; }
+            return 1;
+        }
+        ch = region_load_word(ch);
+    }
+    return 0;
+}
+fn slab_ctl_destroy(s: int) {
+    if (slab_ctl_valid(s) == 0) { return; }
+    var ch = region_load_word(s + 32);
+    region_store_word(s + 32, 0);
+    region_store_word(s + 24, 0);
+    while (ch != 0) {
+        var nxt = region_load_word(ch);
+        free_raw(ch);
+        ch = nxt;
+    }
+    free_raw(s);
+}

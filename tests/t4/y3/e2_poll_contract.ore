@@ -1,0 +1,61 @@
+// Y3 e2 (§39 poll contract + N1 orphan): exec_poll mirrors the registry
+// verdicts with accounting; a Blocked row with no registered edge is
+// ExecOrphan (26) — Pending without a future wake path is a bug, rejected.
+// Terminal rows skip; re-entrant polls are NotReady.
+#include "../../../stdlib/exec.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<St>(sid, St(1));
+            var rb = task_spawn<St>(sid, St(2));
+            match (ra) {
+                SyncOk(ta) => {
+                    match (rb) {
+                        SyncOk(tb) => {
+                            var ida = ta.id;
+                            var idb = tb.id;
+                            print(showi(exec_poll(sid, ida)));
+                            print(showi(exec_poll(sid, ida)));
+                            print(showi(task_note_yield(ida, 0, 0)));
+                            print(showi(exec_poll(sid, ida)));
+                            print(showi(task_note_done(ida, 0)));
+                            print(showi(exec_poll(sid, ida)));
+                            print(exec_polls());
+                            print(showi(exec_poll(sid, idb)));
+                            print(showi(async_sleep_register(idb, 400, 1)));
+                            print(showi(exec_poll(sid, idb)));
+                            task_edge_clear(idb);
+                            print(showi(exec_poll(sid, idb)));
+                            print(showi(task_kill(idb)));
+                            var jb = task_join<St>(&tb);
+                            match (jb) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(900); return 1; }
+                            }
+                            var ja = task_join<St>(&ta);
+                            match (ja) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

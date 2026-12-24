@@ -1,0 +1,9 @@
+// slice-forged: forged len
+fn main() -> int {
+    let p: ptr<int, Heap> = new Arr(3);
+    p[0] = 1;
+    let s: Slice<int> = slice_from_ptr(p, 999);
+    let v = s[0];
+    print(v);
+    return 0;
+}

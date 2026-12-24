@@ -1,0 +1,18 @@
+fn main() -> int {
+  var a = 1.5;
+  var b = 2.5;
+  var c = 1.5;
+  if (a < b) { print(1); } else { print(0); }
+  if (b > a) { print(1); } else { print(0); }
+  if (a == c) { print(1); } else { print(0); }
+  if (a != b) { print(1); } else { print(0); }
+  if (a <= c) { print(1); } else { print(0); }
+  if (b >= a) { print(1); } else { print(0); }
+  if (1.0 == 1.0) { print(1); } else { print(0); }
+  if (0.0 == -0.0) { print(1); } else { print(0); }
+  var x: f32 = 1.5 as f32;
+  var y: f32 = 2.5 as f32;
+  if (x < y) { print(1); } else { print(0); }
+  if (x == 1.5 as f32) { print(1); } else { print(0); }
+  return 0;
+}

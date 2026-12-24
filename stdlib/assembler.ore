@@ -1,0 +1,4063 @@
+// assembler.ore — the ORE-owned two-pass AArch64 assembler (M10).
+//
+// Assembles the canonical machine inputs (loader, kernel, runtime, compiler
+// output, generated page-table/blob fragments) into the bootable image.
+// Semantics are the ones tools/ore_asm.py established and tests/asm_diff.py
+// verified against the host assembler; ore_asm.py is now a differential
+// ORACLE ONLY — this assembler is the production encoder.
+//
+// Determinism: identical input + base produce identical output bytes and
+// symbols. Errors are loud: every out-of-range immediate, unresolvable
+// symbol, width mismatch, or unsupported form aborts with a diagnostic on
+// stderr and exit code 1. Nothing is masked, truncated, or silently
+// accepted.
+//
+// Output protocol (stdout, consumed by tools/orebin.py):
+//   OREBIN <total-bytes>
+//   <hex bytes, lowercase, 2 digits per byte, 64 per line>
+//   ORESYM <count>
+//   symbol <name> = 0x<addr>        (absolute, base-relative layout applied)
+//
+// ORE && / || are eager: every index guard below uses control flow.
+
+extern fn write_bytes(s: str, n: int) -> int;
+#include "array.ore"
+#include "textio.ore"
+#include "macho.ore"
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+
+struct Asm {
+    src: str,
+    base: int,
+    buck: ptr,    // 65536 hash heads (idx+1; 0 = empty)
+    sy_a: ptr,    // symbol name start (span into src)
+    sy_b: ptr,    // symbol name end
+    sy_addr: ptr, // absolute address; last definition wins
+    sy_next: ptr,
+    nsyms: int,
+    it_a: ptr,    // text item mnemonic span
+    it_b: ptr,
+    it_oa: ptr,   // text item operand span ("" when none)
+    it_ob: ptr,
+    it_off: ptr,  // absolute text offset
+    it_line: ptr,
+    nit: int,
+    tw: ptr,      // text words (pass 2 output)
+    ntw: int,
+    db: ptr,      // data bytes (pass 1 output)
+    ndb: int,
+    dbcap: int,   // db capacity in bytes (grown by db_push; a data-section
+                  // .space may legitimately exceed the source length)
+    fx_off: ptr,  // .quad <symbol> fixups: data offset + name span
+    fx_a: ptr,
+    fx_b: ptr,
+    nfx: int,
+    errs: int,
+    line: int,    // current source line (diagnostics)
+    // ---- T4.1 object mode (relocatable Mach-O; absolute path untouched) ----
+    objmode: int, // 0 = absolute OREBIN path; 1 = relocatable object path
+    sy_sect: ptr, // section per symbol: 0 undefined, 1 text, 2 data
+    gb_a: ptr,    // .globl name spans (extdef marks)
+    gb_b: ptr,
+    ngb: int,
+    ex_a: ptr,    // .extern name spans (undefined-extern marks)
+    ex_b: ptr,
+    nex: int,
+    rl_sect: ptr, // reloc records: section, offset, sym, type, pcrel, len
+    rl_off: ptr,
+    rl_sym: ptr,
+    rl_type: ptr,
+    rl_pcrel: ptr,
+    rl_len: ptr,
+    nrl: int,
+    algn_t: int,  // max requested text alignment, log2
+    algn_d: int,  // max requested data alignment, log2
+    // ---- demand-proportional tables: capacities track live use,
+    // grown on append; ceilings equal the previously enforced bounds, and
+    // overflow still traps at the same checked_write sites as before.
+    sycap: int,   // symbol tables (sy_* incl sy_sect); ceiling 262144
+    itcap: int,   // text items; ceiling 1048576 (stack-backend driver roots exceed 400000)
+    gbcap: int,   // .globl list; ceiling 262144
+    excap: int,   // .extern list; ceiling 262144
+    rlcap: int,   // relocs; ceiling 262144
+    fxcap: int,   // .quad fixups; ceiling 16384
+    enc_ops: ptr, // per-instruction operand scratch (reused, not per-call)
+    enc_nops: ptr,
+}
+
+fn NBUCK() -> int { return 65536; }
+
+fn diag(a: Asm, msg: str) {
+    a.errs = a.errs + 1;
+    write_bytes("ENCODER-REJECT ASM-ERROR line ", 30);
+    var l = itoa(a.line);
+    write_bytes(l, len(l));
+    write_bytes(": ", 2);
+    write_bytes(msg, len(msg));
+    write_bytes("\n", 1);
+}
+
+fn is_digit(c: int) -> int {
+    if (c >= 48) { if (c <= 57) { return 1; } }
+    return 0;
+}
+
+fn is_hexdigit(c: int) -> int {
+    if (c >= 48) { if (c <= 57) { return 1; } }
+    if (c >= 97) { if (c <= 102) { return 1; } }
+    if (c >= 65) { if (c <= 70) { return 1; } }
+    return 0;
+}
+
+fn is_alpha(c: int) -> int {
+    if (c >= 97) { if (c <= 122) { return 1; } }
+    if (c >= 65) { if (c <= 90) { return 1; } }
+    if (c == 95) { return 1; }
+    return 0;
+}
+
+fn is_alnum(c: int) -> int {
+    if (is_alpha(c) == 1) { return 1; }
+    return is_digit(c);
+}
+
+fn is_space(c: int) -> int {
+    if (c == 32) { return 1; }
+    if (c == 9) { return 1; }
+    if (c == 13) { return 1; }
+    if (c == 10) { return 1; }
+    return 0;
+}
+
+fn lc(c: int) -> int {
+    if (c >= 65) { if (c <= 90) { return c + 32; } }
+    return c;
+}
+
+fn itoa(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    var buf = "00000000000000000000";
+    var i = 20;
+    while (x > 0) {
+        i = i - 1;
+        var d = x % 10;
+        buf = cat(slice(buf, 0, i), cat(slice("0123456789", d, d + 1), slice(buf, i + 1, 20)));
+        x = x / 10;
+    }
+    if (neg == 1) { return cat("-", slice(buf, i, 20)); }
+    return slice(buf, i, 20);
+}
+
+fn hexdig(d: int) -> str {
+    if (d < 10) { return slice("0123456789", d, d + 1); }
+    return slice("abcdef", d - 10, d - 10 + 1);
+}
+
+fn itoh(v: int) -> str {
+    var buf = "0000000000000000";
+    var i = 16;
+    var x = v;
+    while (i > 0) {
+        i = i - 1;
+        var d = x % 16;
+        if (d < 0) { d = d + 16; }
+        buf = cat(slice(buf, 0, i), cat(hexdig(d), slice(buf, i + 1, 16)));
+        x = x / 16;
+        if (x == 0) { break; }
+    }
+    return slice(buf, i, 16);
+}
+
+// s[a..b) equals the literal lit (case-insensitive)?
+fn eq_lit(s: str, a: int, b: int, lit: str) -> int {
+    if (b - a != len(lit)) { return 0; }
+    var i = 0;
+    while (i < len(lit)) {
+        if (lc(code(s, a + i)) != lc(code(lit, i))) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// two source spans equal (case-SENSITIVE: symbol identity follows Mach-O,
+// host `as`, and ORE language semantics, all of which distinguish `_sha_S0`
+// from `_sha_s0`. Case-insensitive matching is eq_lit's job, used for
+// mnemonics/registers/directives only; it must never govern symbols).
+fn eq_span(s: str, a1: int, b1: int, a2: int, b2: int) -> int {
+    if (b1 - a1 != b2 - a2) { return 0; }
+    var i = 0;
+    while (i < b1 - a1) {
+        if (code(s, a1 + i) != code(s, a2 + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn hash_span(s: str, a: int, b: int) -> int {
+    var h = 5381;
+    var i = a;
+    while (i < b) {
+        h = ((h << 5) + h) + lc(code(s, i));
+        i = i + 1;
+    }
+    var m = h % NBUCK();
+    if (m < 0) { m = m + NBUCK(); }
+    return m;
+}
+
+// define a symbol. M11.1.5: a duplicate definition is a HARD ERROR (the
+// oracle's silent last-definition-wins is dangerous now that statics are real
+// system state), emitted deterministically. Returns 1 on duplicate.
+fn sym_def(a: Asm, ns: int, ne: int, addr: int, sect: int) -> int {
+    var h = hash_span(a.src, ns, ne);
+    var idx = checked_read(a.buck, NBUCK(), h);
+    while (idx != 0) {
+        var e = idx - 1;
+        if (eq_span(a.src, checked_read(a.sy_a, 262144, e), checked_read(a.sy_b, 262144, e), ns, ne) == 1) {
+            diag(a, "duplicate symbol definition: ");
+            write_bytes(slice(a.src, ns, ne), ne - ns);
+            write_bytes("\n", 1);
+            return 1;
+        }
+        idx = checked_read(a.sy_next, 262144, e);
+    }
+    var n = a.nsyms;
+    if (n >= a.sycap) { sy_grow(a); }
+    checked_write(a.sy_a, 262144, n, ns);
+    checked_write(a.sy_b, 262144, n, ne);
+    checked_write(a.sy_addr, 262144, n, addr);
+    checked_write(a.sy_sect, 262144, n, sect);
+    checked_write(a.sy_next, 262144, n, checked_read(a.buck, NBUCK(), h));
+    checked_write(a.buck, NBUCK(), h, n + 1);
+    a.nsyms = n + 1;
+    return 0;
+}
+
+// Object-mode helpers (T4.1): only consulted when a.objmode == 1. The
+// absolute path never calls these, so its bytes cannot change.
+
+fn sym_get(a: Asm, ns: int, ne: int) -> int {
+    var h = hash_span(a.src, ns, ne);
+    var idx = checked_read(a.buck, NBUCK(), h);
+    while (idx != 0) {
+        var e = idx - 1;
+        if (eq_span(a.src, checked_read(a.sy_a, 262144, e), checked_read(a.sy_b, 262144, e), ns, ne) == 1) { return e; }
+        idx = checked_read(a.sy_next, 262144, e);
+    }
+    return -1;
+}
+
+// ---- T4.1 object-mode helpers (a.objmode == 1 only) ----
+
+// Section of a symbol table entry (0 undefined, 1 text, 2 data).
+fn sym_sect(a: Asm, e: int) -> int {
+    return checked_read(a.sy_sect, 262144, e);
+}
+
+// Define a never-defined name as an undefined extern (sect 0, value 0).
+// Returns the entry index. Absolute path never reaches here.
+fn undef_sym(a: Asm, ns: int, ne: int) -> int {
+    var e = sym_get(a, ns, ne);
+    if (e >= 0) { return e; }
+    var n = a.nsyms;
+    var h = hash_span(a.src, ns, ne);
+    if (n >= a.sycap) { sy_grow(a); }
+    checked_write(a.sy_a, 262144, n, ns);
+    checked_write(a.sy_b, 262144, n, ne);
+    checked_write(a.sy_addr, 262144, n, 0);
+    checked_write(a.sy_sect, 262144, n, 0);
+    checked_write(a.sy_next, 262144, n, checked_read(a.buck, NBUCK(), h));
+    checked_write(a.buck, NBUCK(), h, n + 1);
+    a.nsyms = n + 1;
+    return n;
+}
+
+// Record one relocation (section-relative offset, symbol index, Mach-O
+// ARM64 type, pcrel flag, byte length). Loud on table overflow.
+fn rl_push(a: Asm, sect: int, off: int, sym: int, rtype: int, pcrel: int, rlen: int) {
+    var n = a.nrl;
+    if (n >= a.rlcap) { rl_grow(a); }
+    checked_write(a.rl_sect, 262144, n, sect);
+    checked_write(a.rl_off, 262144, n, off);
+    checked_write(a.rl_sym, 262144, n, sym);
+    checked_write(a.rl_type, 262144, n, rtype);
+    checked_write(a.rl_pcrel, 262144, n, pcrel);
+    checked_write(a.rl_len, 262144, n, rlen);
+    a.nrl = n + 1;
+}
+
+// 1 if the span can name a symbol (alpha start; is_alpha covers `_`),
+// else 0. Guards the object-mode undef path: numerics, `#imm`, and the
+// self-branch `.` fall back to the existing fold-or-diagnose path instead
+// of minting bogus undefined symbols.
+fn symish(s: str, ia: int, ib: int) -> int {
+    if (ia >= ib) { return 0; }
+    if (is_alpha(code(s, ia)) == 1) { return 1; }
+    return 0;
+}
+
+// 1 if the name span is in the .globl list (extdef mark), else 0.
+fn in_gb(a: Asm, ns: int, ne: int) -> int {
+    var i = 0;
+    while (i < a.ngb) {
+        var ga = checked_read(a.gb_a, 262144, i);
+        var gb = checked_read(a.gb_b, 262144, i);
+        if (eq_span(a.src, ga, gb, ns, ne) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// 1 if the name span is in the .extern list, else 0.
+fn in_ex(a: Asm, ns: int, ne: int) -> int {
+    var i = 0;
+    while (i < a.nex) {
+        var xa = checked_read(a.ex_a, 262144, i);
+        var xb = checked_read(a.ex_b, 262144, i);
+        if (eq_span(a.src, xa, xb, ns, ne) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---- immediate parsing: -N, 0x.., decimal, leading-zero octal (matches the
+// oracle). i64 wraparound IS the exact 64-bit bit pattern (0xFFFFFFFFFFFFFFFF
+// parses to -1, matching Python int(x,0) normalized in the ALU paths). ----
+fn parse_imm(a: Asm, s: str, ia: int, ib: int, ok: ptr) -> int {
+    checked_write(ok, 1, 0, 1);
+    var i = ia;
+    var neg = 0;
+    if (i < ib) {
+        if (code(s, i) == 45) { neg = 1; i = i + 1; }
+        else if (code(s, i) == 43) { i = i + 1; }
+    }
+    if (i >= ib) { checked_write(ok, 1, 0, 0); return 0; }
+    var v = 0;
+    var base = 10;
+    if (code(s, i) == 48) {
+        if (i + 1 < ib) {
+            var c1 = code(s, i + 1);
+            if (c1 == 120 || c1 == 88) { base = 16; i = i + 2; }
+            else if (ib - i > 1) {
+                var alld = 1;
+                var j = i;
+                while (j < ib) {
+                    if (is_digit(code(s, j)) == 0) { alld = 0; }
+                    j = j + 1;
+                }
+                if (alld == 1) { base = 8; }
+            }
+        }
+    }
+    if (i >= ib) { checked_write(ok, 1, 0, 0); return 0; }
+    while (i < ib) {
+        var c = code(s, i);
+        var d = -1;
+        if (c >= 48) { if (c <= 57) { d = c - 48; } }
+        if (d < 0) {
+            if (c >= 97) { if (c <= 102) { d = c - 87; } }
+            else if (c >= 65) { if (c <= 70) { d = c - 55; } }
+        }
+        if (d < 0) { checked_write(ok, 1, 0, 0); return 0; }
+        if (d >= base) { checked_write(ok, 1, 0, 0); return 0; }
+        v = v * base + d;
+        i = i + 1;
+    }
+    if (neg == 1) { v = 0 - v; }
+    return v;
+}
+
+fn looks_number(s: str, ia: int, ib: int) -> int {
+    if (ia >= ib) { return 0; }
+    var i = ia;
+    if (code(s, i) == 45) { i = i + 1; }
+    if (i >= ib) { return 0; }
+    return is_digit(code(s, i));
+}
+
+// ---- register parsing: x0..x30 / w0..w30 / xzr / wzr / sp ----
+fn parse_reg(s: str, ia: int, ib: int, ok: ptr, sf: ptr) -> int {
+    checked_write(ok, 1, 0, 1);
+    var n = ib - ia;
+    if (n <= 0) { checked_write(ok, 1, 0, 0); return 0; }
+    if (eq_lit(s, ia, ib, "sp") == 1) { checked_write(sf, 1, 0, 1); return 31; }
+    if (eq_lit(s, ia, ib, "xzr") == 1) { checked_write(sf, 1, 0, 1); return 31; }
+    if (eq_lit(s, ia, ib, "wzr") == 1) { checked_write(sf, 1, 0, 0); return 31; }
+    if (n < 2) { checked_write(ok, 1, 0, 0); return 0; }
+    var w = lc(code(s, ia));
+    if (w != 120) { if (w != 119) { checked_write(ok, 1, 0, 0); return 0; } }
+    var v = 0;
+    var i = ia + 1;
+    while (i < ib) {
+        if (is_digit(code(s, i)) == 0) { checked_write(ok, 1, 0, 0); return 0; }
+        v = v * 10 + (code(s, i) - 48);
+        i = i + 1;
+    }
+    if (v > 30) { checked_write(ok, 1, 0, 0); return 0; }
+    if (w == 120) { checked_write(sf, 1, 0, 1); } else { checked_write(sf, 1, 0, 0); }
+    return v;
+}
+
+// ---- operand splitting. Mirrors the oracle exactly: split on commas at
+// bracket depth 0, EXCEPT a comma that follows an operand ending in ']'
+// (post-index "[x0], #16" must stay one operand — the comma is absorbed). ----
+fn split_ops(a: Asm, s: str, ia: int, ib: int, ops: Slice<int>, nops: ptr) {
+    var depth = 0;
+    var cs = ia;
+    var i = ia;
+    var n = 0;
+    while (i < ib) {
+        var ch = code(s, i);
+        if (ch == 91) { depth = depth + 1; }
+        else if (ch == 93) { depth = depth - 1; }
+        if (ch == 44) {
+            if (depth == 0) {
+                // does the accumulated span (cs..i), right-trimmed, end in ']'?
+                var r = i;
+                while (r > cs) {
+                    if (is_space(code(s, r - 1)) == 0) { break; }
+                    r = r - 1;
+                }
+                if (r > cs) {
+                    if (code(s, r - 1) == 93) {
+                        // post-index comma stays inside — but only for a
+                        // memory operand (span starts with '['). A lane
+                        // destination such as v0.d[0] in `ins` must split.
+                        var l = cs;
+                        while (l < r) {
+                            if (is_space(code(s, l)) == 0) { break; }
+                            l = l + 1;
+                        }
+                        if (l < r && code(s, l) == 91) {
+                            i = i + 1;
+                            continue;   // absorb: post-index comma stays inside
+                        }
+                    }
+                }
+                // split here
+                var x0 = cs;
+                var x1 = i;
+                while (x0 < x1) {
+                    if (is_space(code(s, x0)) == 0) { break; }
+                    x0 = x0 + 1;
+                }
+                while (x1 > x0) {
+                    if (is_space(code(s, x1 - 1)) == 0) { break; }
+                    x1 = x1 - 1;
+                }
+                ops[n * 2] = x0;
+                ops[n * 2 + 1] = x1;
+                n = n + 1;
+                cs = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (depth != 0) {
+        diag(a, "unbalanced brackets in operands");
+        checked_write(nops, 1, 0, 0);
+        return;
+    }
+    var x0 = cs;
+    var x1 = ib;
+    while (x0 < x1) {
+        if (is_space(code(s, x0)) == 0) { break; }
+        x0 = x0 + 1;
+    }
+    while (x1 > x0) {
+        if (is_space(code(s, x1 - 1)) == 0) { break; }
+        x1 = x1 - 1;
+    }
+    if (x1 > x0) {
+        ops[n * 2] = x0;
+        ops[n * 2 + 1] = x1;
+        n = n + 1;
+    }
+    checked_write(nops, 1, 0, n);
+}
+
+// ---------------------------------------------------------------------------
+// encoder kernels — exact ports of the oracle's formulas; every constrained
+// field is validated (an out-of-range value is an ERROR, never a mask)
+// ---------------------------------------------------------------------------
+
+fn chk_rng(a: Asm, v: int, lo: int, hi: int, what: str) -> int {
+    if (v < lo) { return 0; }
+    if (v > hi) { return 0; }
+    return 1;
+}
+
+fn enc_movz(a: Asm, sf: int, hw: int, imm16: int, rd: int) -> int {
+    if (chk_rng(a, imm16, 0, 0xFFFF, "movz imm16") == 0) { diag(a, "movz imm16 out of range"); return 0; }
+    var mx = 3; if (sf == 0) { mx = 1; }
+    if (chk_rng(a, hw, 0, mx, "movz hw") == 0) { diag(a, "movz hw shift out of range"); return 0; }
+    var w = 0xD2800000; if (sf == 0) { w = 0x52800000; }
+    return w | ((hw & 3) << 21) | (imm16 << 5) | rd;
+}
+
+fn enc_movk(a: Asm, sf: int, hw: int, imm16: int, rd: int) -> int {
+    if (chk_rng(a, imm16, 0, 0xFFFF, "movk imm16") == 0) { diag(a, "movk imm16 out of range"); return 0; }
+    var mx = 3; if (sf == 0) { mx = 1; }
+    if (chk_rng(a, hw, 0, mx, "movk hw") == 0) { diag(a, "movk hw shift out of range"); return 0; }
+    var w = 0xF2800000; if (sf == 0) { w = 0x72800000; }
+    return w | ((hw & 3) << 21) | (imm16 << 5) | rd;
+}
+
+fn enc_movn(a: Asm, sf: int, hw: int, imm16: int, rd: int) -> int {
+    if (chk_rng(a, imm16, 0, 0xFFFF, "movn imm16") == 0) { diag(a, "movn imm16 out of range"); return 0; }
+    var mx = 3; if (sf == 0) { mx = 1; }
+    if (chk_rng(a, hw, 0, mx, "movn hw") == 0) { diag(a, "movn hw shift out of range"); return 0; }
+    var w = 0x92800000; if (sf == 0) { w = 0x12800000; }
+    return w | ((hw & 3) << 21) | (imm16 << 5) | rd;
+}
+
+fn enc_add_imm(sf: int, rn: int, rd: int, imm12: int) -> int {
+    var w = 0x91000000; if (sf == 0) { w = 0x11000000; }
+    return w | (imm12 << 10) | (rn << 5) | rd;
+}
+
+fn enc_sub_imm(sf: int, rn: int, rd: int, imm12: int) -> int {
+    var w = 0xD1000000; if (sf == 0) { w = 0x51000000; }
+    return w | (imm12 << 10) | (rn << 5) | rd;
+}
+
+fn enc_subs_imm(sf: int, rn: int, rd: int, imm12: int) -> int {
+    var w = 0xF1000000; if (sf == 0) { w = 0x71000000; }
+    return w | (imm12 << 10) | (rn << 5) | rd;
+}
+
+fn enc_adds_imm(sf: int, rn: int, rd: int, imm12: int) -> int {
+    var w = 0xB1000000; if (sf == 0) { w = 0x31000000; }
+    return w | (imm12 << 10) | (rn << 5) | rd;
+}
+
+fn enc_add_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0x8B000000; if (sf == 0) { w = 0x0B000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_sub_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0xCB000000; if (sf == 0) { w = 0x4B000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_adds_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0xAB000000; if (sf == 0) { w = 0x2B000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_subs_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0xEB000000; if (sf == 0) { w = 0x6B000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_and_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0x8A000000; if (sf == 0) { w = 0x0A000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_orr_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0xAA000000; if (sf == 0) { w = 0x2A000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_eor_reg(sf: int, rd: int, rn: int, rm: int, kind: int, amt: int) -> int {
+    var w = 0xCA000000; if (sf == 0) { w = 0x4A000000; }
+    return w | ((kind & 3) << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+
+fn enc_ldr_imm(rt: int, rn: int, imm12: int) -> int { return 0xF9400000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_str_imm(rt: int, rn: int, imm12: int) -> int { return 0xF9000000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_ldrw_imm(rt: int, rn: int, imm12: int) -> int { return 0xB9400000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_strw_imm(rt: int, rn: int, imm12: int) -> int { return 0xB9000000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_ldrsw_imm(rt: int, rn: int, imm12: int) -> int { return 0xB9800000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_ldrb_imm(rt: int, rn: int, imm12: int) -> int { return 0x39400000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_strb_imm(rt: int, rn: int, imm12: int) -> int { return 0x39000000 | (imm12 << 10) | (rn << 5) | rt; }
+
+// T3 X1 ordered/exclusive access kernels. sz is the access width in bytes
+// (1/2/4/8); rt is the data register (W for sz<=4, X for sz==8); rs is the
+// exclusive status register (always W). Encodings oracle-validated against
+// the host assembler.
+fn enc_ldar(sz: int, rt: int, rn: int) -> int {
+    var b = 0x88DFFC00;
+    if (sz == 8) { b = 0xC8DFFC00; }
+    if (sz == 1) { b = 0x08DFFC00; }
+    if (sz == 2) { b = 0x48DFFC00; }
+    return b | (rn << 5) | rt;
+}
+fn enc_stlr(sz: int, rt: int, rn: int) -> int {
+    var b = 0x889FFC00;
+    if (sz == 8) { b = 0xC89FFC00; }
+    if (sz == 1) { b = 0x089FFC00; }
+    if (sz == 2) { b = 0x489FFC00; }
+    return b | (rn << 5) | rt;
+}
+fn enc_ldxr(sz: int, rt: int, rn: int) -> int {
+    var b = 0x885F7C00;
+    if (sz == 8) { b = 0xC85F7C00; }
+    if (sz == 1) { b = 0x085F7C00; }
+    if (sz == 2) { b = 0x485F7C00; }
+    return b | (rn << 5) | rt;
+}
+fn enc_ldaxr(sz: int, rt: int, rn: int) -> int {
+    var b = 0x885FFC00;
+    if (sz == 8) { b = 0xC85FFC00; }
+    if (sz == 1) { b = 0x085FFC00; }
+    if (sz == 2) { b = 0x485FFC00; }
+    return b | (rn << 5) | rt;
+}
+fn enc_stxr(sz: int, rs: int, rt: int, rn: int) -> int {
+    var b = 0x88007C00;
+    if (sz == 8) { b = 0xC8007C00; }
+    if (sz == 1) { b = 0x08007C00; }
+    if (sz == 2) { b = 0x48007C00; }
+    return b | (rs << 16) | (rn << 5) | rt;
+}
+fn enc_stlxr(sz: int, rs: int, rt: int, rn: int) -> int {
+    var b = 0x8800FC00;
+    if (sz == 8) { b = 0xC800FC00; }
+    if (sz == 1) { b = 0x0800FC00; }
+    if (sz == 2) { b = 0x4800FC00; }
+    return b | (rs << 16) | (rn << 5) | rt;
+}
+
+fn enc_ldp_off(sf: int, rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA9400000; if (sf == 0) { w = 0x29400000; }
+    return w | ((off & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+fn enc_ldp_pre(sf: int, rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA9C00000; if (sf == 0) { w = 0x29C00000; }
+    return w | ((off & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+fn enc_ldp_post(sf: int, rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA8C00000; if (sf == 0) { w = 0x28C00000; }
+    return w | ((off & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+fn enc_stp_off(sf: int, rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA9000000; if (sf == 0) { w = 0x29000000; }
+    return w | ((off & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+fn enc_stp_pre(sf: int, rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA9800000; if (sf == 0) { w = 0x29800000; }
+    return w | ((off & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+fn enc_stp_post(sf: int, rt: int, rt2: int, rn: int, off: int) -> int {
+    var w = 0xA8800000; if (sf == 0) { w = 0x28800000; }
+    return w | ((off & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+
+fn enc_b26(a: Asm, off26: int, is_bl: int) -> int {
+    // off26 in words, signed +-2^25
+    if (off26 < -33554432) { diag(a, "b/bl offset out of range"); return 0; }
+    if (off26 > 33554431) { diag(a, "b/bl offset out of range"); return 0; }
+    var w = 0x14000000; if (is_bl == 1) { w = 0x94000000; }
+    return w | (off26 & 0x3FFFFFF);
+}
+
+fn enc_bcond(a: Asm, cond: int, off19: int) -> int {
+    if (off19 < -262144) { diag(a, "b.cond offset out of range"); return 0; }
+    if (off19 > 262143) { diag(a, "b.cond offset out of range"); return 0; }
+    return 0x54000000 | ((off19 & 0x7FFFF) << 5) | (cond & 0xF);
+}
+
+fn enc_cbz(a: Asm, sf: int, rt: int, off19: int) -> int {
+    if (off19 < -262144) { diag(a, "cbz offset out of range"); return 0; }
+    if (off19 > 262143) { diag(a, "cbz offset out of range"); return 0; }
+    var w = 0xB4000000; if (sf == 0) { w = 0x34000000; }
+    return w | ((off19 & 0x7FFFF) << 5) | rt;
+}
+
+fn enc_cbnz(a: Asm, sf: int, rt: int, off19: int) -> int {
+    if (off19 < -262144) { diag(a, "cbnz offset out of range"); return 0; }
+    if (off19 > 262143) { diag(a, "cbnz offset out of range"); return 0; }
+    var w = 0xB5000000; if (sf == 0) { w = 0x35000000; }
+    return w | ((off19 & 0x7FFFF) << 5) | rt;
+}
+
+fn enc_ret() -> int { return 0xD65F03C0; }
+fn enc_nop() -> int { return 0xD503201F; }
+
+fn enc_cset(a: Asm, sf: int, rd: int, cond: int) -> int {
+    if (cond > 13) { diag(a, "cset condition must not be al/nv"); return 0; }
+    var w = 0x9A9F07E0; if (sf == 0) { w = 0x1A9F07E0; }
+    return w | (((cond ^ 1) & 0xF) << 12) | rd;
+}
+
+fn enc_csel(a: Asm, sf: int, rd: int, rn: int, rm: int, cond: int) -> int {
+    if (cond > 14) { diag(a, "csel condition out of range"); return 0; }
+    var w = 0x9A800000; if (sf == 0) { w = 0x1A800000; }
+    return w | (rm << 16) | (cond << 12) | (rn << 5) | rd;
+}
+
+fn enc_mvn(sf: int, rd: int, rm: int) -> int {
+    var w = 0xAA2003E0; if (sf == 0) { w = 0x2A2003E0; }
+    return w | (rm << 16) | rd;
+}
+
+fn enc_sdiv(sf: int, rd: int, rn: int, rm: int) -> int {
+    var w = 0x9AC00C00; if (sf == 0) { w = 0x1AC00C00; }
+    return w | (rm << 16) | (rn << 5) | rd;
+}
+
+fn enc_udiv(sf: int, rd: int, rn: int, rm: int) -> int {
+    var w = 0x9AC00800; if (sf == 0) { w = 0x1AC00800; }
+    return w | (rm << 16) | (rn << 5) | rd;
+}
+
+fn enc_mul(sf: int, rd: int, rn: int, rm: int) -> int {
+    var w = 0x9B007C00; if (sf == 0) { w = 0x1B007C00; }
+    return w | (rm << 16) | (rn << 5) | rd;
+}
+
+fn enc_msub(sf: int, rd: int, rn: int, rm: int, ra: int) -> int {
+    var w = 0x9B008000; if (sf == 0) { w = 0x1B008000; }
+    return w | (rm << 16) | (ra << 10) | (rn << 5) | rd;
+}
+
+fn enc_madd(sf: int, rd: int, rn: int, rm: int, ra: int) -> int {
+    var w = 0x9B000000; if (sf == 0) { w = 0x1B000000; }
+    return w | (rm << 16) | (ra << 10) | (rn << 5) | rd;
+}
+
+fn enc_neg(sf: int, rd: int, rm: int) -> int {
+    var w = 0xCB0003E0; if (sf == 0) { w = 0x4B0003E0; }
+    return w | (rm << 16) | rd;
+}
+
+fn enc_lslv(sf: int, rd: int, rn: int, rm: int) -> int {
+    var w = 0x9AC02000; if (sf == 0) { w = 0x1AC02000; }
+    return w | (rm << 16) | (rn << 5) | rd;
+}
+
+fn enc_lsrv(sf: int, rd: int, rn: int, rm: int) -> int {
+    var w = 0x9AC02400; if (sf == 0) { w = 0x1AC02400; }
+    return w | (rm << 16) | (rn << 5) | rd;
+}
+
+fn enc_asrv(sf: int, rd: int, rn: int, rm: int) -> int {
+    var w = 0x9AC02800; if (sf == 0) { w = 0x1AC02800; }
+    return w | (rm << 16) | (rn << 5) | rd;
+}
+
+fn enc_lsl_imm(a: Asm, sf: int, rd: int, rn: int, sh: int) -> int {
+    var mx = 63; if (sf == 0) { mx = 31; }
+    if (chk_rng(a, sh, 0, mx, "lsl") == 0) { diag(a, "lsl shift out of range"); return 0; }
+    if (sf == 1) {
+        return 0xD3400000 | (((64 - sh) & 63) << 16) | ((63 - sh) << 10) | (rn << 5) | rd;
+    }
+    return 0x53000000 | (((32 - sh) & 31) << 16) | ((31 - sh) << 10) | (rn << 5) | rd;
+}
+
+fn enc_lsr_imm(a: Asm, sf: int, rd: int, rn: int, sh: int) -> int {
+    var mx = 63; if (sf == 0) { mx = 31; }
+    if (chk_rng(a, sh, 0, mx, "lsr") == 0) { diag(a, "lsr shift out of range"); return 0; }
+    if (sf == 1) {
+        return 0xD3400000 | (sh << 16) | (63 << 10) | (rn << 5) | rd;
+    }
+    return 0x53000000 | (sh << 16) | (31 << 10) | (rn << 5) | rd;
+}
+
+fn enc_asr_imm(a: Asm, sf: int, rd: int, rn: int, sh: int) -> int {
+    var mx = 63; if (sf == 0) { mx = 31; }
+    if (chk_rng(a, sh, 0, mx, "asr") == 0) { diag(a, "asr shift out of range"); return 0; }
+    if (sf == 1) {
+        return 0x93400000 | (sh << 16) | (63 << 10) | (rn << 5) | rd;
+    }
+    return 0x13000000 | (sh << 16) | (31 << 10) | (rn << 5) | rd;
+}
+
+fn enc_adr(a: Asm, rd: int, off21: int) -> int {
+    // byte (unscaled) signed 21-bit offset
+    if (off21 < -1048576) { diag(a, "adr out of range"); return 0; }
+    if (off21 > 1048575) { diag(a, "adr out of range"); return 0; }
+    var imm21 = off21 & 0x1FFFFF;
+    var lo = imm21 & 3;
+    var hi = (imm21 >> 2) & 0x7FFFF;
+    return 0x10000000 | rd | (hi << 5) | (lo << 29);
+}
+
+fn enc_adrp(a: Asm, rd: int, page: int) -> int {
+    // signed 21-bit PAGE delta
+    if (page < -1048576) { diag(a, "adrp page delta out of range"); return 0; }
+    if (page > 1048575) { diag(a, "adrp page delta out of range"); return 0; }
+    // two's-complement FIRST, then split (FZ-ASM-006: splitting a raw
+    // negative delta loses the borrow for pages < -2^17 not multiple of 4)
+    var imm21 = page & 0x1FFFFF;
+    var lo = imm21 & 3;
+    var hi = (imm21 >> 2) & 0x7FFFF;
+    return 0x90000000 | (hi << 5) | (lo << 29) | rd;
+}
+
+fn enc_mov_reg(rd: int, rm: int) -> int { return 0xAA0003E0 | (rm << 16) | rd; }
+fn enc_mov_w(rd: int, rm: int) -> int { return 0x2A0003E0 | (rm << 16) | rd; }
+fn enc_sxtw(rd: int, rm: int) -> int { return 0x93407C00 | (rm << 5) | rd; }
+fn enc_uxtw(rd: int, rm: int) -> int { return 0xD3407C00 | (rm << 5) | rd; }
+// SOV-061 (T1 backend boundary): encodings for every extension family the
+// ORE backends emit. Bases measured against host `as` output. sxtb/sxth keep
+// the destination width as written (sign extension differs); uxtb/uxth
+// always encode the W form (gas parity: zero-extension makes Wd/Xd identical).
+fn enc_sxtb(rd: int, rm: int, is64: int) -> int {
+    if (is64 == 1) { return 0x93401C00 | (rm << 5) | rd; }
+    return 0x13001C00 | (rm << 5) | rd;
+}
+fn enc_sxth(rd: int, rm: int, is64: int) -> int {
+    if (is64 == 1) { return 0x93403C00 | (rm << 5) | rd; }
+    return 0x13003C00 | (rm << 5) | rd;
+}
+fn enc_uxtb(rd: int, rm: int) -> int { return 0x53001C00 | ((rm & 0x1F) << 5) | (rd & 0x1F); }
+fn enc_uxth(rd: int, rm: int) -> int { return 0x53003C00 | ((rm & 0x1F) << 5) | (rd & 0x1F); }
+// blr: branch with link to register (closures, extern dispatch).
+fn enc_blr(rn: int) -> int { return 0xD63F0000 | (rn << 5); }
+// ldrh/strh unsigned immediate: byte offset must be 2-aligned; imm8 is
+// bytes>>1 (12-bit scaled field, same shape as the w/x forms).
+fn enc_ldrh(rt: int, rn: int, imm8: int) -> int { return 0x79400000 | ((imm8 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F); }
+fn enc_strh(rt: int, rn: int, imm8: int) -> int { return 0x79000000 | ((imm8 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F); }
+
+// ---------------------------------------------------------------------------
+// logical immediates (bitmask N:immr:imms) — DecodeBitMasks (ARM ARM C5.1.5)
+// brute-forced over all (N, immr, imms); the first exact match is returned,
+// matching the oracle byte-for-byte. 8192 candidates, negligible cost.
+// All values live in i64: masks with bit 63 set are negative i64s — the bit
+// patterns compare exactly like the oracle's big ints.
+// ---------------------------------------------------------------------------
+
+fn pop_len(x: int) -> int {
+    // floor(log2(x)) for x > 0 (bit_length - 1)
+    var n = 0;
+    var v = x;
+    while (v > 1) {
+        v = v / 2;
+        n = n + 1;
+    }
+    return n;
+}
+
+fn decode_bitmask(a: Asm, n: int, imms: int, immr: int, ok: ptr) -> int {
+    checked_write(ok, 1, 0, 1);
+    var x = (n << 6) | ((~imms) & 0x3F);
+    if (x == 0) { checked_write(ok, 1, 0, 0); return 0; }
+    var length = pop_len(x);
+    var esize = 1 << length;
+    var S = imms & (esize - 1);
+    var R = immr & (esize - 1);
+    var ones = (1 << (S + 1)) - 1;
+    // (1 << 64) does not produce 0 on this machine: the shift amount is
+    // taken mod 64, so the full-width mask must be written as -1.
+    var emask = (1 << esize) - 1;
+    if (esize == 64) { emask = -1; }
+    var elem = ((ones >> R) | (ones << (esize - R))) & emask;
+    if (esize == 64) {
+        return elem;   // the single 64-bit element IS the value
+    }
+    var val = 0;
+    var i = 0;
+    while (i < 64) {
+        val = val | (elem << i);
+        i = i + esize;
+    }
+    return val;
+}
+
+fn bitmask_field(a: Asm, mask: int, sf: int, ok: ptr) -> int {
+    checked_write(ok, 1, 0, 1);
+    var w = 64; if (sf == 0) { w = 32; }
+    var m = mask;
+    if (sf == 0) { m = mask & 0xFFFFFFFF; }
+    if (m == 0) { checked_write(ok, 1, 0, 0); return 0; }
+    if (sf == 1) {
+        if (m == -1) { checked_write(ok, 1, 0, 0); return 0; }   // all-ones (i64 -1)
+    } else {
+        if (m == 0x7FFFFFFF - 0x7FFFFFFF + 0xFFFFFFFF - 0xFFFFFFFF) { }
+        if (m == 0xFFFFFFFF) { checked_write(ok, 1, 0, 0); return 0; }
+    }
+    var n = 0;
+    while (n < 2) {
+        var immr = 0;
+        while (immr < 64) {
+            var imms = 0;
+            while (imms < 64) {
+                var dok = new Arr(1);
+                var v = decode_bitmask(a, n, imms, immr, dok);
+                if (dok[0] == 1) {
+                    if (sf == 1) {
+                        if (v == m) { return (n << 22) | (immr << 16) | (imms << 10); }
+                    } else {
+                        if ((v & 0xFFFFFFFF) == m) { return (n << 22) | (immr << 16) | (imms << 10); }
+                    }
+                }
+                imms = imms + 1;
+            }
+            immr = immr + 1;
+        }
+        n = n + 1;
+    }
+    checked_write(ok, 1, 0, 0);   // not encodable as a logical immediate
+    return 0;
+}
+
+fn logical_imm(a: Asm, base: int, sf: int, rd: int, rn: int, mask: int) -> int {
+    var ok = new Arr(1);
+    var f = bitmask_field(a, mask, sf, ok);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "not a logical-immediate-encodable mask"); return 0; }
+    return base | f | (rn << 5) | rd;
+}
+
+fn enc_and_imm(a: Asm, sf: int, rd: int, rn: int, mask: int) -> int {
+    var b = 0x92000000; if (sf == 0) { b = 0x12000000; }
+    return logical_imm(a, b, sf, rd, rn, mask);
+}
+
+fn enc_orr_imm(a: Asm, sf: int, rd: int, rn: int, mask: int) -> int {
+    var b = 0xB2000000; if (sf == 0) { b = 0x32000000; }
+    return logical_imm(a, b, sf, rd, rn, mask);
+}
+
+fn enc_eor_imm(a: Asm, sf: int, rd: int, rn: int, mask: int) -> int {
+    var b = 0xD2000000; if (sf == 0) { b = 0x52000000; }
+    return logical_imm(a, b, sf, rd, rn, mask);
+}
+
+// ---- mov rd, #imm — the oracle's deterministic 3-tier selection ----
+fn mov_reg_pair(a: Asm, sf: int, rd: int, v: int) -> int {
+    // range check: within the register width (i64 semantics: X accepts the
+    // full i64 pattern; W accepts -2^31..2^32-1)
+    if (sf == 0) {
+        if (v < -2147483648) { diag(a, "mov literal out of 32-bit range"); return 0; }
+        if (v > 4294967295) { diag(a, "mov literal out of 32-bit range"); return 0; }
+    }
+    var w = 64; if (sf == 0) { w = 32; }
+    // 2^w mask: ORE shifts wrap at 64, so (1 << 64) == 1; build the mask
+    // from the unpacked shift count instead (the oracle's v &= (1<<w)-1).
+    var wmask = (1 << w) - 1;
+    if (w == 64) { wmask = -1; }
+    var uv = v & wmask;
+    var maxhw = 3; if (sf == 0) { maxhw = 1; }
+    // tier 1: MOVZ with one clean halfword
+    var hw = 0;
+    while (hw <= maxhw) {
+        var f = (uv >> (16 * hw)) & 0xFFFF;
+        if (f << (16 * hw) == uv) {
+            return enc_movz(a, sf, hw, f, rd);
+        }
+        hw = hw + 1;
+    }
+    // tier 2: MOVN when ~v is one clean halfword
+    var t = (~uv) & wmask;
+    hw = 0;
+    while (hw <= maxhw) {
+        var f = (t >> (16 * hw)) & 0xFFFF;
+        if (f << (16 * hw) == t) {
+            return enc_movn(a, sf, hw, f, rd);
+        }
+        hw = hw + 1;
+    }
+    // tier 3: ORR rd, zr, #bitmask
+    var ok = new Arr(1);
+    var bf = bitmask_field(a, uv, sf, ok);
+    if (checked_read(ok, 1, 0) == 1) {
+        var b = 0xB2000000; if (sf == 0) { b = 0x32000000; }
+        return b | bf | (31 << 5) | rd;
+    }
+    diag(a, "mov imm not encodable in a single movz/movn/orr");
+    return 0;
+}
+
+// ---- imm12 split for add/sub/cmp immediates (sh=1 means x4096) ----
+fn imm12_shift(a: Asm, v: int, sh: ptr) -> int {
+    if (v >= 0) {
+        if (v <= 0xFFF) { checked_write(sh, 1, 0, 0); return v; }
+    }
+    if (v > 0) {
+        if (v <= 0xFFF000) {
+            if ((v & 0xFFF) == 0) { checked_write(sh, 1, 0, 1); return v >> 12; }
+        }
+    }
+    diag(a, "imm12 out of encodable range");
+    checked_write(sh, 1, 0, 0);
+    return 0;
+}
+
+fn add_imm_sf(a: Asm, sf: int, rn: int, rd: int, v: int) -> int {
+    var sh = new Arr(1);
+    var i12 = imm12_shift(a, v, sh);
+    return enc_add_imm(sf, rn, rd, i12) | (checked_read(sh, 1, 0) << 22);
+}
+
+fn sub_imm_sf(a: Asm, sf: int, rn: int, rd: int, v: int) -> int {
+    var sh = new Arr(1);
+    var i12 = imm12_shift(a, v, sh);
+    return enc_sub_imm(sf, rn, rd, i12) | (checked_read(sh, 1, 0) << 22);
+}
+
+fn cmp_imm_sf(a: Asm, sf: int, rn: int, v: int) -> int {
+    var sh = new Arr(1);
+    var i12 = imm12_shift(a, v, sh);
+    return enc_subs_imm(sf, rn, 31, i12) | (checked_read(sh, 1, 0) << 22);
+}
+
+fn cmn_imm_sf(a: Asm, sf: int, rn: int, v: int) -> int {
+    var sh = new Arr(1);
+    var i12 = imm12_shift(a, v, sh);
+    return enc_adds_imm(sf, rn, 31, i12) | (checked_read(sh, 1, 0) << 22);
+}
+
+// ---- two-tier load/store immediate selection (matches the oracle/as) ----
+fn ldst_imm(a: Asm, is_load: int, sf: int, rt: int, rn: int, off: int, size: int) -> int {
+    if (off >= 0) {
+        if (off % size == 0) {
+            if (off / size <= 0xFFF) {
+                if (is_load == 1) {
+                    if (sf == 1) { return enc_ldr_imm(rt, rn, off / size); }
+                    return enc_ldrw_imm(rt, rn, off / size);
+                }
+                if (sf == 1) { return enc_str_imm(rt, rn, off / size); }
+                return enc_strw_imm(rt, rn, off / size);
+            }
+        }
+    }
+    if (off >= -256) {
+        if (off <= 255) {
+            var w = 0xF8400000;
+            if (is_load == 0) { w = 0xF8000000; }
+            if (sf == 0) {
+                if (is_load == 1) { w = 0xB8400000; } else { w = 0xB8000000; }
+            }
+            return w | ((off & 0x1FF) << 12) | (rn << 5) | rt;
+        }
+    }
+    diag(a, "load/store offset out of range");
+    return 0;
+}
+
+// register-indexed load/store; amt must be 0 or the size shift (validated)
+fn ldst_reg_word(a: Asm, is_load: int, sf: int, rt: int, rn: int, rm: int, opt: int, amt: int) -> int {
+    // opt codes: lsl=3 uxtw=2 sxtw=6 sxtx=7
+    var sbit = 0;
+    if (amt != 0) { sbit = 1; }
+    var w = 0xF8600800;
+    if (is_load == 0) { w = 0xF8200800; }
+    if (sf == 0) {
+        if (is_load == 1) { w = 0xB8600800; } else { w = 0xB8200800; }
+    }
+    return w | (opt << 13) | (sbit << 12) | (rm << 16) | (rn << 5) | rt;
+}
+
+// ---------------------------------------------------------------------------
+// operand parsing: memory operands, shifts/extends, conditions
+// ---------------------------------------------------------------------------
+
+// condition code from a span; -1 unknown
+fn cond_code(s: str, a: int, b: int) -> int {
+    if (eq_lit(s, a, b, "eq") == 1) { return 0; }
+    if (eq_lit(s, a, b, "ne") == 1) { return 1; }
+    if (eq_lit(s, a, b, "cs") == 1) { return 2; }
+    if (eq_lit(s, a, b, "hs") == 1) { return 2; }
+    if (eq_lit(s, a, b, "cc") == 1) { return 3; }
+    if (eq_lit(s, a, b, "lo") == 1) { return 3; }
+    if (eq_lit(s, a, b, "mi") == 1) { return 4; }
+    if (eq_lit(s, a, b, "pl") == 1) { return 5; }
+    if (eq_lit(s, a, b, "vs") == 1) { return 6; }
+    if (eq_lit(s, a, b, "vc") == 1) { return 7; }
+    if (eq_lit(s, a, b, "hi") == 1) { return 8; }
+    if (eq_lit(s, a, b, "ls") == 1) { return 9; }
+    if (eq_lit(s, a, b, "ge") == 1) { return 10; }
+    if (eq_lit(s, a, b, "lt") == 1) { return 11; }
+    if (eq_lit(s, a, b, "gt") == 1) { return 12; }
+    if (eq_lit(s, a, b, "le") == 1) { return 13; }
+    if (eq_lit(s, a, b, "al") == 1) { return 14; }
+    if (eq_lit(s, a, b, "nv") == 1) { return 15; }
+    return -1;
+}
+
+// shift-kind code: lsl=0 lsr=1 asr=2 ror=3; extend codes handled separately
+fn shift_kind_code(s: str, a: int, b: int) -> int {
+    if (eq_lit(s, a, b, "lsl") == 1) { return 0; }
+    if (eq_lit(s, a, b, "lsr") == 1) { return 1; }
+    if (eq_lit(s, a, b, "asr") == 1) { return 2; }
+    if (eq_lit(s, a, b, "ror") == 1) { return 3; }
+    return -1;
+}
+
+// extend/option code for reg-indexed addressing: lsl=3 uxtw=2 sxtw=6 sxtx=7
+fn opt_code(s: str, a: int, b: int) -> int {
+    if (eq_lit(s, a, b, "lsl") == 1) { return 3; }
+    if (eq_lit(s, a, b, "uxtw") == 1) { return 2; }
+    if (eq_lit(s, a, b, "sxtw") == 1) { return 6; }
+    if (eq_lit(s, a, b, "sxtx") == 1) { return 7; }
+    return -1;
+}
+
+// does the span contain '@'? returns its index or -1
+fn find_at(s: str, ia: int, ib: int) -> int {
+    var i = ia;
+    while (i < ib) {
+        if (code(s, i) == 64) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_chr(s: str, ia: int, ib: int, c: int) -> int {
+    var i = ia;
+    while (i < ib) {
+        if (code(s, i) == c) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Parse 'name@SUFFIX' spans: returns name end (before @); suffix is the rest
+// after '@'. Caller checks the suffix literal.
+
+// memory operand parse into out[0..9]:
+//   [0] kind: 0=off 1=pre 2=post 3=pageoff 4=reg  (-1 = malformed)
+//   [1] rn, [2] off, [3] rm, [4] rm_sf, [5] optcode, [6] amt,
+//   [7] sym_a, [8] sym_b (pageoff symbol span)
+fn mem_parse(a: Asm, s: str, ia: int, ib: int, out: Slice<int>) {
+    out[0] = -1;
+    var i = ia;
+    if (i >= ib) { return; }
+    if (code(s, i) != 91) { return; }
+    i = i + 1;
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    // base register: sp or xN (the oracle's regex)
+    var rs = i;
+    while (i < ib) {
+        var c = code(s, i);
+        if (is_alnum(c) == 1) { i = i + 1; }
+        else if (c == 95) { i = i + 1; }
+        else { break; }
+    }
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var rn = parse_reg(s, rs, i, ok, sf);
+    if (checked_read(ok, 1, 0) == 0) { return; }
+    if (checked_read(sf, 1, 0) == 0) { return; }   // W base is not a legal address base here
+    out[1] = rn;
+    // skip spaces
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    if (i >= ib) { return; }
+    if (code(s, i) == 93) {
+        // ']' — [reg], [reg]!, or [reg], #imm (post)
+        i = i + 1;
+        while (i < ib) {
+            if (is_space(code(s, i)) == 0) { break; }
+            i = i + 1;
+        }
+        if (i < ib) {
+            if (code(s, i) == 33) {
+                // pre-index writeback requires an explicit offset; plain
+                // "[x1]!" is malformed (matches the oracle)
+                out[0] = -1;
+                return;
+            }
+            if (code(s, i) == 44) {
+                // post-index: ", #imm"
+                i = i + 1;
+                while (i < ib) {
+                    if (is_space(code(s, i)) == 0) { break; }
+                    i = i + 1;
+                }
+                if (i >= ib) { return; }
+                if (code(s, i) == 35) { i = i + 1; }
+                var vs = i;
+                while (i < ib) {
+                    var c = code(s, i);
+                    if (c == 45) { i = i + 1; }
+                    else if (is_digit(c) == 1) { i = i + 1; }
+                    else if (is_hexdigit(c) == 1) { i = i + 1; }
+                    else if (c == 120) { i = i + 1; }
+                    else if (c == 88) { i = i + 1; }
+                    else { break; }
+                }
+                var v = parse_imm(a, s, vs, i, ok);
+                if (checked_read(ok, 1, 0) == 0) { return; }
+                out[0] = 2;
+                out[2] = v;
+                return;
+            }
+        }
+        // plain [reg]
+        out[0] = 0;
+        out[2] = 0;
+        return;
+    }
+    if (code(s, i) != 44) { return; }
+    i = i + 1;
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    // '@PAGEOFF' form: [reg, sym@PAGEOFF]
+    var at = find_at(s, i, ib);
+    if (at >= 0) {
+        // symbol ends at '@'; suffix must be PAGEOFF (checked by caller kind)
+        var syma = i;
+        var symend = at;
+        while (symend > syma) {
+            if (is_space(code(s, symend - 1)) == 0) { break; }
+            symend = symend - 1;
+        }
+        if (eq_lit(s, at + 1, ib, "PAGEOFF]") == 1) {
+            out[0] = 3;
+            out[7] = syma;
+            out[8] = symend;
+            return;
+        }
+        return;
+    }
+    // immediate offset?  [reg, #imm] (with optional trailing '!')
+    if (code(s, i) == 35) {
+        i = i + 1;
+        var vs = i;
+        while (i < ib) {
+            var c = code(s, i);
+            if (c == 45) { i = i + 1; }
+            else if (is_digit(c) == 1) { i = i + 1; }
+            else if (is_hexdigit(c) == 1) { i = i + 1; }
+            else if (c == 120) { i = i + 1; }
+            else if (c == 88) { i = i + 1; }
+            else { break; }
+        }
+        var v = parse_imm(a, s, vs, i, ok);
+        if (checked_read(ok, 1, 0) == 0) { return; }
+        while (i < ib) {
+            if (is_space(code(s, i)) == 0) { break; }
+            i = i + 1;
+        }
+        if (i < ib) {
+            if (code(s, i) == 93) {
+                i = i + 1;
+                while (i < ib) {
+                    if (is_space(code(s, i)) == 0) { break; }
+                    i = i + 1;
+                }
+                if (i < ib) {
+                    if (code(s, i) == 33) {
+                        out[0] = 1;   // pre-index
+                        out[2] = v;
+                        return;
+                    }
+                }
+                out[0] = 0;
+                out[2] = v;
+                return;
+            }
+        }
+        return;
+    }
+    // register-indexed: [reg, rm] or [reg, rm, lsl #N] etc.
+    var rms = i;
+    while (i < ib) {
+        var c = code(s, i);
+        if (is_alnum(c) == 1) { i = i + 1; }
+        else { break; }
+    }
+    var rmsf = new Arr(1);
+    var rm = parse_reg(s, rms, i, ok, rmsf);
+    if (checked_read(ok, 1, 0) == 0) { return; }
+    out[3] = rm;
+    out[4] = rmsf[0];
+    out[5] = 3;   // lsl
+    out[6] = 0;
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    if (i < ib) {
+        if (code(s, i) == 93) {
+            out[0] = 4;
+            return;
+        }
+    }
+    if (i >= ib) { return; }
+    if (code(s, i) != 44) { return; }
+    i = i + 1;
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    var ks = i;
+    while (i < ib) {
+        if (is_alpha(code(s, i)) == 1) { i = i + 1; }
+        else { break; }
+    }
+    var kc = opt_code(s, ks, i);
+    var skc = shift_kind_code(s, ks, i);
+    if (kc < 0) { return; }
+    if (skc == 1 || skc == 3) { return; }   // lsr/ror not valid index extends
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    if (i >= ib) { return; }
+    if (code(s, i) == 35) { i = i + 1; }
+    var ns = i;
+    while (i < ib) {
+        if (is_digit(code(s, i)) == 1) { i = i + 1; }
+        else { break; }
+    }
+    var amt = 0;
+    if (i > ns) {
+        amt = parse_imm(a, s, ns, i, ok);
+        if (checked_read(ok, 1, 0) == 0) { return; }
+    }
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    if (i < ib) {
+        if (code(s, i) == 93) {
+            out[0] = 4;
+            out[5] = kc;
+            out[6] = amt;
+            return;
+        }
+    }
+    return;
+}
+
+// shift/extend operand parse for ALU ops: "lsl #4" style.
+// returns kind code (0..3 shift) or 4=uxtw 5=sxtw 6=sxtx; -1 not a shift
+fn reg_shift_parse(a: Asm, s: str, ia: int, ib: int, amt: ptr) -> int {
+    var i = ia;
+    var ks = i;
+    while (i < ib) {
+        if (is_alpha(code(s, i)) == 1) { i = i + 1; }
+        else { break; }
+    }
+    if (i >= ib) { return -1; }
+    var k0 = shift_kind_code(s, ks, i);
+    var kind = k0;
+    var ext = -1;
+    if (eq_lit(s, ks, i, "uxtw") == 1) { ext = 4; kind = 4; }
+    if (eq_lit(s, ks, i, "sxtw") == 1) { ext = 5; kind = 5; }
+    if (eq_lit(s, ks, i, "sxtx") == 1) { ext = 6; kind = 6; }
+    if (k0 < 0) { if (ext < 0) { return -1; } }
+    while (i < ib) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    if (i >= ib) { return -1; }
+    if (code(s, i) == 35) { i = i + 1; }
+    var ns = i;
+    while (i < ib) {
+        var c = code(s, i);
+        if (is_digit(c) == 1) { i = i + 1; }
+        else if (c == 120) { i = i + 1; }
+        else if (is_hexdigit(c) == 1) { i = i + 1; }
+        else { break; }
+    }
+    if (i <= ns) { return -1; }
+    var ok = new Arr(1);
+    checked_write(amt, 1, 0, parse_imm(a, s, ns, i, ok));
+    if (checked_read(ok, 1, 0) == 0) { return -1; }
+    if (ext < 0) { return k0; }
+    return kind;
+}
+
+// ---------------------------------------------------------------------------
+// instruction dispatch (pass 2). Mirrors the oracle's encode() exactly for
+// the canonical instruction surface; unsupported forms are loud errors.
+// ---------------------------------------------------------------------------
+
+// register operand i (already split): num via return, sf via sfout; -1 + diag
+fn ireg(a: Asm, s: str, ops: Slice<int>, i: int, sfout: ptr) -> int {
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var r = parse_reg(s, ops[i * 2], ops[i * 2 + 1], ok, sf);
+    if (checked_read(ok, 1, 0) == 0) {
+        diag(a, "expected a register");
+        return -1;
+    }
+    checked_write(sfout, 1, 0, checked_read(sf, 1, 0));
+    return r;
+}
+
+// T3 X1: [Xn]-only memory operand for the ordered/exclusive forms. Offsets
+// and register indices are rejected: the backend always materializes the
+// effective address in a scratch register, so any other form would be a
+// silent widening of the instruction surface.
+fn atomic_mem_base(a: Asm, s: str, ia: int, ib: int) -> int {
+    var i = ia;
+    if (i >= ib) { diag(a, "atomic memory operand must be [Xn]"); return -1; }
+    if (code(s, i) != 91) { diag(a, "atomic memory operand must be [Xn]"); return -1; }
+    i = i + 1;
+    var ra = i;
+    while (i < ib) {
+        if (code(s, i) == 93) { break; }
+        i = i + 1;
+    }
+    if (i >= ib) { diag(a, "atomic memory operand must be [Xn]"); return -1; }
+    if (i == ra) { diag(a, "atomic memory operand missing base register"); return -1; }
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var rn = parse_reg(s, ra, i, ok, sf);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "atomic memory operand base must be a register"); return -1; }
+    if (checked_read(sf, 1, 0) != 1) { diag(a, "atomic memory operand base must be an X register"); return -1; }
+    return rn;
+}
+
+// branch target: symbol or literal byte offset -> word offset from PC
+fn boff(a: Asm, s: str, ta: int, tb: int, pc: int, ok: ptr) -> int {
+    if (tb - ta == 1 && code(s, ta) == 46) { // "." -> branch to self (offset 0)
+        checked_write(ok, 1, 0, 1);
+        return 0;
+    }
+    var e = sym_get(a, ta, tb);
+    if (e >= 0) {
+        checked_write(ok, 1, 0, 1);
+        return (checked_read(a.sy_addr, 262144, e) - pc) / 4;
+    }
+    var o = new Arr(1);
+    var v = parse_imm(a, s, ta, tb, o);
+    if (o[0] == 0) {
+        diag(a, "branch target is not a symbol or immediate");
+        checked_write(ok, 1, 0, 0);
+        return 0;
+    }
+    if (v % 4 != 0) {
+        diag(a, "branch literal target must be a multiple of 4 bytes");
+        checked_write(ok, 1, 0, 0);
+        return 0;
+    }
+    checked_write(ok, 1, 0, 1);
+    return v / 4;
+}
+
+// ---- SOV-061 (T1 backend boundary) helpers: every remaining
+// backend-emitted FP/ext family. Encoding bases measured against host `as`
+// output. s/d source/dest widths come from register spellings; any width
+// mismatch is rejected loudly (never silently widened/narrowed).
+fn fp_width3(a: Asm, s: str, ops: Slice<int>, d0: ptr) -> int {
+    var a0 = is_dreg(s, ops[0], ops[1]);
+    var a1 = is_dreg(s, ops[2], ops[3]);
+    var a2 = is_dreg(s, ops[4], ops[5]);
+    var b0 = is_sreg(s, ops[0], ops[1]);
+    var b1 = is_sreg(s, ops[2], ops[3]);
+    var b2 = is_sreg(s, ops[4], ops[5]);
+    if (a0 == 1 && a1 == 1 && a2 == 1) { checked_write(d0, 1, 0, 1); return 1; }
+    if (b0 == 1 && b1 == 1 && b2 == 1) { checked_write(d0, 1, 0, 0); return 1; }
+    return 0;
+}
+// T4.3a2 scalar fmaxnm/fminnm (reductions lower to scalar chains; s and d
+// forms emitted). Oracle-measured bases (host `as`).
+fn fmaxmin_enc(a: Asm, s: str, ops: Slice<int>, n: int, is_max: int) -> int {
+    if (n != 3) { diag(a, "fmaxnm/fminnm takes exactly 3 operands"); return 0; }
+    var dd = new Arr(1);
+    if (fp_width3(a, s, ops, dd) == 0) { diag(a, "fmaxnm/fminnm requires uniform s or d regs"); return 0; }
+    var rd = parse_dreg(a, s, ops[0], ops[1]);
+    var rn = parse_dreg(a, s, ops[2], ops[3]);
+    var rm = parse_dreg(a, s, ops[4], ops[5]);
+    var base = 0x1E606800;
+    if (is_max == 0) { base = 0x1E607800; }
+    if (dd[0] == 0) { base = base - 0x400000; }
+    return base | (rm << 16) | (rn << 5) | rd;
+}
+// T4.3a2 scalar fcsel (all-NaN canonicalization tail; s and d emitted).
+fn fcsel_enc(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 4) { diag(a, "fcsel takes exactly 4 operands"); return 0; }
+    var dd = new Arr(1);
+    if (fp_width3(a, s, ops, dd) == 0) { diag(a, "fcsel requires uniform s or d regs"); return 0; }
+    var rd = parse_dreg(a, s, ops[0], ops[1]);
+    var rn = parse_dreg(a, s, ops[2], ops[3]);
+    var rm = parse_dreg(a, s, ops[4], ops[5]);
+    var c = cond_code(s, ops[6], ops[7]);
+    if (c < 0) { diag(a, "unknown condition"); return 0; }
+    var base = 0x1E600C00;
+    if (dd[0] == 0) { base = 0x1E200C00; }
+    return base | (rm << 16) | (c << 12) | (rn << 5) | rd;
+}
+fn farith(a: Asm, s: str, ops: Slice<int>, n: int, op: int) -> int {    if (n != 3) { diag(a, "FP arithmetic takes exactly 3 operands"); return 0; }
+    var dd = new Arr(1);
+    if (fp_width3(a, s, ops, dd) == 0) { diag(a, "FP arithmetic requires uniform s or d regs"); return 0; }
+    var rd = parse_dreg(a, s, ops[0], ops[1]);
+    var rn = parse_dreg(a, s, ops[2], ops[3]);
+    var rm = parse_dreg(a, s, ops[4], ops[5]);
+    var base = 0x1E602800;
+    if (op == 1) { base = 0x1E603800; }
+    if (op == 2) { base = 0x1E600800; }
+    if (op == 3) { base = 0x1E601800; }
+    if (dd[0] == 0) { base = base - 0x400000; }
+    return base | (rm << 16) | (rn << 5) | rd;
+}
+fn fcmp_enc(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "fcmp takes exactly 2 operands"); return 0; }
+    var a0 = is_dreg(s, ops[0], ops[1]);
+    var a1 = is_dreg(s, ops[2], ops[3]);
+    var b0 = is_sreg(s, ops[0], ops[1]);
+    var b1 = is_sreg(s, ops[2], ops[3]);
+    var rn = parse_dreg(a, s, ops[0], ops[1]);
+    var rm = parse_dreg(a, s, ops[2], ops[3]);
+    if (a0 == 1 && a1 == 1) { return 0x1E602000 | (rm << 16) | (rn << 5); }
+    if (b0 == 1 && b1 == 1) { return 0x1E202000 | (rm << 16) | (rn << 5); }
+    diag(a, "fcmp requires uniform s or d regs");
+    return 0;
+}
+fn fneg_enc(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "fneg takes exactly 2 operands"); return 0; }
+    var a0 = is_dreg(s, ops[0], ops[1]);
+    var a1 = is_dreg(s, ops[2], ops[3]);
+    var b0 = is_sreg(s, ops[0], ops[1]);
+    var b1 = is_sreg(s, ops[2], ops[3]);
+    var rd = parse_dreg(a, s, ops[0], ops[1]);
+    var rn = parse_dreg(a, s, ops[2], ops[3]);
+    if (a0 == 1 && a1 == 1) { return 0x1E614000 | (rn << 5) | rd; }
+    if (b0 == 1 && b1 == 1) { return 0x1E214000 | (rn << 5) | rd; }
+    diag(a, "fneg requires uniform s or d regs");
+    return 0;
+}
+fn fcvt_enc(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "fcvt takes exactly 2 operands"); return 0; }
+    var dd = is_dreg(s, ops[0], ops[1]);
+    var ds = is_dreg(s, ops[2], ops[3]);
+    var sd = is_sreg(s, ops[0], ops[1]);
+    var ss = is_sreg(s, ops[2], ops[3]);
+    var rd = parse_dreg(a, s, ops[0], ops[1]);
+    var rn = parse_dreg(a, s, ops[2], ops[3]);
+    if (dd == 1 && ss == 1) { return 0x1E22C000 | (rn << 5) | rd; }
+    if (sd == 1 && ds == 1) { return 0x1E624000 | (rn << 5) | rd; }
+    diag(a, "fcvt requires one s and one d reg");
+    return 0;
+}
+fn fcvtzu_enc(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "fcvtzu takes exactly 2 operands"); return 0; }
+    if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_cvt2(a, s, ops, n, 0x2E21B800, 2, 3); }
+    var crdok = new Arr(1);
+    var crdsf = new Arr(1);
+    var crd = parse_reg(s, ops[0], ops[1], crdok, crdsf);
+    if (crdok[0] == 0) { diag(a, "fcvtzu destination must be an int register"); return 0; }
+    if (is_dreg(s, ops[2], ops[3]) == 0 && is_sreg(s, ops[2], ops[3]) == 0) { diag(a, "fcvtzu source must be an FP reg"); return 0; }
+    var crm = parse_dreg(a, s, ops[2], ops[3]);
+    if (crdsf[0] == 1 && is_dreg(s, ops[2], ops[3]) == 1) { return 0x9E790000 | (crm << 5) | crd; }
+    if (crdsf[0] == 0 && is_sreg(s, ops[2], ops[3]) == 1) { return 0x1E390000 | (crm << 5) | crd; }
+    if (crdsf[0] == 1 && is_sreg(s, ops[2], ops[3]) == 1) { return 0x9E390000 | (crm << 5) | crd; }
+    if (crdsf[0] == 0 && is_dreg(s, ops[2], ops[3]) == 1) { return 0x1E790000 | (crm << 5) | crd; }
+    diag(a, "fcvtzu needs X/W dest with d/s source");
+    return 0;
+}
+fn ucvtf_enc(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "ucvtf takes exactly 2 operands"); return 0; }
+    if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_cvt2(a, s, ops, n, 0x2E21D800, 0, 1); }
+    var srmok = new Arr(1);
+    var srmsf = new Arr(1);
+    var srm = parse_reg(s, ops[2], ops[3], srmok, srmsf);
+    if (srmok[0] == 0) { diag(a, "ucvtf source must be an int register"); return 0; }
+    var dd = is_dreg(s, ops[0], ops[1]);
+    var sd = is_sreg(s, ops[0], ops[1]);
+    var srd = parse_dreg(a, s, ops[0], ops[1]);
+    if (dd == 1 && srmsf[0] == 1) { return 0x9E630000 | (srm << 5) | srd; }
+    if (dd == 1 && srmsf[0] == 0) { return 0x1E630000 | (srm << 5) | srd; }
+    if (sd == 1 && srmsf[0] == 0) { return 0x1E230000 | (srm << 5) | srd; }
+    if (sd == 1 && srmsf[0] == 1) { return 0x9E230000 | (srm << 5) | srd; }
+    diag(a, "ucvtf needs d/s dest with X/W source");
+    return 0;
+}
+// ldrh/strh: W data register, unsigned 2-aligned immediate only (the only
+// form the ORE backends emit). Pre/post/indexed forms are rejected loudly.
+fn ldst_h(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int) -> int {
+    var out = new Arr(10);
+    mem_parse(a, s, ops[2], ops[3], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as the data register"); return 0; }
+    var sfout = new Arr(1);
+    var rtok = new Arr(1);
+    var rt = parse_reg(s, ops[0], ops[1], rtok, sfout);
+    if (rtok[0] == 0 || checked_read(sfout, 1, 0) == 1) { diag(a, "ldrh/strh requires a W register"); return 0; }
+    if (out[0] == 4) { diag(a, "halfword register-indexed form is unsupported"); return 0; }
+    if (out[0] == 1) { diag(a, "halfword pre-index form is unsupported"); return 0; }
+    if (out[0] == 2) { diag(a, "halfword post-index form is unsupported"); return 0; }
+    if (out[0] == 3) { diag(a, "halfword @PAGEOFF form is unsupported"); return 0; }
+    var off = out[2];
+    if (off < 0 || off > 8190 || off - (off / 2) * 2 != 0) { diag(a, "halfword offset out of range/unaligned"); return 0; }
+    if (is_load == 1) { return enc_ldrh(rt, out[1], off / 2); }
+    return enc_strh(rt, out[1], off / 2);
+}
+fn enc_item(a: Asm, k: int) -> int {    var s = a.src;
+    var ma = checked_read(a.it_a, a.itcap, k);
+    var mb = checked_read(a.it_b, a.itcap, k);
+    var oa = checked_read(a.it_oa, a.itcap, k);
+    var ob = checked_read(a.it_ob, a.itcap, k);
+    var off = checked_read(a.it_off, a.itcap, k);
+    a.line = checked_read(a.it_line, a.itcap, k);
+    // 24-word operand buffer as a Slice so every index
+    // is runtime-checked (single allocation site; extent travels here).
+    // Reused per-instruction scratch (owned by Asm); split_ops rewrites
+    // nops[0] on every call, so no staleness across instructions.
+    var ops: Slice<int> = slice_from_ptr(a.enc_ops, 24);
+    var nops = a.enc_nops;
+    if (oa < ob) {
+        split_ops(a, s, oa, ob, ops, nops);
+    } else {
+        checked_write(nops, 1, 0, 0);
+    }
+    if (a.errs > 0) { return 0; }
+    var n = checked_read(nops, 1, 0);
+    var pc = a.base + off;
+    var ok = new Arr(1);
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var sf3 = new Arr(1);
+    var sf4 = new Arr(1);
+
+    // ---- system / no-operand ----
+    if (eq_lit(s, ma, mb, "ret") == 1) { return enc_ret(); }
+    if (eq_lit(s, ma, mb, "nop") == 1) { return enc_nop(); }
+    if (eq_lit(s, ma, mb, "eret") == 1) { return 0xD69F03E0; }
+    if (eq_lit(s, ma, mb, "isb") == 1) { return 0xD5033FDF; }
+    if (eq_lit(s, ma, mb, "svc") == 1) {
+        var sv = parse_imm(a, s, ops[0] + 1, ops[1], ok);
+        if (code(s, ops[0]) == 35) { sv = parse_imm(a, s, ops[0] + 1, ops[1], ok); }
+        else { sv = parse_imm(a, s, ops[0], ops[1], ok); }
+        if (checked_read(ok, 1, 0) == 0) { diag(a, "svc immediate expected"); return 0; }
+        if (sv < 0) { diag(a, "svc immediate out of range"); return 0; }
+        if (sv > 0xFFFF) { diag(a, "svc immediate out of range"); return 0; }
+        return 0xD4000001 | (sv << 5);
+    }
+    if (eq_lit(s, ma, mb, "hvc") == 1) {
+        var hv = parse_imm(a, s, ops[0] + skip_hash(s, ops[0]), ops[1], ok);
+        if (checked_read(ok, 1, 0) == 0) { diag(a, "hvc immediate expected"); return 0; }
+        if (hv < 0) { diag(a, "hvc immediate out of range"); return 0; }
+        if (hv > 0xFFFF) { diag(a, "hvc immediate out of range"); return 0; }
+        return 0xD4000002 | (hv << 5);
+    }
+    if (eq_lit(s, ma, mb, "tlbi") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "vmalle1") == 1) { return 0xD508871F; }
+        diag(a, "tlbi form unsupported");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "ic") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "iallu") == 1) { return 0xD508751F; }
+        diag(a, "ic form unsupported");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "dsb") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sy") == 1) { return 0xD5033F9F; }
+        if (eq_lit(s, ops[0], ops[1], "ish") == 1) { return 0xD5033B9F; }
+        if (eq_lit(s, ops[0], ops[1], "ishst") == 1) { return 0xD5033A9F; }
+        if (eq_lit(s, ops[0], ops[1], "nsh") == 1) { return 0xD503379F; }
+        diag(a, "dsb option unsupported");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "dmb") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sy") == 1) { return 0xD5033FBF; }
+        if (eq_lit(s, ops[0], ops[1], "ish") == 1) { return 0xD5033BBF; }
+        if (eq_lit(s, ops[0], ops[1], "ishst") == 1) { return 0xD5033ABF; }
+        diag(a, "dmb option unsupported");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "br") == 1) {
+        var br = ireg(a, s, ops, 0, sf1);
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as br"); return 0; }
+        if (sf1[0] == 0) { diag(a, "br requires an X register"); return 0; }
+        return 0xD61F0000 | (br << 5);
+    }
+
+    // ---- msr / mrs: named system registers ----
+    if (eq_lit(s, ma, mb, "msr") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as msr value"); return 0; }
+        // daifclr / daifset / spsel immediates
+        if (eq_lit(s, ops[0], ops[1], "daifclr") == 1) {
+            var v = parse_imm(a, s, ops[2] + skip_hash(s, ops[2]), ops[3], ok);
+            if (checked_read(ok, 1, 0) == 0) { diag(a, "msr daifclr immediate expected"); return 0; }
+            if (v < 0) { if (v > 15) { } }
+            if (v < 0 || v > 15) { diag(a, "msr daifclr immediate out of range"); return 0; }
+            return 0xD50340FF | (v << 8);
+        }
+        if (eq_lit(s, ops[0], ops[1], "daifset") == 1) {
+            var v = parse_imm(a, s, ops[2] + skip_hash(s, ops[2]), ops[3], ok);
+            if (checked_read(ok, 1, 0) == 0) { diag(a, "msr daifset immediate expected"); return 0; }
+            if (v < 0 || v > 15) { diag(a, "msr daifset immediate out of range"); return 0; }
+            return 0xD50340DF | (v << 8);
+        }
+        if (eq_lit(s, ops[0], ops[1], "spsel") == 1) {
+            var v = parse_imm(a, s, ops[2] + skip_hash(s, ops[2]), ops[3], ok);
+            if (checked_read(ok, 1, 0) == 0) { diag(a, "msr spsel immediate expected"); return 0; }
+            if (v == 1) { return 0xD50041BF; }
+            if (v == 0) { return 0xD50040BF; }
+            diag(a, "msr spsel immediate must be 0 or 1");
+            return 0;
+        }
+        var xt = ireg(a, s, ops, 1, sf2);
+        if (sf2[0] == 0) { diag(a, "msr system register value must be an X register"); return 0; }
+        var b = -1;
+        if (eq_lit(s, ops[0], ops[1], "vbar_el1") == 1) { b = 0xD518C000; }
+        if (eq_lit(s, ops[0], ops[1], "sp_el0") == 1) { b = 0xD5184100; }
+        if (eq_lit(s, ops[0], ops[1], "elr_el1") == 1) { b = 0xD5184020; }
+        if (eq_lit(s, ops[0], ops[1], "spsr_el1") == 1) { b = 0xD5184000; }
+        if (eq_lit(s, ops[0], ops[1], "mair_el1") == 1) { b = 0xD518A200; }
+        if (eq_lit(s, ops[0], ops[1], "tcr_el1") == 1) { b = 0xD5182040; }
+        if (eq_lit(s, ops[0], ops[1], "ttbr0_el1") == 1) { b = 0xD5182000; }
+        if (eq_lit(s, ops[0], ops[1], "sctlr_el1") == 1) { b = 0xD5181000; }
+        if (eq_lit(s, ops[0], ops[1], "cpacr_el1") == 1) { b = 0xD5181040; }
+        if (eq_lit(s, ops[0], ops[1], "daif") == 1) { b = 0xD51B4200; }
+        if (eq_lit(s, ops[0], ops[1], "cntp_ctl_el0") == 1) { b = 0xD51BE220; }
+        if (eq_lit(s, ops[0], ops[1], "cntp_tval_el0") == 1) { b = 0xD51BE200; }
+        if (eq_lit(s, ops[0], ops[1], "cntv_ctl_el0") == 1) { b = 0xD51BE320; }
+        // T4.1: FPCR — the backend pins it at program startup (T3 contract).
+        // Oracle bytes: msr fpcr,x2 = 0xD51B4402.
+        if (eq_lit(s, ops[0], ops[1], "fpcr") == 1) { b = 0xD51B4400; }
+        if (b < 0) { diag(a, "msr system register unsupported"); return 0; }
+        return b | xt;
+    }
+    if (eq_lit(s, ma, mb, "mrs") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as mrs destination"); return 0; }
+        var xd = ireg(a, s, ops, 0, sf1);
+        if (sf1[0] == 0) { diag(a, "mrs destination must be an X register"); return 0; }
+        var b = -1;
+        if (eq_lit(s, ops[2], ops[3], "vbar_el1") == 1) { b = 0xD538C000; }
+        if (eq_lit(s, ops[2], ops[3], "sp_el0") == 1) { b = 0xD5384100; }
+        if (eq_lit(s, ops[2], ops[3], "elr_el1") == 1) { b = 0xD5384020; }
+        if (eq_lit(s, ops[2], ops[3], "spsr_el1") == 1) { b = 0xD5384000; }
+        if (eq_lit(s, ops[2], ops[3], "esr_el1") == 1) { b = 0xD5385200; }
+        if (eq_lit(s, ops[2], ops[3], "mair_el1") == 1) { b = 0xD538A200; }
+        if (eq_lit(s, ops[2], ops[3], "tcr_el1") == 1) { b = 0xD5382040; }
+        if (eq_lit(s, ops[2], ops[3], "ttbr0_el1") == 1) { b = 0xD5382000; }
+        if (eq_lit(s, ops[2], ops[3], "sctlr_el1") == 1) { b = 0xD5381000; }
+        if (eq_lit(s, ops[2], ops[3], "currentel") == 1) { b = 0xD5384240; }
+        if (eq_lit(s, ops[2], ops[3], "midr_el1") == 1) { b = 0xD5380000; }
+        if (eq_lit(s, ops[2], ops[3], "mpidr_el1") == 1) { b = 0xD53800A0; }
+        if (eq_lit(s, ops[2], ops[3], "far_el1") == 1) { b = 0xD5386000; }
+        if (eq_lit(s, ops[2], ops[3], "sp_el1") == 1) { b = 0xD53C4100; }
+        if (eq_lit(s, ops[2], ops[3], "tpidr_el0") == 1) { b = 0xD53BD040; }
+        if (eq_lit(s, ops[2], ops[3], "cntp_ctl_el0") == 1) { b = 0xD53BE220; }
+        if (eq_lit(s, ops[2], ops[3], "cntp_tval_el0") == 1) { b = 0xD53BE200; }
+        if (eq_lit(s, ops[2], ops[3], "cntfrq_el0") == 1) { b = 0xD53BE000; }
+        // T4.1: FPCR read — oracle byte mrs x3,fpcr = 0xD53B4403.
+        if (eq_lit(s, ops[2], ops[3], "fpcr") == 1) { b = 0xD53B4400; }
+        if (eq_lit(s, ops[2], ops[3], "cntpct_el0") == 1) { b = 0xD53BE020; }
+        if (b < 0) { diag(a, "mrs system register unsupported"); return 0; }
+        return b | xd;
+    }
+
+    // ---- adr / adrp ----
+    if (eq_lit(s, ma, mb, "adr") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as adr"); return 0; }
+        var rd = ireg(a, s, ops, 0, sf1);
+        if (sf1[0] == 0) { diag(a, "adr requires an X destination"); return 0; }
+        // ADR imm21 is a BYTE offset (not scaled by 4)
+        var off21 = 0;
+        var e = sym_get(a, ops[2], ops[3]);
+        if (e >= 0) {
+            // Same-section adr is PC-relative: safe to fold in object mode.
+            // Cross-section adr has no Mach-O relocation type: reject loudly.
+            if (a.objmode == 1) {
+                if (sym_sect(a, e) != 1) { diag(a, "object mode: adr across sections unsupported"); return 0; }
+            }
+            off21 = checked_read(a.sy_addr, 262144, e) - pc;
+        } else {
+            off21 = parse_imm(a, s, ops[2] + skip_hash(s, ops[2]), ops[3], ok);
+            if (checked_read(ok, 1, 0) == 0) { diag(a, "adr target is not a symbol or immediate"); return 0; }
+        }
+        return enc_adr(a, rd, off21);
+    }
+    if (eq_lit(s, ma, mb, "adrp") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as adrp"); return 0; }
+        var rd = ireg(a, s, ops, 0, sf1);
+        if (sf1[0] == 0) { diag(a, "adrp requires an X destination"); return 0; }
+        var at = find_at(s, ops[2], ops[3]);
+        if (at >= 0) {
+            if (eq_lit(s, at + 1, ops[3], "PAGE") == 1) {
+                var e = sym_get(a, ops[2], at);
+                if (e < 0) {
+                    // adrp always relocates in object mode: page deltas are
+                    // base-dependent even same-section (page boundaries move
+                    // with the section base), so folding would mislead.
+                    if (a.objmode == 1) {
+                        if (symish(s, ops[2], at) == 1) {
+                            e = undef_sym(a, ops[2], at);
+                        }
+                    }
+                    if (e < 0) { diag(a, "adrp symbol unresolved"); return 0; }
+                }
+                if (a.objmode == 1) {
+                    rl_push(a, 1, off, e, 3, 1, 4);
+                    return enc_adrp(a, rd, 0);
+                }
+                // PC-relative page delta from the adrp's OWN page
+                var pcpage = pc >> 12;
+                var page = (checked_read(a.sy_addr, 262144, e) >> 12) - pcpage;
+                return enc_adrp(a, rd, page);
+            }
+            diag(a, "adrp suffix unsupported (only @PAGE)");
+            return 0;
+        }
+        var v = parse_imm(a, s, ops[2] + skip_hash(s, ops[2]), ops[3], ok);
+        if (checked_read(ok, 1, 0) == 0) { diag(a, "adrp literal expected"); return 0; }
+        if (v % 4096 != 0) { diag(a, "adrp literal must be a multiple of 4096"); return 0; }
+        return enc_adrp(a, rd, v >> 12);
+    }
+
+    // ---- mov wide / mov ----
+    if (eq_lit(s, ma, mb, "movz") == 1) { return mov_wide(a, s, ops, n, sf1, 0); }
+    if (eq_lit(s, ma, mb, "movk") == 1) { return mov_wide(a, s, ops, n, sf1, 1); }
+    if (eq_lit(s, ma, mb, "movn") == 1) { return mov_wide(a, s, ops, n, sf1, 2); }
+    // ---- FP moves/conversions (D doubles <-> X ints, D <-> D) ----
+    // Opcodes oracle-checked against `as` (fmov d,x / d,d / x,d and
+    // fcvtzs/scvtf double<->int64). Only the 64-bit forms the backend
+    // emits; S-reg/w-reg FP forms diagnose (fail closed).
+    if (eq_lit(s, ma, mb, "fmov") == 1) {
+        if (n != 2) { diag(a, "fmov takes exactly 2 operands"); return 0; }
+        // SOV-061: the #0.0 immediate the backends emit for zeroing FP
+        // scratch/args. gas encodes it as fmov-with-zero-register
+        // (d<-xzr, s<-wzr); only #0.0 is accepted. Checked before the
+        // register forms so `#0.0` never falls into a reg parse.
+        if (eq_lit(s, ops[2], ops[3], "#0.0") == 1) {
+            if (is_dreg(s, ops[0], ops[1]) == 1) {
+                var zrd = parse_dreg(a, s, ops[0], ops[1]);
+                return 0x9E670000 | (31 << 5) | zrd;
+            }
+            if (is_sreg(s, ops[0], ops[1]) == 1) {
+                var zrs = parse_dreg(a, s, ops[0], ops[1]);
+                return 0x1E270000 | (31 << 5) | zrs;
+            }
+            diag(a, "fmov #0.0 needs a d or s destination");
+            return 0;
+        }
+        var d0 = is_dreg(s, ops[0], ops[1]);
+        var d1 = is_dreg(s, ops[2], ops[3]);
+        if (d0 == 1 && d1 == 0) {
+            var frd = parse_dreg(a, s, ops[0], ops[1]);
+            var frmok = new Arr(1);
+            var frmsf = new Arr(1);
+            var frm = parse_reg(s, ops[2], ops[3], frmok, frmsf);
+            if (frmok[0] == 0 || frmsf[0] == 0) { diag(a, "fmov d,? needs d and X regs"); return 0; }
+            return 0x9E670000 | (frm << 5) | frd;
+        }
+        if (d0 == 0 && d1 == 1) {
+            var trdok = new Arr(1);
+            var trdsf = new Arr(1);
+            var trd = parse_reg(s, ops[0], ops[1], trdok, trdsf);
+            var trm = parse_dreg(a, s, ops[2], ops[3]);
+            if (trdok[0] == 0 || trdsf[0] == 0) { diag(a, "fmov ?,d needs X and d regs"); return 0; }
+            return 0x9E660000 | (trm << 5) | trd;
+        }
+        if (d0 == 1 && d1 == 1) {
+            var drd = parse_dreg(a, s, ops[0], ops[1]);
+            var drm = parse_dreg(a, s, ops[2], ops[3]);
+            return 0x1E604000 | (drm << 5) | drd;
+        }
+        // SOV-061: s,s moves (f32 temps/params) and the #0.0 immediate the
+        // backends emit for zeroing FP scratch/args. gas encodes #0.0 as
+        // fmov-with-zero-register (d<-xzr, s<-wzr); only #0.0 is accepted.
+        if (is_sreg(s, ops[0], ops[1]) == 1 && is_sreg(s, ops[2], ops[3]) == 1) {
+            var srd = parse_dreg(a, s, ops[0], ops[1]);
+            var srm = parse_dreg(a, s, ops[2], ops[3]);
+            return 0x1E204000 | (srm << 5) | srd;
+        }
+        // T4.3a2: s<->w moves the backend emits for f32 spill/fill and ABI
+        // traffic. Oracle-measured bases (host `as`).
+        if (is_sreg(s, ops[0], ops[1]) == 1) {
+            var swok = new Arr(1);
+            var swsf = new Arr(1);
+            var swm = parse_reg(s, ops[2], ops[3], swok, swsf);
+            if (checked_read(swok, 1, 0) == 1 && checked_read(swsf, 1, 0) == 0) {
+                var swd = parse_dreg(a, s, ops[0], ops[1]);
+                return 0x1E270000 | (swm << 5) | swd;
+            }
+            diag(a, "fmov s needs a W source");
+            return 0;
+        }
+        if (is_sreg(s, ops[2], ops[3]) == 1) {
+            var wsok = new Arr(1);
+            var wssf = new Arr(1);
+            var wsd = parse_reg(s, ops[0], ops[1], wsok, wssf);
+            if (checked_read(wsok, 1, 0) == 1 && checked_read(wssf, 1, 0) == 0) {
+                var wsm = parse_dreg(a, s, ops[2], ops[3]);
+                return 0x1E260000 | (wsm << 5) | wsd;
+            }
+            diag(a, "fmov w needs an s source");
+            return 0;
+        }
+        diag(a, "fmov needs d and/or X regs, s/s, s/w, or #0.0");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "fcvtzs") == 1) {
+        if (n != 2) { diag(a, "fcvtzs takes exactly 2 operands"); return 0; }
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_cvt2(a, s, ops, n, 0x0E21B800, 2, 3); }
+        var crdok = new Arr(1);
+        var crdsf = new Arr(1);
+        var crd = parse_reg(s, ops[0], ops[1], crdok, crdsf);
+        if (crdok[0] == 0) { diag(a, "fcvtzs destination must be an int register"); return 0; }
+        var crm = parse_dreg(a, s, ops[2], ops[3]);
+        // SOV-061: all four backend-emitted width combos (X,D / W,S / X,S /
+        // W,D). Bases measured against host `as` output.
+        if (crdsf[0] == 1 && is_dreg(s, ops[2], ops[3]) == 1) { return 0x9E780000 | (crm << 5) | crd; }
+        if (crdsf[0] == 0 && is_sreg(s, ops[2], ops[3]) == 1) { return 0x1E380000 | (crm << 5) | crd; }
+        if (crdsf[0] == 1 && is_sreg(s, ops[2], ops[3]) == 1) { return 0x9E380000 | (crm << 5) | crd; }
+        if (crdsf[0] == 0 && is_dreg(s, ops[2], ops[3]) == 1) { return 0x1E780000 | (crm << 5) | crd; }
+        diag(a, "fcvtzs needs X/W dest with d/s source");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "scvtf") == 1) {
+        if (n != 2) { diag(a, "scvtf takes exactly 2 operands"); return 0; }
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_cvt2(a, s, ops, n, 0x0E21D800, 0, 1); }
+        var srmok = new Arr(1);
+        var srmsf = new Arr(1);
+        var srm = parse_reg(s, ops[2], ops[3], srmok, srmsf);
+        if (srmok[0] == 0) { diag(a, "scvtf source must be an int register"); return 0; }
+        // SOV-061: all four backend-emitted width combos (D,X / D,W / S,X /
+        // S,W). Bases measured against host `as` output.
+        var scd = is_dreg(s, ops[0], ops[1]);
+        var scs = is_sreg(s, ops[0], ops[1]);
+        var srd = parse_dreg(a, s, ops[0], ops[1]);
+        if (scd == 1 && srmsf[0] == 1) { return 0x9E620000 | (srm << 5) | srd; }
+        if (scd == 1 && srmsf[0] == 0) { return 0x1E620000 | (srm << 5) | srd; }
+        if (scs == 1 && srmsf[0] == 1) { return 0x9E220000 | (srm << 5) | srd; }
+        if (scs == 1 && srmsf[0] == 0) { return 0x1E220000 | (srm << 5) | srd; }
+        diag(a, "scvtf needs d/s dest with X/W source");
+        return 0;
+    }
+    if (eq_lit(s, ma, mb, "mov") == 1) {
+        if (n != 2) { diag(a, "mov takes exactly 2 operands"); return 0; }
+        var rdok = new Arr(1);
+        var rdsf = new Arr(1);
+        var rd = parse_reg(s, ops[0], ops[1], rdok, rdsf);
+        if (rdok[0] == 0) { diag(a, "mov destination must be a register"); return 0; }
+        // register source?
+        var sok = new Arr(1);
+        var ssf = new Arr(1);
+        var rm = parse_reg(s, ops[2], ops[3], sok, ssf);
+        if (sok[0] == 1) {
+            if (rdsf[0] != ssf[0]) { diag(a, "mov register width mismatch"); return 0; }
+            if (rd == 31) {
+                if (rdsf[0] == 1) {
+                    if (eq_lit(s, ops[0], ops[1], "sp") != 1) {
+                        diag(a, "mov destination 31 must be sp or xzr");
+                        return 0;
+                    }
+                    if (eq_lit(s, ops[2], ops[3], "xzr") == 1) {
+                        diag(a, "mov sp, xzr is invalid");
+                        return 0;
+                    }
+                    return enc_add_imm(1, rm, 31, 0);   // mov sp, rn
+                }
+            }
+            if (rm == 31) {
+                if (ssf[0] == 1) {
+                    if (eq_lit(s, ops[2], ops[3], "sp") == 1) {
+                        return enc_add_imm(1, 31, rd, 0);   // mov rd, sp
+                    }
+                    if (eq_lit(s, ops[0], ops[1], "sp") == 1) {
+                        diag(a, "mov sp, xzr is invalid");
+                        return 0;
+                    }
+                    if (rdsf[0] == 1) { return enc_mov_reg(rd, rm); }
+                    return enc_mov_w(rd, rm);
+                }
+            }
+            if (rdsf[0] == 1) { return enc_mov_reg(rd, rm); }
+            return enc_mov_w(rd, rm);
+        }
+        // immediate source
+        if (rd == 31) {
+            if (rdsf[0] == 1) {
+                diag(a, "mov sp, #imm is unsupported (use add/sub)");
+                return 0;
+            }
+        }
+        var v = parse_imm(a, s, ops[2] + skip_hash(s, ops[2]), ops[3], ok);
+        if (checked_read(ok, 1, 0) == 0) { diag(a, "mov immediate expected"); return 0; }
+        return mov_reg_pair(a, rdsf[0], rd, v);
+    }
+
+    // ---- add / sub / cmp / cmn ----
+    if (eq_lit(s, ma, mb, "add") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x0E208400, 0, 15); }
+        return addsub(a, s, ops, n, off, 0, 0);
+    }
+    if (eq_lit(s, ma, mb, "sub") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x2E208400, 0, 15); }
+        return addsub(a, s, ops, n, off, 0, 1);
+    }
+    if (eq_lit(s, ma, mb, "cmp") == 1) { return addsub(a, s, ops, n, off, 1, 1); }
+    if (eq_lit(s, ma, mb, "cmn") == 1) { return addsub(a, s, ops, n, off, 1, 0); }
+
+    // ---- loads / stores ----
+    if (eq_lit(s, ma, mb, "ldr") == 1) { return ldst(a, s, ops, n, 1, off); }
+    if (eq_lit(s, ma, mb, "str") == 1) { return ldst(a, s, ops, n, 0, off); }
+    if (eq_lit(s, ma, mb, "ldrb") == 1) { return ldst_b(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "strb") == 1) { return ldst_b(a, s, ops, n, 0); }
+    if (eq_lit(s, ma, mb, "ldrsw") == 1) { return ldst_sw(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "ldp") == 1) { return ldstp(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "stp") == 1) { return ldstp(a, s, ops, n, 0); }
+
+    // ---- T3 X1 ordered / exclusive accesses (frozen mapping table) ----
+    if (eq_lit(s, ma, mb, "ldar") == 1 || eq_lit(s, ma, mb, "ldarb") == 1 || eq_lit(s, ma, mb, "ldarh") == 1) {
+        var szA = 0;
+        if (eq_lit(s, ma, mb, "ldarb") == 1) { szA = 1; }
+        else if (eq_lit(s, ma, mb, "ldarh") == 1) { szA = 2; }
+        var sfA = new Arr(1);
+        var rtA = ireg(a, s, ops, 0, sfA);
+        if (rtA < 0) { return 0; }
+        if (szA == 0) {
+            if (sfA[0] == 1) { szA = 8; } else { szA = 4; }
+        } else {
+            if (sfA[0] == 1) { diag(a, "ldarb/ldarh require a W data register"); return 0; }
+        }
+        if (n < 2) { diag(a, "ldar requires a memory operand"); return 0; }
+        var rnA = atomic_mem_base(a, s, ops[2], ops[3]);
+        if (rnA < 0) { return 0; }
+        return enc_ldar(szA, rtA, rnA);
+    }
+    if (eq_lit(s, ma, mb, "stlr") == 1 || eq_lit(s, ma, mb, "stlrb") == 1 || eq_lit(s, ma, mb, "stlrh") == 1) {
+        var szB = 0;
+        if (eq_lit(s, ma, mb, "stlrb") == 1) { szB = 1; }
+        else if (eq_lit(s, ma, mb, "stlrh") == 1) { szB = 2; }
+        var sfB = new Arr(1);
+        var rtB = ireg(a, s, ops, 0, sfB);
+        if (rtB < 0) { return 0; }
+        if (szB == 0) {
+            if (sfB[0] == 1) { szB = 8; } else { szB = 4; }
+        } else {
+            if (sfB[0] == 1) { diag(a, "stlrb/stlrh require a W data register"); return 0; }
+        }
+        if (n < 2) { diag(a, "stlr requires a memory operand"); return 0; }
+        var rnB = atomic_mem_base(a, s, ops[2], ops[3]);
+        if (rnB < 0) { return 0; }
+        return enc_stlr(szB, rtB, rnB);
+    }
+    if (eq_lit(s, ma, mb, "ldxr") == 1 || eq_lit(s, ma, mb, "ldxrb") == 1 || eq_lit(s, ma, mb, "ldxrh") == 1) {
+        var szC = 0;
+        if (eq_lit(s, ma, mb, "ldxrb") == 1) { szC = 1; }
+        else if (eq_lit(s, ma, mb, "ldxrh") == 1) { szC = 2; }
+        var sfC = new Arr(1);
+        var rtC = ireg(a, s, ops, 0, sfC);
+        if (rtC < 0) { return 0; }
+        if (szC == 0) {
+            if (sfC[0] == 1) { szC = 8; } else { szC = 4; }
+        } else {
+            if (sfC[0] == 1) { diag(a, "ldxrb/ldxrh require a W data register"); return 0; }
+        }
+        if (n < 2) { diag(a, "ldxr requires a memory operand"); return 0; }
+        var rnC = atomic_mem_base(a, s, ops[2], ops[3]);
+        if (rnC < 0) { return 0; }
+        return enc_ldxr(szC, rtC, rnC);
+    }
+    if (eq_lit(s, ma, mb, "ldaxr") == 1 || eq_lit(s, ma, mb, "ldaxrb") == 1 || eq_lit(s, ma, mb, "ldaxrh") == 1) {
+        var szD = 0;
+        if (eq_lit(s, ma, mb, "ldaxrb") == 1) { szD = 1; }
+        else if (eq_lit(s, ma, mb, "ldaxrh") == 1) { szD = 2; }
+        var sfD = new Arr(1);
+        var rtD = ireg(a, s, ops, 0, sfD);
+        if (rtD < 0) { return 0; }
+        if (szD == 0) {
+            if (sfD[0] == 1) { szD = 8; } else { szD = 4; }
+        } else {
+            if (sfD[0] == 1) { diag(a, "ldaxrb/ldaxrh require a W data register"); return 0; }
+        }
+        if (n < 2) { diag(a, "ldaxr requires a memory operand"); return 0; }
+        var rnD = atomic_mem_base(a, s, ops[2], ops[3]);
+        if (rnD < 0) { return 0; }
+        return enc_ldaxr(szD, rtD, rnD);
+    }
+    if (eq_lit(s, ma, mb, "stxr") == 1 || eq_lit(s, ma, mb, "stxrb") == 1 || eq_lit(s, ma, mb, "stxrh") == 1) {
+        var szE = 0;
+        if (eq_lit(s, ma, mb, "stxrb") == 1) { szE = 1; }
+        else if (eq_lit(s, ma, mb, "stxrh") == 1) { szE = 2; }
+        var sfE = new Arr(1);
+        var rsE = ireg(a, s, ops, 0, sfE);
+        if (rsE < 0) { return 0; }
+        if (sfE[0] == 1) { diag(a, "stxr status register must be W"); return 0; }
+        var sfF = new Arr(1);
+        var rtE = ireg(a, s, ops, 1, sfF);
+        if (rtE < 0) { return 0; }
+        if (szE == 0) {
+            if (sfF[0] == 1) { szE = 8; } else { szE = 4; }
+        } else {
+            if (sfF[0] == 1) { diag(a, "stxrb/stxrh require a W data register"); return 0; }
+        }
+        if (n < 3) { diag(a, "stxr requires a memory operand"); return 0; }
+        var rnE = atomic_mem_base(a, s, ops[4], ops[5]);
+        if (rnE < 0) { return 0; }
+        return enc_stxr(szE, rsE, rtE, rnE);
+    }
+    if (eq_lit(s, ma, mb, "stlxr") == 1 || eq_lit(s, ma, mb, "stlxrb") == 1 || eq_lit(s, ma, mb, "stlxrh") == 1) {
+        var szG = 0;
+        if (eq_lit(s, ma, mb, "stlxrb") == 1) { szG = 1; }
+        else if (eq_lit(s, ma, mb, "stlxrh") == 1) { szG = 2; }
+        var sfG = new Arr(1);
+        var rsG = ireg(a, s, ops, 0, sfG);
+        if (rsG < 0) { return 0; }
+        if (sfG[0] == 1) { diag(a, "stlxr status register must be W"); return 0; }
+        var sfH = new Arr(1);
+        var rtG = ireg(a, s, ops, 1, sfH);
+        if (rtG < 0) { return 0; }
+        if (szG == 0) {
+            if (sfH[0] == 1) { szG = 8; } else { szG = 4; }
+        } else {
+            if (sfH[0] == 1) { diag(a, "stlxrb/stlxrh require a W data register"); return 0; }
+        }
+        if (n < 3) { diag(a, "stlxr requires a memory operand"); return 0; }
+        var rnG = atomic_mem_base(a, s, ops[4], ops[5]);
+        if (rnG < 0) { return 0; }
+        return enc_stlxr(szG, rsG, rtG, rnG);
+    }
+
+    // ---- branches ----
+    if (eq_lit(s, ma, mb, "b") == 1) {
+        if (a.objmode == 1) {
+            if (symish(s, ops[0], ops[1]) == 1) {
+                var be = sym_get(a, ops[0], ops[1]);
+                if (be < 0) { be = undef_sym(a, ops[0], ops[1]); }
+                if (sym_sect(a, be) != 1) {
+                    rl_push(a, 1, off, be, 2, 1, 4);
+                    return enc_b26(a, 0, 0);
+                }
+            }
+        }
+        var bo = new Arr(1);
+        var w = boff(a, s, ops[0], ops[1], pc, bo);
+        if (bo[0] == 0) { return 0; }
+        return enc_b26(a, w, 0);
+    }
+    if (eq_lit(s, ma, mb, "bl") == 1) {
+        if (a.objmode == 1) {
+            if (symish(s, ops[0], ops[1]) == 1) {
+                var ble = sym_get(a, ops[0], ops[1]);
+                if (ble < 0) { ble = undef_sym(a, ops[0], ops[1]); }
+                if (sym_sect(a, ble) != 1) {
+                    rl_push(a, 1, off, ble, 2, 1, 4);
+                    return enc_b26(a, 0, 1);
+                }
+            }
+        }
+        var bo = new Arr(1);
+        var w = boff(a, s, ops[0], ops[1], pc, bo);
+        if (bo[0] == 0) { return 0; }
+        return enc_b26(a, w, 1);
+    }
+    if (code(s, ma) == 98) {
+        if (code(s, ma + 1) == 46) {   // b.<cond>: no cross-section form
+            if (a.objmode == 1) {      // exists in Mach-O; reject loudly.
+                if (symish(s, ops[0], ops[1]) == 1) {
+                    var ce = sym_get(a, ops[0], ops[1]);
+                    if (ce < 0) { diag(a, "object mode: b.cond to undefined symbol unsupported"); return 0; }
+                    if (sym_sect(a, ce) != 1) { diag(a, "object mode: b.cond across sections unsupported"); return 0; }
+                }
+            }
+            var c = cond_code(s, ma + 2, mb);
+            if (c < 0) { diag(a, "unknown condition"); return 0; }
+            var bo = new Arr(1);
+            var w = boff(a, s, ops[0], ops[1], pc, bo);
+            if (bo[0] == 0) { return 0; }
+            return enc_bcond(a, c, w);
+        }
+    }
+    if (eq_lit(s, ma, mb, "cbz") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as cbz"); return 0; }
+        var rt = ireg(a, s, ops, 0, sf1);
+        if (a.objmode == 1) {
+            if (symish(s, ops[2], ops[3]) == 1) {
+                var cbe = sym_get(a, ops[2], ops[3]);
+                if (cbe < 0) { diag(a, "object mode: cbz to undefined symbol unsupported"); return 0; }
+                if (sym_sect(a, cbe) != 1) { diag(a, "object mode: cbz across sections unsupported"); return 0; }
+            }
+        }
+        var bo = new Arr(1);
+        var w = boff(a, s, ops[2], ops[3], pc, bo);
+        if (bo[0] == 0) { return 0; }
+        return enc_cbz(a, sf1[0], rt, w);
+    }
+    if (eq_lit(s, ma, mb, "cbnz") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as cbnz"); return 0; }
+        var rt = ireg(a, s, ops, 0, sf1);
+        if (a.objmode == 1) {
+            if (symish(s, ops[2], ops[3]) == 1) {
+                var cne = sym_get(a, ops[2], ops[3]);
+                if (cne < 0) { diag(a, "object mode: cbnz to undefined symbol unsupported"); return 0; }
+                if (sym_sect(a, cne) != 1) { diag(a, "object mode: cbnz across sections unsupported"); return 0; }
+            }
+        }
+        var bo = new Arr(1);
+        var w = boff(a, s, ops[2], ops[3], pc, bo);
+        if (bo[0] == 0) { return 0; }
+        return enc_cbnz(a, sf1[0], rt, w);
+    }
+
+    // ---- select / logical / arithmetic ----
+    if (eq_lit(s, ma, mb, "cset") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as cset"); return 0; }
+        var rd = ireg(a, s, ops, 0, sf1);
+        var c = cond_code(s, ops[2], ops[3]);
+        if (c < 0) { diag(a, "unknown condition"); return 0; }
+        return enc_cset(a, sf1[0], rd, c);
+    }
+    if (eq_lit(s, ma, mb, "csel") == 1) {
+        var i = 0;
+        while (i < 3) {
+            if (eq_lit(s, ops[i * 2], ops[i * 2 + 1], "sp") == 1) { diag(a, "sp is not allowed as csel"); return 0; }
+            i = i + 1;
+        }
+        var rd = ireg(a, s, ops, 0, sf1);
+        var rn = ireg(a, s, ops, 1, sf2);
+        var rm = ireg(a, s, ops, 2, sf3);
+        if (sf1[0] != sf2[0]) { diag(a, "csel register width mismatch"); return 0; }
+        if (sf1[0] != sf3[0]) { diag(a, "csel register width mismatch"); return 0; }
+        var c = cond_code(s, ops[6], ops[7]);
+        if (c < 0) { diag(a, "unknown condition"); return 0; }
+        return enc_csel(a, sf1[0], rd, rn, rm, c);
+    }
+    if (eq_lit(s, ma, mb, "and") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x0E201C00, 0, 1); }
+        return logical(a, s, ops, n, 0);
+    }
+    if (eq_lit(s, ma, mb, "orr") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x0EA01C00, 0, 1); }
+        return logical(a, s, ops, n, 1);
+    }
+    if (eq_lit(s, ma, mb, "eor") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x2E201C00, 0, 1); }
+        return logical(a, s, ops, n, 2);
+    }
+    if (eq_lit(s, ma, mb, "mvn") == 1) {
+        if (n != 2) { diag(a, "mvn takes 2 operands"); return 0; }
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as mvn"); return 0; }
+        if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "sp is not allowed as mvn"); return 0; }
+        var rd = ireg(a, s, ops, 0, sf1);
+        var rm = ireg(a, s, ops, 1, sf2);
+        if (sf1[0] != sf2[0]) { diag(a, "mvn register width mismatch"); return 0; }
+        return enc_mvn(sf1[0], rd, rm);
+    }
+    if (eq_lit(s, ma, mb, "sdiv") == 1) { return three_reg(a, s, ops, 0); }
+    if (eq_lit(s, ma, mb, "udiv") == 1) { return three_reg(a, s, ops, 1); }
+    if (eq_lit(s, ma, mb, "mul") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x0E209C00, 0, 7); }
+        return three_reg(a, s, ops, 2);
+    }
+    if (eq_lit(s, ma, mb, "msub") == 1) { return four_reg(a, s, ops, 0); }
+    if (eq_lit(s, ma, mb, "madd") == 1) { return four_reg(a, s, ops, 1); }
+    if (eq_lit(s, ma, mb, "neg") == 1) {
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as neg"); return 0; }
+        if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "sp is not allowed as neg"); return 0; }
+        var rd = ireg(a, s, ops, 0, sf1);
+        var rm = ireg(a, s, ops, 1, sf2);
+        if (sf1[0] != sf2[0]) { diag(a, "neg register width mismatch"); return 0; }
+        return enc_neg(sf1[0], rd, rm);
+    }
+    if (eq_lit(s, ma, mb, "lsl") == 1) { return shift_op(a, s, ops, n, 0); }
+    if (eq_lit(s, ma, mb, "lsr") == 1) { return shift_op(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "asr") == 1) { return shift_op(a, s, ops, n, 2); }
+    if (eq_lit(s, ma, mb, "sxtw") == 1) {
+        var rd = ireg(a, s, ops, 0, sf1);
+        var rm = ireg(a, s, ops, 1, sf2);
+        if (sf1[0] != 1) { diag(a, "sxtw requires an X destination"); return 0; }
+        if (sf2[0] != 0) { diag(a, "sxtw requires a W source"); return 0; }
+        return enc_sxtw(rd, rm);
+    }
+    if (eq_lit(s, ma, mb, "uxtw") == 1) {
+        var rd = ireg(a, s, ops, 0, sf1);
+        var rm = ireg(a, s, ops, 1, sf2);
+        if (sf1[0] != 1) { diag(a, "uxtw requires an X destination"); return 0; }
+        if (sf2[0] != 0) { diag(a, "uxtw requires a W source"); return 0; }
+        return enc_uxtw(rd, rm);
+    }
+    // ---- SOV-061 (T1 backend boundary): every remaining backend-emitted
+    // family. Narrow extends keep the destination width as written (sign
+    // extension differs); uxtb/uxth always encode the W form (gas parity:
+    // zero-extension makes Wd/Xd identical). FP forms dispatch on s/d and
+    // w/x spellings; mismatches are rejected loudly.
+    if (eq_lit(s, ma, mb, "sxtb") == 1) {
+        var sxtbd = ireg(a, s, ops, 0, sf1);
+        var sxtbm = ireg(a, s, ops, 1, sf2);
+        if (sf2[0] != 0) { diag(a, "sxtb requires a W source"); return 0; }
+        return enc_sxtb(sxtbd, sxtbm, sf1[0]);
+    }
+    if (eq_lit(s, ma, mb, "sxth") == 1) {
+        var sxthd = ireg(a, s, ops, 0, sf1);
+        var sxthm = ireg(a, s, ops, 1, sf2);
+        if (sf2[0] != 0) { diag(a, "sxth requires a W source"); return 0; }
+        return enc_sxth(sxthd, sxthm, sf1[0]);
+    }
+    if (eq_lit(s, ma, mb, "uxtb") == 1) {
+        var uxtbd = ireg(a, s, ops, 0, sf1);
+        var uxtbm = ireg(a, s, ops, 1, sf2);
+        if (sf2[0] != 0) { diag(a, "uxtb requires a W source"); return 0; }
+        return enc_uxtb(uxtbd, uxtbm);
+    }
+    if (eq_lit(s, ma, mb, "uxth") == 1) {
+        var uxthd = ireg(a, s, ops, 0, sf1);
+        var uxthm = ireg(a, s, ops, 1, sf2);
+        if (sf2[0] != 0) { diag(a, "uxth requires a W source"); return 0; }
+        return enc_uxth(uxthd, uxthm);
+    }
+    if (eq_lit(s, ma, mb, "blr") == 1) {
+        if (n != 1) { diag(a, "blr takes exactly 1 operand"); return 0; }
+        if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as blr"); return 0; }
+        var brok = new Arr(1);
+        var brsf = new Arr(1);
+        var brn = parse_reg(s, ops[0], ops[1], brok, brsf);
+        if (brok[0] == 0 || brsf[0] == 0) { diag(a, "blr requires an X register"); return 0; }
+        return enc_blr(brn);
+    }
+    if (eq_lit(s, ma, mb, "ldrh") == 1) { return ldst_h(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "strh") == 1) { return ldst_h(a, s, ops, n, 0); }
+    if (eq_lit(s, ma, mb, "fadd") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x0E20D400, 1, 0); }
+        return farith(a, s, ops, n, 0);
+    }
+    if (eq_lit(s, ma, mb, "fsub") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x0EA0D400, 1, 0); }
+        return farith(a, s, ops, n, 1);
+    }
+    if (eq_lit(s, ma, mb, "fmul") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x2E20DC00, 1, 0); }
+        return farith(a, s, ops, n, 2);
+    }
+    if (eq_lit(s, ma, mb, "fdiv") == 1) {
+        if (varr_size(s, ops[0], ops[1]) >= 0) { return vec_arith3(a, s, ops, n, 0x2E20FC00, 1, 0); }
+        return farith(a, s, ops, n, 3);
+    }
+    if (eq_lit(s, ma, mb, "fcmp") == 1) { return fcmp_enc(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "fneg") == 1) { return fneg_enc(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "fcvt") == 1) { return fcvt_enc(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "fmaxnm") == 1) { return fmaxmin_enc(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "fminnm") == 1) { return fmaxmin_enc(a, s, ops, n, 0); }
+    if (eq_lit(s, ma, mb, "fcsel") == 1) { return fcsel_enc(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "fcvtzu") == 1) { return fcvtzu_enc(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "ucvtf") == 1) { return ucvtf_enc(a, s, ops, n); }
+    // ---- T4.3a2 vector moves (single-owner section-local encodings) ----
+    if (eq_lit(s, ma, mb, "ld1") == 1) { return vec_mem1(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "st1") == 1) { return vec_mem1(a, s, ops, n, 0); }
+    if (eq_lit(s, ma, mb, "movi") == 1) { return vec_movi(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "dup") == 1) { return vec_dup(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "ins") == 1) { return vec_ins(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "tbl") == 1) { return vec_tbl(a, s, ops, n); }
+    if (eq_lit(s, ma, mb, "smov") == 1) { return vec_mov_lane(a, s, ops, n, 1); }
+    if (eq_lit(s, ma, mb, "umov") == 1) { return vec_mov_lane(a, s, ops, n, 0); }
+    // ---- T4.3a2 vector ALU: compares (integer + FP, emitted arrangements) ----
+    if (eq_lit(s, ma, mb, "cmeq") == 1) { return vec_arith3(a, s, ops, n, 0x2E208C00, 0, 15); }
+    if (eq_lit(s, ma, mb, "cmgt") == 1) { return vec_arith3(a, s, ops, n, 0x0E203400, 0, 15); }
+    if (eq_lit(s, ma, mb, "cmge") == 1) { return vec_arith3(a, s, ops, n, 0x0E203C00, 0, 15); }
+    if (eq_lit(s, ma, mb, "cmhi") == 1) { return vec_arith3(a, s, ops, n, 0x2E203400, 0, 15); }
+    if (eq_lit(s, ma, mb, "cmhs") == 1) { return vec_arith3(a, s, ops, n, 0x2E203C00, 0, 15); }
+    if (eq_lit(s, ma, mb, "fcmeq") == 1) { return vec_arith3(a, s, ops, n, 0x0E20E400, 1, 0); }
+    if (eq_lit(s, ma, mb, "fcmgt") == 1) { return vec_arith3(a, s, ops, n, 0x2EA0E400, 1, 0); }
+    if (eq_lit(s, ma, mb, "fcmge") == 1) { return vec_arith3(a, s, ops, n, 0x2E20E400, 1, 0); }
+    // ---- T4.3a2 vector shifts (immediate + register, emitted arrangements) ----
+    if (eq_lit(s, ma, mb, "shl") == 1) { return vec_shift_imm(a, s, ops, n, 0x4F005400, 1, 15); }
+    if (eq_lit(s, ma, mb, "sshr") == 1) { return vec_shift_imm(a, s, ops, n, 0x4F000400, 0, 15); }
+    if (eq_lit(s, ma, mb, "ushr") == 1) { return vec_shift_imm(a, s, ops, n, 0x6F000400, 0, 15); }
+    if (eq_lit(s, ma, mb, "sshl") == 1) { return vec_arith3(a, s, ops, n, 0x0E204400, 0, 15); }
+    if (eq_lit(s, ma, mb, "ushl") == 1) { return vec_arith3(a, s, ops, n, 0x2E204400, 0, 15); }
+    if (eq_lit(s, ma, mb, "urshl") == 1) { return vec_arith3(a, s, ops, n, 0x2E205400, 0, 15); }
+    if (eq_lit(s, ma, mb, "srshl") == 1) { return vec_arith3(a, s, ops, n, 0x0E205400, 0, 15); }
+
+    diag(a, "unsupported op");
+    return 0;
+}
+
+// '#'skip helper: 1 if the operand begins with '#', else 0
+fn skip_hash(s: str, ia: int) -> int {
+    if (code(s, ia) == 35) { return 1; }
+    return 0;
+}
+
+// immediate operand i with optional leading '#'
+fn imm_op(a: Asm, s: str, ops: Slice<int>, i: int, ok: ptr) -> int {
+    return parse_imm(a, s, ops[i * 2] + skip_hash(s, ops[i * 2]), ops[i * 2 + 1], ok);
+}
+
+// movz/movk/movn: which = 0/1/2
+fn mov_wide(a: Asm, s: str, ops: Slice<int>, n: int, sfout: ptr, which: int) -> int {
+    var rd = ireg(a, s, ops, 0, sfout);
+    var ok = new Arr(1);
+    var v = imm_op(a, s, ops, 1, ok);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "immediate expected"); return 0; }
+    var hw = 0;
+    if (n > 2) {
+        var amt = new Arr(1);
+        var k = reg_shift_parse(a, s, ops[4], ops[5], amt);
+        if (k != 0) { diag(a, "mov wide shift must be `lsl #16|#32|#48`"); return 0; }
+        if (amt[0] % 16 != 0) { diag(a, "mov wide shift must be `lsl #16|#32|#48`"); return 0; }
+        hw = amt[0] / 16;
+    }
+    if (which == 0) { return enc_movz(a, checked_read(sfout, 1, 0), hw, v, rd); }
+    if (which == 1) { return enc_movk(a, checked_read(sfout, 1, 0), hw, v, rd); }
+    return enc_movn(a, checked_read(sfout, 1, 0), hw, v, rd);
+}
+
+// add/sub/cmp/cmn: cmpmode sets Rd=31; is_sub selects the opcode family
+fn addsub(a: Asm, s: str, ops: Slice<int>, n: int, off: int, cmpmode: int, is_sub: int) -> int {
+    var ok = new Arr(1);
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var rn = ireg(a, s, ops, 0, sf1);
+    if (cmpmode == 0) {
+        var rd = rn;
+        var rn2 = ireg(a, s, ops, 1, sf2);
+        if (sf1[0] != sf2[0]) { diag(a, "register width mismatch"); return 0; }
+        if (sf1[0] == 0) {
+            if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp cannot be used with W registers"); return 0; }
+            if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "sp cannot be used with W registers"); return 0; }
+        }
+        // @PAGEOFF on the third operand (adrp pair)
+        var at = find_at(s, ops[4], ops[5]);
+        if (at >= 0) {
+            if (eq_lit(s, at + 1, ops[5], "PAGEOFF") == 1) {
+                var e = sym_get(a, ops[4], at);
+                if (e < 0) {
+                    if (a.objmode == 1) {
+                        if (symish(s, ops[4], at) == 1) {
+                            e = undef_sym(a, ops[4], at);
+                        }
+                    }
+                    if (e < 0) { diag(a, "@PAGEOFF symbol unresolved"); return 0; }
+                }
+                // Low-12 addends are base-dependent: always relocate in
+                // object mode, even same-section (matches adrp above).
+                if (a.objmode == 1) {
+                    rl_push(a, 1, off, e, 4, 0, 4);
+                    return enc_add_imm(sf1[0], rn2, rd, 0);
+                }
+                var tgt = checked_read(a.sy_addr, 262144, e);
+                return enc_add_imm(sf1[0], rn2, rd, tgt & 0xFFF);
+            }
+            diag(a, "unsupported @ suffix");
+            return 0;
+        }
+        // register source?
+        var sok = new Arr(1);
+        var rm = parse_reg(s, ops[4], ops[5], sok, sf2);
+        if (sok[0] == 1) {
+            if (sf2[0] != sf1[0]) { diag(a, "register width mismatch"); return 0; }
+            if (rm == 31) {
+                if (sf2[0] == 1) {
+                    if (eq_lit(s, ops[4], ops[5], "sp") == 1) { diag(a, "sp not allowed as the Rm operand"); return 0; }
+                }
+            }
+            // SP-context form
+            if (sf1[0] == 1) {
+                if (eq_lit(s, ops[0], ops[1], "sp") == 1) { return sp_context(a, s, ops, n, rd, rn2, rm, is_sub); }
+                if (eq_lit(s, ops[2], ops[3], "sp") == 1) { return sp_context(a, s, ops, n, rd, rn2, rm, is_sub); }
+            }
+            var kind = 0;
+            var amt = 0;
+            if (n > 3) {
+                var amtp = new Arr(1);
+                var k = reg_shift_parse(a, s, ops[6], ops[7], amtp);
+                if (k < 0) { diag(a, "unsupported register operand"); return 0; }
+                if (k > 3) { diag(a, "extended-register form is unsupported"); return 0; }
+                kind = k;
+                amt = amtp[0];
+                var mx = 63; if (sf1[0] == 0) { mx = 31; }
+                if (amt < 0 || amt > mx) { diag(a, "shift amount out of range"); return 0; }
+            }
+            if (is_sub == 1) { return enc_sub_reg(sf1[0], rd, rn2, rm, kind, amt); }
+            return enc_add_reg(sf1[0], rd, rn2, rm, kind, amt);
+        }
+        // immediate source (negative inverts the opcode)
+        var v = imm_op(a, s, ops, 2, ok);
+        if (checked_read(ok, 1, 0) == 0) { diag(a, "immediate or register expected"); return 0; }
+        if (n > 3) {
+            var amtp = new Arr(1);
+            var k = reg_shift_parse(a, s, ops[6], ops[7], amtp);
+            if (k != 0) { diag(a, "immediate only allows `, lsl #12`"); return 0; }
+            if (amtp[0] != 12) { diag(a, "immediate only allows `, lsl #12`"); return 0; }
+            v = v << 12;
+        }
+        if (v < 0) {
+            if (is_sub == 1) { return add_imm_sf(a, sf1[0], rn2, rd, 0 - v); }
+            return sub_imm_sf(a, sf1[0], rn2, rd, 0 - v);
+        }
+        if (is_sub == 1) { return sub_imm_sf(a, sf1[0], rn2, rd, v); }
+        return add_imm_sf(a, sf1[0], rn2, rd, v);
+    }
+    // cmp/cmn: rd = 31
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) {
+        if (sf1[0] == 0) { diag(a, "sp cannot be used with W registers"); return 0; }
+    }
+    var e = sym_get(a, ops[2], ops[3]);
+    if (e >= 0) { diag(a, "cmp with a symbol is unsupported"); return 0; }
+    var sok = new Arr(1);
+    var rm = parse_reg(s, ops[2], ops[3], sok, sf2);
+    if (sok[0] == 1) {
+        if (sf2[0] != sf1[0]) { diag(a, "register width mismatch"); return 0; }
+        if (rm == 31) {
+            if (sf2[0] == 1) {
+                if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "cmp with sp as Rm is unsupported"); return 0; }
+            }
+        }
+        if (sf1[0] == 1) {
+            if (eq_lit(s, ops[0], ops[1], "sp") == 1) { return sp_context_cmp(a, s, ops, n, rn, rm, is_sub); }
+        }
+        var kind = 0;
+        var amt = 0;
+        if (n > 2) {
+            var amtp = new Arr(1);
+            var k = reg_shift_parse(a, s, ops[4], ops[5], amtp);
+            if (k < 0) { diag(a, "unsupported register operand"); return 0; }
+            if (k > 3) { diag(a, "extended-register form is unsupported"); return 0; }
+            kind = k;
+            amt = amtp[0];
+            var mx = 63; if (sf1[0] == 0) { mx = 31; }
+            if (amt < 0 || amt > mx) { diag(a, "shift amount out of range"); return 0; }
+        }
+        if (is_sub == 1) { return enc_subs_reg(sf1[0], 31, rn, rm, kind, amt); }
+        return enc_adds_reg(sf1[0], 31, rn, rm, kind, amt);
+    }
+    var v = imm_op(a, s, ops, 1, ok);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "immediate or register expected"); return 0; }
+    if (n > 2) {
+        var amtp = new Arr(1);
+        var k = reg_shift_parse(a, s, ops[4], ops[5], amtp);
+        if (k != 0) { diag(a, "immediate only allows `, lsl #12`"); return 0; }
+        if (amtp[0] != 12) { diag(a, "immediate only allows `, lsl #12`"); return 0; }
+        v = v << 12;
+    }
+    if (v < 0) {
+        if (is_sub == 1) { return cmn_imm_sf(a, sf1[0], rn, 0 - v); }
+        return cmp_imm_sf(a, sf1[0], rn, 0 - v);
+    }
+    if (is_sub == 1) { return cmp_imm_sf(a, sf1[0], rn, v); }
+    return cmn_imm_sf(a, sf1[0], rn, v);
+}
+
+// SP-context add/sub (0x8B2063E0 family): Rd/Rn 31 means SP; lsl #0..#4 only
+fn sp_context(a: Asm, s: str, ops: Slice<int>, n: int, rd: int, rn: int, rm: int, is_sub: int) -> int {
+    if (eq_lit(s, ops[0], ops[1], "xzr") == 1) { diag(a, "xzr cannot be mixed with the sp context"); return 0; }
+    if (eq_lit(s, ops[2], ops[3], "xzr") == 1) { diag(a, "xzr cannot be mixed with the sp context"); return 0; }
+    var base = 0x8B2063E0;
+    if (is_sub == 1) { base = 0xCB2063E0; }
+    if (n > 3) {
+        var amtp = new Arr(1);
+        var k = reg_shift_parse(a, s, ops[6], ops[7], amtp);
+        if (k != 0) { diag(a, "sp-context only allows lsl shifts"); return 0; }
+        if (amtp[0] < 0) { diag(a, "sp-context only allows lsl shifts"); return 0; }
+        if (amtp[0] > 4) { diag(a, "sp-context lsl amount must be #0..#4"); return 0; }
+        base = base | (amtp[0] << 10);
+    }
+    return (base & ~0x3E0) | (rn << 5) | (rm << 16) | rd;
+}
+
+// SP-context cmp (0xEB2063E0 family)
+fn sp_context_cmp(a: Asm, s: str, ops: Slice<int>, n: int, rn: int, rm: int, is_sub: int) -> int {
+    var base = 0xEB2063E0;
+    if (is_sub == 0) { base = 0xAB2063E0; }
+    if (n > 2) {
+        var amtp = new Arr(1);
+        var k = reg_shift_parse(a, s, ops[4], ops[5], amtp);
+        if (k != 0) { diag(a, "sp-context only allows lsl shifts"); return 0; }
+        if (amtp[0] < 0) { diag(a, "sp-context only allows lsl shifts"); return 0; }
+        if (amtp[0] > 4) { diag(a, "sp-context lsl amount must be #0..#4"); return 0; }
+        base = base | (amtp[0] << 10);
+    }
+    return (base & ~0x3E0) | (31 << 5) | (rm << 16) | 31;
+}
+
+// ldr/str (X/W): off / pre / post / pageoff / register-indexed
+fn ldst(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int, itemoff: int) -> int {
+    if (is_sreg(s, ops[0], ops[1]) == 1) { return ldst_s(a, s, ops, n, is_load); }
+    if (is_dreg(s, ops[0], ops[1]) == 1) { return ldst_d(a, s, ops, n, is_load); }
+    var out = new Arr(10);
+    mem_parse(a, s, ops[2], ops[3], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as the data register"); return 0; }
+    var sfout = new Arr(1);
+    var rt2 = parse_reg(s, ops[0], ops[1], new Arr(1), sfout);
+    if (out[0] == 4) {
+        var slog = 3;
+        if (checked_read(sfout, 1, 0) == 0) { slog = 2; }
+        if (out[6] != 0) {
+            if (out[6] != slog) { diag(a, "register-indexed shift out of range for width"); return 0; }
+        }
+        // option/register-width rules
+        if (out[5] == 2 || out[5] == 6) {
+            if (out[4] == 1) { diag(a, "uxtw/sxtw require a W index register"); return 0; }
+        }
+        if (out[5] == 3 || out[5] == 7) {
+            if (out[4] == 0) { diag(a, "lsl/sxtx require an X index register"); return 0; }
+        }
+        return ldst_reg_word(a, is_load, checked_read(sfout, 1, 0), rt2, out[1], out[3], out[5], out[6]);
+    }
+    if (out[0] == 3) {
+        var e = sym_get(a, out[7], out[8]);
+        if (e < 0) {
+            if (a.objmode == 1) {
+                if (symish(s, out[7], out[8]) == 1) {
+                    e = undef_sym(a, out[7], out[8]);
+                }
+            }
+            if (e < 0) { diag(a, "@PAGEOFF symbol unresolved"); return 0; }
+        }
+        // Base-dependent low-12: always relocate in object mode. The
+        // assembly-time alignment check cannot transfer (the final section
+        // base low-12 is unknown); the same source assembles aligned on the
+        // absolute path, and ld computes the true immediate.
+        if (a.objmode == 1) {
+            rl_push(a, 1, itemoff, e, 4, 0, 4);
+            if (checked_read(sfout, 1, 0) == 1) {
+                if (is_load == 1) { return enc_ldr_imm(rt2, out[1], 0); }
+                return enc_str_imm(rt2, out[1], 0);
+            }
+            if (is_load == 1) { return enc_ldrw_imm(rt2, out[1], 0); }
+            return enc_strw_imm(rt2, out[1], 0);
+        }
+        var tgt = checked_read(a.sy_addr, 262144, e);
+        var sz = 8; if (checked_read(sfout, 1, 0) == 0) { sz = 4; }
+        if ((tgt & 0xFFF) % sz != 0) { diag(a, "@PAGEOFF target not aligned"); return 0; }
+        if (checked_read(sfout, 1, 0) == 1) {
+            if (is_load == 1) { return enc_ldr_imm(rt2, out[1], (tgt & 0xFFF) / 8); }
+            return enc_str_imm(rt2, out[1], (tgt & 0xFFF) / 8);
+        }
+        if (is_load == 1) { return enc_ldrw_imm(rt2, out[1], (tgt & 0xFFF) / 4); }
+        return enc_strw_imm(rt2, out[1], (tgt & 0xFFF) / 4);
+    }
+    if (out[0] == 1 || out[0] == 2) {
+        if (checked_read(sfout, 1, 0) == 0) { diag(a, "pre/post-index on a W register is unsupported"); return 0; }
+        var o = out[2];
+        if (o < -256) { diag(a, "pre/post offset out of range"); return 0; }
+        if (o > 255) { diag(a, "pre/post offset out of range"); return 0; }
+        if (rt2 == out[1]) { diag(a, "Rt must not equal the base register"); return 0; }
+        var w = 0xF8400C00;
+        if (out[0] == 2) { w = 0xF8400400; }
+        if (is_load == 0) {
+            w = 0xF8000C00;
+            if (out[0] == 2) { w = 0xF8000400; }
+        }
+        return w | ((o & 0x1FF) << 12) | (out[1] << 5) | rt2;
+    }
+    var sz = 8; if (checked_read(sfout, 1, 0) == 0) { sz = 4; }
+    return ldst_imm(a, is_load, checked_read(sfout, 1, 0), rt2, out[1], out[2], sz);
+}
+
+// ---- FP single-register loads/stores (D doubles) ----
+// The reg backend spills FP callee-saved regs and moves f64 values with
+// str/ldr dN. Unsigned scaled immediates mirror ldst_imm (64-bit lanes);
+// reg-indexed mirrors ldst_reg_word with fixed lsl #3 (the only FP index
+// shape emitted). All other FP forms diagnose (fail closed). Opcodes are
+// oracle-checked against `as` and machine-proven by f64 QEMU programs.
+fn enc_strd_imm(rt: int, rn: int, imm12: int) -> int { return 0xFD000000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_ldrd_imm(rt: int, rn: int, imm12: int) -> int { return 0xFD400000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_strd_reg(rt: int, rn: int, rm: int) -> int { return 0xFC207800 | (rm << 16) | (rn << 5) | rt; }
+fn enc_ldrd_reg(rt: int, rn: int, rm: int) -> int { return 0xFC607800 | (rm << 16) | (rn << 5) | rt; }
+// T4.3a2 s-reg (f32) memory: unsigned scaled offsets only, mirroring ldst_d.
+// The backend emits [sp,#off] spills and [x29,#off] ABI traffic; pre/post,
+// indexed, and @PAGEOFF forms are rejected loudly.
+fn enc_strs_imm(rt: int, rn: int, imm12: int) -> int { return 0xBD000000 | (imm12 << 10) | (rn << 5) | rt; }
+fn enc_ldrs_imm(rt: int, rn: int, imm12: int) -> int { return 0xBD400000 | (imm12 << 10) | (rn << 5) | rt; }
+fn is_dreg(s: str, ia: int, ib: int) -> int {
+    if (ib - ia < 2) { return 0; }
+    if (lc(code(s, ia)) != 100) { return 0; }
+    var i = ia + 1;
+    while (i < ib) {
+        if (is_digit(code(s, i)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn parse_dreg(a: Asm, s: str, ia: int, ib: int) -> int {
+    var v = 0;
+    var i = ia + 1;
+    while (i < ib) {
+        v = v * 10 + (code(s, i) - 48);
+        i = i + 1;
+    }
+    if (v > 31) { diag(a, "FP register out of range"); return 0; }
+    return v;
+}
+// s-register (f32) test. parse_dreg reads digits width-agnostically, so only
+// the letter test is needed here.
+fn is_sreg(s: str, ia: int, ib: int) -> int {
+    if (ib - ia < 2) { return 0; }
+    if (lc(code(s, ia)) != 115) { return 0; }
+    var i = ia + 1;
+    while (i < ib) {
+        if (is_digit(code(s, i)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+// ---- vector (AdvSIMD) operand shapes ----
+// The backend emits exactly four whole-vector arrangements (.16b/.8h/.4s/.2d)
+// and lane forms vN.Ts[i] (Ts in b/h/s/d). Anything else is rejected loudly:
+// a wider surface here would be unsupported behavior silently accepted.
+// Whole-vector arrangement: vN.ARR. Returns size class 0..3 or -1.
+fn varr_size(s: str, ia: int, ib: int) -> int {
+    if (ib - ia < 5) { return -1; }
+    var d = ia;
+    while (d < ib) {
+        if (code(s, d) == 46) { break; }
+        d = d + 1;
+    }
+    if (d >= ib) { return -1; }
+    if (lc(code(s, ia)) != 118) { return -1; }
+    var i = ia + 1;
+    if (i >= d) { return -1; }
+    while (i < d) {
+        if (is_digit(code(s, i)) == 0) { return -1; }
+        i = i + 1;
+    }
+    if (eq_lit(s, d + 1, ib, "16b") == 1) { return 0; }
+    if (eq_lit(s, d + 1, ib, "8h") == 1) { return 1; }
+    if (eq_lit(s, d + 1, ib, "4s") == 1) { return 2; }
+    if (eq_lit(s, d + 1, ib, "2d") == 1) { return 3; }
+    return -1;
+}
+// Vector register number: digits between 'v' and '.' (whole) or '[' (lane).
+// Diagnoses non-numeric/out-of-range; returns -1 after diag.
+fn vnum(a: Asm, s: str, ia: int, ib: int) -> int {
+    var v = 0;
+    var i = ia + 1;
+    var nd = 0;
+    while (i < ib) {
+        var ch = code(s, i);
+        if (ch == 46 || ch == 91) { break; }
+        if (is_digit(ch) == 0) { diag(a, "bad vector register"); return -1; }
+        v = v * 10 + (ch - 48);
+        nd = nd + 1;
+        i = i + 1;
+    }
+    if (nd == 0) { diag(a, "bad vector register"); return -1; }
+    if (v > 31) { diag(a, "vector register out of range"); return -1; }
+    return v;
+}
+// Lane shape match: vN.Ts[i]. Writes Ts code (b0/h1/s2/d3) and raw index.
+// Returns 1 on shape match; the index range is the caller's diagnosis.
+fn vec_lane(s: str, ia: int, ib: int, tsout: ptr, idxout: ptr) -> int {
+    if (ib - ia < 7) { return 0; }
+    var d = ia;
+    while (d < ib) {
+        if (code(s, d) == 46) { break; }
+        d = d + 1;
+    }
+    if (d + 3 >= ib) { return 0; }
+    if (lc(code(s, ia)) != 118) { return 0; }
+    var t = lc(code(s, d + 1));
+    var ts = -1;
+    if (t == 98) { ts = 0; }
+    else if (t == 104) { ts = 1; }
+    else if (t == 115) { ts = 2; }
+    else if (t == 100) { ts = 3; }
+    else { return 0; }
+    if (code(s, d + 2) != 91) { return 0; }
+    if (code(s, ib - 1) != 93) { return 0; }
+    var v = 0;
+    var i = d + 3;
+    if (i >= ib - 1) { return 0; }
+    while (i < ib - 1) {
+        if (is_digit(code(s, i)) == 0) { return 0; }
+        v = v * 10 + (code(s, i) - 48);
+        i = i + 1;
+    }
+    checked_write(tsout, 1, 0, ts);
+    checked_write(idxout, 1, 0, v);
+    return 1;
+}
+// Lane index ceiling per element size: b16/h8/s4/d2.
+fn lane_max(ts: int) -> int {
+    if (ts == 1) { return 8; }
+    if (ts == 2) { return 4; }
+    if (ts == 3) { return 2; }
+    return 16;
+}
+// DUP/INS lane immediate: bit k marks the element size, index above it.
+fn lane_imm5(ts: int, idx: int) -> int {
+    var k = ts;
+    return (idx << (k + 1)) | (1 << k);
+}
+fn ldst_d(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int) -> int {
+    var rt = parse_dreg(a, s, ops[0], ops[1]);
+    var out = new Arr(10);
+    mem_parse(a, s, ops[2], ops[3], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (out[0] == 4) {
+        if (out[5] != 3) { diag(a, "FP register-indexed extend must be lsl"); return 0; }
+        if (out[6] != 3) { diag(a, "FP register-indexed amount must be lsl #3"); return 0; }
+        if (is_load == 1) { return enc_ldrd_reg(rt, out[1], out[3]); }
+        return enc_strd_reg(rt, out[1], out[3]);
+    }
+    if (out[0] == 1 || out[0] == 2 || out[0] == 3) { diag(a, "FP pre/post/pageoff form unsupported"); return 0; }
+    var off = out[2];
+    if (off < 0 || off % 8 != 0 || off / 8 > 4095) { diag(a, "FP offset out of range/unaligned"); return 0; }
+    if (is_load == 1) { return enc_ldrd_imm(rt, out[1], off / 8); }
+    return enc_strd_imm(rt, out[1], off / 8);
+}
+fn ldst_s(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int) -> int {
+    var rt = parse_dreg(a, s, ops[0], ops[1]);
+    var out = new Arr(10);
+    mem_parse(a, s, ops[2], ops[3], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (out[0] == 4) { diag(a, "s-reg register-indexed form unsupported"); return 0; }
+    if (out[0] == 1 || out[0] == 2 || out[0] == 3) { diag(a, "s-reg pre/post/pageoff form unsupported"); return 0; }
+    var off = out[2];
+    if (off < 0 || off % 4 != 0 || off / 4 > 4095) { diag(a, "s-reg offset out of range/unaligned"); return 0; }
+    if (is_load == 1) { return enc_ldrs_imm(rt, out[1], off / 4); }
+    return enc_strs_imm(rt, out[1], off / 4);
+}
+// ---- T4.3a2 vector ALU (single-owner section-local encodings) ----
+// 3-register same: word = CONST | (1<<30) | (sz<<22) | (Rm<<16) | (Rn<<5) | Rd.
+// Q is always 1 (only Q arrangements are emitted). Integer sz is the
+// arrangement class; FP sz is 0 (.4s) / 1 (.2d). `allow` is the arrangement
+// bitmask of exactly the emitted set: arrangement follows the destination
+// element per T3_VECTOR_CONTRACT §2 (all four widths), except bitwise ops
+// which the backend forces to typeless .16b. Anything else is rejected
+// loudly (a wider surface would be unproven encoding).
+fn vec_arith3(a: Asm, s: str, ops: Slice<int>, n: int, base: int, fcls: int, allow: int) -> int {
+    if (n != 3) { diag(a, "vector arithmetic takes exactly 3 operands"); return 0; }
+    var a0 = varr_size(s, ops[0], ops[1]);
+    if (a0 < 0) { diag(a, "vector arithmetic needs .16b/.8h/.4s/.2d"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    if (varr_size(s, ops[2], ops[3]) != a0) { diag(a, "vector operand arrangement mismatch"); return 0; }
+    var rn = vnum(a, s, ops[2], ops[3]);
+    if (rn < 0) { return 0; }
+    if (varr_size(s, ops[4], ops[5]) != a0) { diag(a, "vector operand arrangement mismatch"); return 0; }
+    var rm = vnum(a, s, ops[4], ops[5]);
+    if (rm < 0) { return 0; }
+    var sz = a0;
+    if (fcls == 1) {
+        if (a0 != 2 && a0 != 3) { diag(a, "FP vector arithmetic needs .4s/.2d"); return 0; }
+        if (a0 == 2) { sz = 0; } else { sz = 1; }
+    } else {
+        if (((allow >> a0) & 1) == 0) { diag(a, "arrangement not emitted for this op"); return 0; }
+    }
+    return base | (1 << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd;
+}
+// 2-register conversion: word = CONST | (1<<30) | (sz<<22) | (Rn<<5) | Rd.
+// scvtf/ucvtf sz is the FP width (sz4=0/sz2=1); fcvtzs/fcvtzu sz is the
+// integer width (sz4=2/sz2=3).
+fn vec_cvt2(a: Asm, s: str, ops: Slice<int>, n: int, base: int, sz4: int, sz2: int) -> int {
+    if (n != 2) { diag(a, "vector conversion takes exactly 2 operands"); return 0; }
+    var a0 = varr_size(s, ops[0], ops[1]);
+    if (a0 != 2 && a0 != 3) { diag(a, "vector conversion needs .4s/.2d"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    if (varr_size(s, ops[2], ops[3]) != a0) { diag(a, "vector operand arrangement mismatch"); return 0; }
+    var rn = vnum(a, s, ops[2], ops[3]);
+    if (rn < 0) { return 0; }
+    var sz = sz4;
+    if (a0 == 3) { sz = sz2; }
+    return base | (1 << 30) | (sz << 22) | (rn << 5) | rd;
+}
+// Shift by immediate: imm7 = esz+sh (shl) or 2*esz-sh (sshr/ushr) occupies
+// bits[22:16]; the element size is implied by imm7's top set bit, so no
+// separate size field exists. shl accepts 0..esz-1; sshr/ushr 1..esz —
+// anything else would decode to a different arrangement and is rejected,
+// never silently folded.
+fn vec_shift_imm(a: Asm, s: str, ops: Slice<int>, n: int, base: int, is_left: int, allow: int) -> int {
+    if (n != 3) { diag(a, "vector shift takes exactly 3 operands"); return 0; }
+    var a0 = varr_size(s, ops[0], ops[1]);
+    if (a0 < 0) { diag(a, "vector shift needs .16b/.8h/.4s/.2d"); return 0; }
+    if (((allow >> a0) & 1) == 0) { diag(a, "arrangement not emitted for this shift"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    if (varr_size(s, ops[2], ops[3]) != a0) { diag(a, "vector operand arrangement mismatch"); return 0; }
+    var rn = vnum(a, s, ops[2], ops[3]);
+    if (rn < 0) { return 0; }
+    var ok = new Arr(1);
+    var sh = parse_imm(a, s, ops[4] + skip_hash(s, ops[4]), ops[5], ok);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "shift amount expected"); return 0; }
+    var esz = 8 << a0;
+    if (is_left == 1) {
+        if (sh < 0 || sh >= esz) { diag(a, "shl amount out of range"); return 0; }
+        return base | ((esz + sh) << 16) | (rn << 5) | rd;
+    }
+    if (sh <= 0 || sh > esz) { diag(a, "sshr/ushr amount out of range"); return 0; }
+    return base | ((2 * esz - sh) << 16) | (rn << 5) | rd;
+}
+// Every form below is exactly a backend-emitted shape; anything else is
+// rejected loudly. All encodings are section-local: no relocation records,
+// so absolute and --obj paths share the encoders.
+// ---- T4.3a2 vector moves (oracle-measured bases, host `as`) ----
+// Single 128-bit transfer {vT.16b}, [xN]: plain base only (the backend
+// materializes spill addresses into a scratch register first).
+fn vec_mem1(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int) -> int {
+    if (n != 2) { diag(a, "ld1/st1 takes exactly 2 operands"); return 0; }
+    if (code(s, ops[0]) != 123 || code(s, ops[1] - 1) != 125) { diag(a, "ld1/st1 needs {vT.16b}"); return 0; }
+    if (varr_size(s, ops[0] + 1, ops[1] - 1) != 0) { diag(a, "ld1/st1 needs .16b"); return 0; }
+    var rt = vnum(a, s, ops[0] + 1, ops[1] - 1);
+    if (rt < 0) { return 0; }
+    if (code(s, ops[2]) != 91 || code(s, ops[3] - 1) != 93) { diag(a, "ld1/st1 needs [xN]"); return 0; }
+    var i = ops[2] + 1;
+    while (i < ops[3] - 1) {
+        if (is_space(code(s, i)) == 0) { break; }
+        i = i + 1;
+    }
+    var je = ops[3] - 1;
+    while (je > i) {
+        if (is_space(code(s, je - 1)) == 0) { break; }
+        je = je - 1;
+    }
+    if (lc(code(s, i)) != 120) { diag(a, "ld1/st1 needs an X base register"); return 0; }
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var rn = parse_reg(s, i, je, ok, sf);
+    if (checked_read(ok, 1, 0) == 0 || checked_read(sf, 1, 0) == 0) { diag(a, "ld1/st1 needs an X base register"); return 0; }
+    if (is_load == 1) { return 0x4C407000 | (rn << 5) | rt; }
+    return 0x4C007000 | (rn << 5) | rt;
+}
+// movi vN.16b, #0 — the only backend-emitted zeroing idiom.
+fn vec_movi(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "movi takes exactly 2 operands"); return 0; }
+    if (varr_size(s, ops[0], ops[1]) != 0) { diag(a, "movi needs .16b"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    if (eq_lit(s, ops[2], ops[3], "#0") != 1) { diag(a, "movi needs #0"); return 0; }
+    return 0x4F00E400 | rd;
+}
+// dup Vd.ARR, wN/xN (element) or Vd.ARR, Vs.Ts[i] (same-family lane).
+fn vec_dup(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "dup takes exactly 2 operands"); return 0; }
+    var da = varr_size(s, ops[0], ops[1]);
+    if (da != 0 && da != 1 && da != 2 && da != 3) { diag(a, "dup needs a .16b/.8h/.4s/.2d destination"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var rn = parse_reg(s, ops[2], ops[3], ok, sf);
+    if (checked_read(ok, 1, 0) == 1) {
+        if (da == 3) {
+            if (checked_read(sf, 1, 0) == 0) { diag(a, "dup .2d needs an X source"); return 0; }
+        } else {
+            if (checked_read(sf, 1, 0) == 1) { diag(a, "dup .16b/.8h/.4s needs a W source"); return 0; }
+        }
+        return 0x4E000400 | 0x800 | ((1 << da) << 16) | (rn << 5) | rd;
+    }
+    var ts = new Arr(1);
+    var ix = new Arr(1);
+    if (vec_lane(s, ops[2], ops[3], ts, ix) == 1) {
+        var tsv = checked_read(ts, 1, 0);
+        var ixv = checked_read(ix, 1, 0);
+        if (tsv != da) { diag(a, "dup lane family must match the destination"); return 0; }
+        if (ixv >= lane_max(tsv)) { diag(a, "dup lane index out of range"); return 0; }
+        var ln = vnum(a, s, ops[2], ops[3]);
+        if (ln < 0) { return 0; }
+        return 0x4E000400 | (lane_imm5(tsv, ixv) << 16) | (ln << 5) | rd;
+    }
+    diag(a, "dup needs a W/X or lane source");
+    return 0;
+}
+// ins Vd.Ts[i], wN/xN — lane insert from a GPR scalar (low lane-width bits).
+fn vec_ins(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 2) { diag(a, "ins takes exactly 2 operands"); return 0; }
+    var ts = new Arr(1);
+    var ix = new Arr(1);
+    if (vec_lane(s, ops[0], ops[1], ts, ix) != 1) { diag(a, "ins needs a vN.Ts[i] destination"); return 0; }
+    var tsv = checked_read(ts, 1, 0);
+    var ixv = checked_read(ix, 1, 0);
+    if (ixv >= lane_max(tsv)) { diag(a, "ins lane index out of range"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var rn = parse_reg(s, ops[2], ops[3], ok, sf);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "ins needs a W/X source"); return 0; }
+    if (tsv == 3) {
+        if (checked_read(sf, 1, 0) == 0) { diag(a, "ins .d needs an X source"); return 0; }
+    } else {
+        if (checked_read(sf, 1, 0) == 1) { diag(a, "ins .b/.h/.s needs a W source"); return 0; }
+    }
+    return 0x4E001C00 | (lane_imm5(tsv, ixv) << 16) | (rn << 5) | rd;
+}
+// tbl Vd.16b, {Vn.16b}, Vm.16b — single table register only.
+fn vec_tbl(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    if (n != 3) { diag(a, "tbl takes exactly 3 operands"); return 0; }
+    if (varr_size(s, ops[0], ops[1]) != 0) { diag(a, "tbl needs .16b"); return 0; }
+    var rd = vnum(a, s, ops[0], ops[1]);
+    if (rd < 0) { return 0; }
+    if (code(s, ops[2]) != 123 || code(s, ops[3] - 1) != 125) { diag(a, "tbl needs one {vN.16b} table"); return 0; }
+    if (varr_size(s, ops[2] + 1, ops[3] - 1) != 0) { diag(a, "tbl needs one {vN.16b} table"); return 0; }
+    var rn = vnum(a, s, ops[2] + 1, ops[3] - 1);
+    if (rn < 0) { return 0; }
+    if (varr_size(s, ops[4], ops[5]) != 0) { diag(a, "tbl needs .16b"); return 0; }
+    var rm = vnum(a, s, ops[4], ops[5]);
+    if (rm < 0) { return 0; }
+    return 0x4E000000 | (rm << 16) | (rn << 5) | rd;
+}
+// smov Xd, Vn.b/h[i] / umov Wd, Vn.b/h/s[i] / umov Xd, Vn.d[i] — exactly the
+// backend-emitted lane-extract shapes (VLaneX); all other widths reject.
+fn vec_mov_lane(a: Asm, s: str, ops: Slice<int>, n: int, is_smov: int) -> int {
+    if (n != 2) { diag(a, "smov/umov takes exactly 2 operands"); return 0; }
+    var ok = new Arr(1);
+    var sf = new Arr(1);
+    var rd = parse_reg(s, ops[0], ops[1], ok, sf);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "smov/umov needs a W/X destination"); return 0; }
+    var ts = new Arr(1);
+    var ix = new Arr(1);
+    if (vec_lane(s, ops[2], ops[3], ts, ix) != 1) { diag(a, "smov/umov needs a vN.Ts[i] source"); return 0; }
+    var tsv = checked_read(ts, 1, 0);
+    var ixv = checked_read(ix, 1, 0);
+    if (ixv >= lane_max(tsv)) { diag(a, "lane index out of range"); return 0; }
+    var ln = vnum(a, s, ops[2], ops[3]);
+    if (ln < 0) { return 0; }
+    var isx = checked_read(sf, 1, 0);
+    if (is_smov == 1) {
+        if (isx == 0 || tsv == 3) { diag(a, "smov needs X with b/h/s lanes"); return 0; }
+        return 0x4E002C00 | (lane_imm5(tsv, ixv) << 16) | (ln << 5) | rd;
+    }
+    if (tsv == 3) {
+        if (isx == 0) { diag(a, "umov from D needs X"); return 0; }
+        return 0x4E003C00 | ((8 | (ixv << 4)) << 16) | (ln << 5) | rd;
+    }
+    if (isx == 1) { diag(a, "umov from b/h/s needs W"); return 0; }
+    return 0x0E003C00 | (lane_imm5(tsv, ixv) << 16) | (ln << 5) | rd;
+}
+
+// ldrb/strb: W data register, unsigned or negative unscaled, no pre/post
+fn ldst_b(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int) -> int {
+    var out = new Arr(10);
+    mem_parse(a, s, ops[2], ops[3], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as the data register"); return 0; }
+    var sfout = new Arr(1);
+    var rt = parse_reg(s, ops[0], ops[1], new Arr(1), sfout);
+    if (checked_read(sfout, 1, 0) == 1) { diag(a, "ldrb/strb requires a W register"); return 0; }
+    if (out[0] == 4) {
+        if (out[6] != 0) { diag(a, "byte register-indexed shift must be #0"); return 0; }
+        if (out[5] == 2 || out[5] == 6) {
+            if (out[4] == 1) { diag(a, "uxtw/sxtw require a W index register"); return 0; }
+        }
+        if (out[5] == 3 || out[5] == 7) {
+            if (out[4] == 0) { diag(a, "lsl/sxtx require an X index register"); return 0; }
+        }
+        var sbit = 0;
+        if (out[5] != 3) { sbit = 1; }
+        var w = 0x38600800;
+        if (is_load == 0) { w = 0x38200800; }
+        return w | (out[5] << 13) | (sbit << 12) | (out[3] << 16) | (out[1] << 5) | rt;
+    }
+    if (out[0] == 1) { diag(a, "byte pre-index form is unsupported"); return 0; }
+    if (out[0] == 2) { diag(a, "byte post-index form is unsupported"); return 0; }
+    if (out[0] == 3) { diag(a, "byte @PAGEOFF form is unsupported"); return 0; }
+    var off = out[2];
+    if (off >= 0) {
+        if (off <= 0xFFF) {
+            if (is_load == 1) { return enc_ldrb_imm(rt, out[1], off); }
+            return enc_strb_imm(rt, out[1], off);
+        }
+    }
+    if (off < 0) {
+        if (off >= -256) {
+            var w = 0x38400000;
+            if (is_load == 0) { w = 0x38000000; }
+            return w | ((off & 0x1FF) << 12) | (out[1] << 5) | rt;
+        }
+    }
+    diag(a, "byte offset out of range");
+    return 0;
+}
+
+// ldrsw: X destination, scaled or unscaled
+fn ldst_sw(a: Asm, s: str, ops: Slice<int>, n: int) -> int {
+    var out = new Arr(10);
+    mem_parse(a, s, ops[2], ops[3], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as the data register"); return 0; }
+    var sfout = new Arr(1);
+    var rt = parse_reg(s, ops[0], ops[1], new Arr(1), sfout);
+    if (checked_read(sfout, 1, 0) == 0) { diag(a, "ldrsw requires an X destination"); return 0; }
+    if (out[0] != 0) { diag(a, "ldrsw form unsupported"); return 0; }
+    var off = out[2];
+    if (off >= 0) {
+        if (off % 4 == 0) {
+            if (off / 4 <= 0xFFF) { return enc_ldrsw_imm(rt, out[1], off / 4); }
+        }
+    }
+    if (off >= -256) {
+        if (off <= 255) {
+            return 0xB8800000 | ((off & 0x1FF) << 12) | (out[1] << 5) | rt;
+        }
+    }
+    diag(a, "ldrsw offset out of range");
+    return 0;
+}
+
+// ldp/stp: off / pre / post (7-bit scaled)
+fn ldstp(a: Asm, s: str, ops: Slice<int>, n: int, is_load: int) -> int {
+    var out = new Arr(10);
+    mem_parse(a, s, ops[4], ops[5], slice_from_ptr(out, 10));
+    if (out[0] < 0) { diag(a, "bad memory operand"); return 0; }
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed as the first register"); return 0; }
+    if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "sp is not allowed as the second register"); return 0; }
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var rt = parse_reg(s, ops[0], ops[1], new Arr(1), sf1);
+    var rt2 = parse_reg(s, ops[2], ops[3], new Arr(1), sf2);
+    if (sf1[0] != sf2[0]) { diag(a, "pair register width mismatch"); return 0; }
+    if (out[0] == 3) { diag(a, "pair @PAGEOFF form is unsupported"); return 0; }
+    if (out[0] == 4) { diag(a, "pair register-indexed form is unsupported"); return 0; }
+    var mode = out[0];
+    var rn = out[1];
+    var off = out[2];
+    if (mode != 0) {
+        if (rt == rn) { diag(a, "writeback: registers must not equal the base"); return 0; }
+        if (rt2 == rn) { diag(a, "writeback: registers must not equal the base"); return 0; }
+    }
+    if (is_load == 1) {
+        if (rt == rt2) { diag(a, "ldp requires two distinct registers"); return 0; }
+    }
+    var size = 8; if (sf1[0] == 0) { size = 4; }
+    var mx = 63 * size;
+    if (off % size != 0) { diag(a, "pair offset must be a multiple of the access size"); return 0; }
+    if (off < -mx) { diag(a, "pair offset out of range"); return 0; }
+    if (off > mx) { diag(a, "pair offset out of range"); return 0; }
+    var off7 = off / size;
+    if (is_load == 0) {
+        if (mode == 1) { return enc_stp_pre(sf1[0], rt, rt2, rn, off7); }
+        if (mode == 2) { return enc_stp_post(sf1[0], rt, rt2, rn, off7); }
+        return enc_stp_off(sf1[0], rt, rt2, rn, off7);
+    }
+    if (mode == 1) { return enc_ldp_pre(sf1[0], rt, rt2, rn, off7); }
+    if (mode == 2) { return enc_ldp_post(sf1[0], rt, rt2, rn, off7); }
+    return enc_ldp_off(sf1[0], rt, rt2, rn, off7);
+}
+
+// and/orr/eor: which = 0/1/2
+fn logical(a: Asm, s: str, ops: Slice<int>, n: int, which: int) -> int {
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed"); return 0; }
+    if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "sp is not allowed"); return 0; }
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var rd = ireg(a, s, ops, 0, sf1);
+    var rn = ireg(a, s, ops, 1, sf2);
+    if (sf1[0] != sf2[0]) { diag(a, "register width mismatch"); return 0; }
+    var sok = new Arr(1);
+    var sf3 = new Arr(1);
+    var rm = parse_reg(s, ops[4], ops[5], sok, sf3);
+    if (sok[0] == 1) {
+        if (sf3[0] != sf1[0]) { diag(a, "register width mismatch"); return 0; }
+        var kind = 0;
+        var amt = 0;
+        if (n > 3) {
+            var amtp = new Arr(1);
+            var k = reg_shift_parse(a, s, ops[6], ops[7], amtp);
+            if (k < 0) { diag(a, "unsupported register operand"); return 0; }
+            if (k > 3) { diag(a, "extended-register form is unsupported"); return 0; }
+            kind = k;
+            amt = amtp[0];
+            var mx = 63; if (sf1[0] == 0) { mx = 31; }
+            if (amt < 0 || amt > mx) { diag(a, "shift amount out of range"); return 0; }
+        }
+        if (which == 0) { return enc_and_reg(sf1[0], rd, rn, rm, kind, amt); }
+        if (which == 1) { return enc_orr_reg(sf1[0], rd, rn, rm, kind, amt); }
+        return enc_eor_reg(sf1[0], rd, rn, rm, kind, amt);
+    }
+    if (n > 3) { diag(a, "immediate form does not take a shift operand"); return 0; }
+    var ok = new Arr(1);
+    var m = imm_op(a, s, ops, 2, ok);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "immediate or register expected"); return 0; }
+    if (which == 0) { return enc_and_imm(a, sf1[0], rd, rn, m); }
+    if (which == 1) { return enc_orr_imm(a, sf1[0], rd, rn, m); }
+    return enc_eor_imm(a, sf1[0], rd, rn, m);
+}
+
+// sdiv/udiv/mul: which = 0/1/2
+fn three_reg(a: Asm, s: str, ops: Slice<int>, which: int) -> int {
+    var i = 0;
+    while (i < 3) {
+        if (eq_lit(s, ops[i * 2], ops[i * 2 + 1], "sp") == 1) { diag(a, "sp is not allowed"); return 0; }
+        i = i + 1;
+    }
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var sf3 = new Arr(1);
+    var rd = ireg(a, s, ops, 0, sf1);
+    var rn = ireg(a, s, ops, 1, sf2);
+    var rm = ireg(a, s, ops, 2, sf3);
+    if (sf1[0] != sf2[0]) { diag(a, "register width mismatch"); return 0; }
+    if (sf1[0] != sf3[0]) { diag(a, "register width mismatch"); return 0; }
+    if (which == 0) { return enc_sdiv(sf1[0], rd, rn, rm); }
+    if (which == 1) { return enc_udiv(sf1[0], rd, rn, rm); }
+    return enc_mul(sf1[0], rd, rn, rm);
+}
+
+// msub/madd: which = 0/1
+fn four_reg(a: Asm, s: str, ops: Slice<int>, which: int) -> int {
+    var i = 0;
+    while (i < 4) {
+        if (eq_lit(s, ops[i * 2], ops[i * 2 + 1], "sp") == 1) { diag(a, "sp is not allowed"); return 0; }
+        i = i + 1;
+    }
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var sf3 = new Arr(1);
+    var sf4 = new Arr(1);
+    var rd = ireg(a, s, ops, 0, sf1);
+    var rn = ireg(a, s, ops, 1, sf2);
+    var rm = ireg(a, s, ops, 2, sf3);
+    var ra = ireg(a, s, ops, 3, sf4);
+    if (sf1[0] != sf2[0]) { diag(a, "register width mismatch"); return 0; }
+    if (sf1[0] != sf3[0]) { diag(a, "register width mismatch"); return 0; }
+    if (sf1[0] != sf4[0]) { diag(a, "register width mismatch"); return 0; }
+    if (which == 0) { return enc_msub(sf1[0], rd, rn, rm, ra); }
+    return enc_madd(sf1[0], rd, rn, rm, ra);
+}
+
+// lsl/lsr/asr: immediate (UBFM/SBFM) or register (LSLV/...) forms; which 0/1/2
+fn shift_op(a: Asm, s: str, ops: Slice<int>, n: int, which: int) -> int {
+    if (eq_lit(s, ops[0], ops[1], "sp") == 1) { diag(a, "sp is not allowed"); return 0; }
+    if (eq_lit(s, ops[2], ops[3], "sp") == 1) { diag(a, "sp is not allowed"); return 0; }
+    if (n != 3) { diag(a, "shift takes exactly 3 operands"); return 0; }
+    var sf1 = new Arr(1);
+    var sf2 = new Arr(1);
+    var sf3 = new Arr(1);
+    var rd = ireg(a, s, ops, 0, sf1);
+    var rn = ireg(a, s, ops, 1, sf2);
+    if (sf1[0] != sf2[0]) { diag(a, "register width mismatch"); return 0; }
+    var rok = new Arr(1);
+    var rm = parse_reg(s, ops[4], ops[5], rok, sf3);
+    if (rok[0] == 1) {
+        if (eq_lit(s, ops[4], ops[5], "sp") == 1) { diag(a, "sp is not allowed as the shift register"); return 0; }
+        if (sf3[0] != sf1[0]) { diag(a, "register width mismatch"); return 0; }
+        if (which == 0) { return enc_lslv(sf1[0], rd, rn, rm); }
+        if (which == 1) { return enc_lsrv(sf1[0], rd, rn, rm); }
+        return enc_asrv(sf1[0], rd, rn, rm);
+    }
+    var amtp = new Arr(1);
+    var k = reg_shift_parse(a, s, ops[4], ops[5], amtp);
+    if (k >= 0) { diag(a, "immediate shift must be written as `#N`"); return 0; }
+    var ok = new Arr(1);
+    var sh = imm_op(a, s, ops, 2, ok);
+    if (checked_read(ok, 1, 0) == 0) { diag(a, "shift amount expected"); return 0; }
+    if (which == 0) { return enc_lsl_imm(a, sf1[0], rd, rn, sh); }
+    if (which == 1) { return enc_lsr_imm(a, sf1[0], rd, rn, sh); }
+    return enc_asr_imm(a, sf1[0], rd, rn, sh);
+}
+
+// ---------------------------------------------------------------------------
+// pass 1: line splitting, section layout, labels, data directives
+// ---------------------------------------------------------------------------
+
+fn contains_ci(s: str, a: int, b: int, lit: str) -> int {
+    var n = len(lit);
+    var i = a;
+    while (i + n <= b) {
+        if (eq_lit(s, i, i + n, lit) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn db_grow(a: Asm) {
+    var nc = a.dbcap * 2;
+    if (nc < 4096) { nc = 4096; }
+    var nd = new Arr(nc);
+    var i = 0;
+    while (i < a.ndb) { nd[i] = checked_read(a.db, a.dbcap, i); i = i + 1; }
+    a.db = nd;
+    a.dbcap = nc;
+}
+fn db_push(a: Asm, v: int) {
+    if (a.ndb >= a.dbcap) { db_grow(a); }
+    checked_write(a.db, a.dbcap, a.ndb, v & 0xFF);
+    a.ndb = a.ndb + 1;
+}
+// Demand-proportional table growth: each family starts small and
+// doubles on append up to its long-enforced ceiling. When a family is full
+// at its ceiling the guard below is a no-op and the write site's
+// checked_write traps exactly as before — same acceptance behavior, a
+// fraction of the memory. Copy loops mirror db_grow.
+fn sy_grow(a: Asm) {
+    if (a.sycap >= 262144) { return; }
+    var nc = a.sycap * 2;
+    if (nc < 64) { nc = 64; }
+    if (nc > 262144) { nc = 262144; }
+    var na = new Arr(nc);
+    var nb = new Arr(nc);
+    var nd = new Arr(nc);
+    var nx = new Arr(nc);
+    var ns = new Arr(nc);
+    var i = 0;
+    while (i < a.nsyms) {
+        na[i] = checked_read(a.sy_a, a.sycap, i);
+        nb[i] = checked_read(a.sy_b, a.sycap, i);
+        nd[i] = checked_read(a.sy_addr, a.sycap, i);
+        nx[i] = checked_read(a.sy_next, a.sycap, i);
+        ns[i] = checked_read(a.sy_sect, a.sycap, i);
+        i = i + 1;
+    }
+    a.sy_a = na;
+    a.sy_b = nb;
+    a.sy_addr = nd;
+    a.sy_next = nx;
+    a.sy_sect = ns;
+    a.sycap = nc;
+}
+fn it_grow(a: Asm) {
+    if (a.itcap >= 1048576) { return; }
+    var nc = a.itcap * 2;
+    if (nc < 64) { nc = 64; }
+    if (nc > 1048576) { nc = 1048576; }
+    var na = new Arr(nc);
+    var nb = new Arr(nc);
+    var noa = new Arr(nc);
+    var nob = new Arr(nc);
+    var noff = new Arr(nc);
+    var nln = new Arr(nc);
+    var i = 0;
+    while (i < a.nit) {
+        na[i] = checked_read(a.it_a, a.itcap, i);
+        nb[i] = checked_read(a.it_b, a.itcap, i);
+        noa[i] = checked_read(a.it_oa, a.itcap, i);
+        nob[i] = checked_read(a.it_ob, a.itcap, i);
+        noff[i] = checked_read(a.it_off, a.itcap, i);
+        nln[i] = checked_read(a.it_line, a.itcap, i);
+        i = i + 1;
+    }
+    a.it_a = na;
+    a.it_b = nb;
+    a.it_oa = noa;
+    a.it_ob = nob;
+    a.it_off = noff;
+    a.it_line = nln;
+    a.itcap = nc;
+}
+fn gb_grow(a: Asm) {
+    if (a.gbcap >= 262144) { return; }
+    var nc = a.gbcap * 2;
+    if (nc < 64) { nc = 64; }
+    if (nc > 262144) { nc = 262144; }
+    var na = new Arr(nc);
+    var nb = new Arr(nc);
+    var i = 0;
+    while (i < a.ngb) {
+        na[i] = checked_read(a.gb_a, a.gbcap, i);
+        nb[i] = checked_read(a.gb_b, a.gbcap, i);
+        i = i + 1;
+    }
+    a.gb_a = na;
+    a.gb_b = nb;
+    a.gbcap = nc;
+}
+fn ex_grow(a: Asm) {
+    if (a.excap >= 262144) { return; }
+    var nc = a.excap * 2;
+    if (nc < 64) { nc = 64; }
+    if (nc > 262144) { nc = 262144; }
+    var na = new Arr(nc);
+    var nb = new Arr(nc);
+    var i = 0;
+    while (i < a.nex) {
+        na[i] = checked_read(a.ex_a, a.excap, i);
+        nb[i] = checked_read(a.ex_b, a.excap, i);
+        i = i + 1;
+    }
+    a.ex_a = na;
+    a.ex_b = nb;
+    a.excap = nc;
+}
+fn rl_grow(a: Asm) {
+    if (a.rlcap >= 262144) { return; }
+    var nc = a.rlcap * 2;
+    if (nc < 64) { nc = 64; }
+    if (nc > 262144) { nc = 262144; }
+    var ns = new Arr(nc);
+    var no = new Arr(nc);
+    var ny = new Arr(nc);
+    var nt = new Arr(nc);
+    var np = new Arr(nc);
+    var nl = new Arr(nc);
+    var i = 0;
+    while (i < a.nrl) {
+        ns[i] = checked_read(a.rl_sect, a.rlcap, i);
+        no[i] = checked_read(a.rl_off, a.rlcap, i);
+        ny[i] = checked_read(a.rl_sym, a.rlcap, i);
+        nt[i] = checked_read(a.rl_type, a.rlcap, i);
+        np[i] = checked_read(a.rl_pcrel, a.rlcap, i);
+        nl[i] = checked_read(a.rl_len, a.rlcap, i);
+        i = i + 1;
+    }
+    a.rl_sect = ns;
+    a.rl_off = no;
+    a.rl_sym = ny;
+    a.rl_type = nt;
+    a.rl_pcrel = np;
+    a.rl_len = nl;
+    a.rlcap = nc;
+}
+fn fx_grow(a: Asm) {
+    if (a.fxcap >= 16384) { return; }
+    var nc = a.fxcap * 2;
+    if (nc < 64) { nc = 64; }
+    if (nc > 16384) { nc = 16384; }
+    var no = new Arr(nc);
+    var na = new Arr(nc);
+    var nb = new Arr(nc);
+    var i = 0;
+    while (i < a.nfx) {
+        no[i] = checked_read(a.fx_off, a.fxcap, i);
+        na[i] = checked_read(a.fx_a, a.fxcap, i);
+        nb[i] = checked_read(a.fx_b, a.fxcap, i);
+        i = i + 1;
+    }
+    a.fx_off = no;
+    a.fx_a = na;
+    a.fx_b = nb;
+    a.fxcap = nc;
+}
+
+fn add_insn(a: Asm, s: str, ma: int, mb: int, oa: int, ob: int, cur: int, lineno: int) {
+    var k = a.nit;
+    if (k >= a.itcap) { it_grow(a); }
+    checked_write(a.it_a, a.itcap, k, ma);
+    checked_write(a.it_b, a.itcap, k, mb);
+    checked_write(a.it_oa, a.itcap, k, oa);
+    checked_write(a.it_ob, a.itcap, k, ob);
+    checked_write(a.it_off, a.itcap, k, cur);
+    checked_write(a.it_line, a.itcap, k, lineno);
+    a.nit = k + 1;
+}
+
+fn add_nop(a: Asm, cur: int, lineno: int) {
+    add_insn(a, a.src, -1, -1, 0, 0, cur, lineno);   // mnemonic -1 = layout nop
+}
+
+// is this line a data directive regardless of section?
+fn is_data_directive(s: str, a: int, b: int) -> int {
+    if (eq_lit(s, a, a + 5, ".asci") == 1) { return 1; }
+    if (eq_lit(s, a, a + 5, ".quad") == 1) { return 1; }
+    if (eq_lit(s, a, a + 5, ".byte") == 1) { return 1; }
+    return 0;
+}
+
+fn pass1(a: Asm) -> int {
+    var s = a.src;
+    var n = len(s);
+    // split into trimmed, comment-stripped lines
+    // Demand-sized line tables: a line consumes >= 1 source byte, so the
+    // count never exceeds n; grow on demand with that structural bound
+    // (no fixed ceiling to hit, no overwrite past the live prefix).
+    var lacap = 1024;
+    var la = new Arr(lacap);
+    var lb = new Arr(lacap);
+    var ll = new Arr(lacap);
+    var nlines = 0;
+    var lineno = 0;
+    var ls = 0;
+    while (ls < n) {
+        lineno = lineno + 1;
+        var endl = find_chr(s, ls, n, 10);
+        if (endl < 0) { endl = n; }
+        // strip '//' comment: find the first occurrence in [ls, endl)
+        // outside a double-quoted .asciz string. Quoted payload is data:
+        // a '//' inside a string literal (e.g. the "///" doc prefix) is
+        // not a comment. Backslash escapes the next byte inside a string.
+        var ce = endl;
+        var j = ls;
+        var in_q = 0;
+        var q_esc = 0;
+        while (j + 1 < endl) {
+            var cj = code(s, j);
+            if (in_q == 1) {
+                if (q_esc == 1) { q_esc = 0; }
+                else if (cj == 92) { q_esc = 1; }
+                else if (cj == 34) { in_q = 0; }
+            } else {
+                if (cj == 34) { in_q = 1; }
+                else if (cj == 47 && code(s, j + 1) == 47) { ce = j; break; }
+            }
+            j = j + 1;
+        }
+        var x0 = ls;
+        var x1 = ce;
+        while (x0 < x1) {
+            if (is_space(code(s, x0)) == 0) { break; }
+            x0 = x0 + 1;
+        }
+        while (x1 > x0) {
+            if (is_space(code(s, x1 - 1)) == 0) { break; }
+            x1 = x1 - 1;
+        }
+        if (x1 > x0) {
+            if (nlines >= lacap) {
+                var oldcap = lacap;
+                lacap = lacap * 2;
+                var nla = new Arr(lacap);
+                var nlb = new Arr(lacap);
+                var nll = new Arr(lacap);
+                var ci = 0;
+                while (ci < nlines) {
+                    checked_write(nla, lacap, ci, checked_read(la, oldcap, ci));
+                    checked_write(nlb, lacap, ci, checked_read(lb, oldcap, ci));
+                    checked_write(nll, lacap, ci, checked_read(ll, oldcap, ci));
+                    ci = ci + 1;
+                }
+                la = nla;
+                lb = nlb;
+                ll = nll;
+            }
+            checked_write(la, lacap, nlines, x0);
+            checked_write(lb, lacap, nlines, x1);
+            checked_write(ll, lacap, nlines, lineno);
+            nlines = nlines + 1;
+        }
+        if (endl >= n) { break; }
+        ls = endl + 1;
+    }
+    // process lines
+    var cur = 0;
+    var in_data = 0;
+    var skipnum = 0;
+    var idx = 0;
+    var dlcap = 1024;
+    var dlab_a = new Arr(dlcap);
+    var dlab_b = new Arr(dlcap);
+    var dlab_off = new Arr(dlcap);
+    var ndl = 0;
+    while (idx < nlines) {
+        a.line = checked_read(ll, lacap, idx);
+        var pa = checked_read(la, lacap, idx);
+        var pb = checked_read(lb, lacap, idx);
+        if (skipnum == 1) { skipnum = 0; idx = idx + 1; continue; }
+        if (eq_lit(s, pa, pb, "pos") == 1) { skipnum = 1; idx = idx + 1; continue; }
+        if (eq_lit(s, pa, pb, "srcpos") == 1) { skipnum = 1; idx = idx + 1; continue; }
+        // section switching
+        if (eq_lit(s, pa, pa + 8, ".section") == 1) {
+            in_data = 0;
+            if (contains_ci(s, pa, pb, "__data") == 1) { in_data = 1; }
+            if (contains_ci(s, pa, pb, "__DATA") == 1) { in_data = 1; }
+            idx = idx + 1; continue;
+        }
+        if (eq_lit(s, pa, pb, ".text") == 1) { in_data = 0; idx = idx + 1; continue; }
+        if (eq_lit(s, pa, pa + 5, ".data") == 1) { in_data = 1; idx = idx + 1; continue; }
+        if (eq_lit(s, pa, pa + 6, ".globl") == 1) {
+            if (a.objmode == 1) {
+                var ga = pa + 6;
+                while (ga < pb) {
+                    if (is_space(code(s, ga)) == 0) { break; }
+                    ga = ga + 1;
+                }
+                var ge = pb;
+                while (ge > ga) {
+                    if (is_space(code(s, ge - 1)) == 0) { break; }
+                    ge = ge - 1;
+                }
+                if (ge > ga) {
+                    if (a.ngb >= a.gbcap) { gb_grow(a); }
+                    checked_write(a.gb_a, 262144, a.ngb, ga);
+                    checked_write(a.gb_b, 262144, a.ngb, ge);
+                    a.ngb = a.ngb + 1;
+                }
+            }
+            idx = idx + 1; continue;
+        }
+        if (eq_lit(s, pa, pa + 7, ".extern") == 1) {
+            if (a.objmode == 1) {
+                var xa = pa + 7;
+                while (xa < pb) {
+                    if (is_space(code(s, xa)) == 0) { break; }
+                    xa = xa + 1;
+                }
+                var xe = pb;
+                while (xe > xa) {
+                    if (is_space(code(s, xe - 1)) == 0) { break; }
+                    xe = xe - 1;
+                }
+                if (xe > xa) {
+                    if (a.nex >= a.excap) { ex_grow(a); }
+                    checked_write(a.ex_a, 262144, a.nex, xa);
+                    checked_write(a.ex_b, 262144, a.nex, xe);
+                    a.nex = a.nex + 1;
+                }
+            }
+            idx = idx + 1; continue;
+        }
+        if (eq_lit(s, pa, pa + 6, ".align") == 1 || eq_lit(s, pa, pa + 8, ".p2align") == 1) {
+            var ok = new Arr(1);
+            var aa = pa + 6;
+            if (eq_lit(s, pa, pa + 8, ".p2align") == 1) { aa = pa + 8; }
+            while (aa < pb) {
+                if (is_space(code(s, aa)) == 0) { break; }
+                aa = aa + 1;
+            }
+            if (aa < pb) { if (code(s, aa) == 35) { aa = aa + 1; } }
+            while (aa < pb) {
+                if (is_space(code(s, aa)) == 0) { break; }
+                aa = aa + 1;
+            }
+            var al = parse_imm(a, s, aa, pb, ok);
+            if (checked_read(ok, 1, 0) == 0) { diag(a, ".align amount expected"); return 1; }
+            var amt = 1 << al;
+            if (a.objmode == 1) {
+                if (in_data == 1) {
+                    if (al > a.algn_d) { a.algn_d = al; }
+                } else {
+                    if (al > a.algn_t) { a.algn_t = al; }
+                }
+            }
+            if (in_data == 1) {
+                var pad = amt - (a.ndb % amt);
+                if (pad < amt) {
+                    var q = 0;
+                    while (q < pad) { db_push(a, 0); q = q + 1; }
+                }
+            } else {
+                while (cur % amt != 0) {
+                    add_nop(a, cur, checked_read(ll, lacap, idx));
+                    cur = cur + 4;
+                }
+            }
+            idx = idx + 1; continue;
+        }
+        if (eq_lit(s, pa, pa + 6, ".space") == 1) {
+            var ok = new Arr(1);
+            var sa = pa + 6;
+            while (sa < pb) {
+                if (is_space(code(s, sa)) == 0) { break; }
+                sa = sa + 1;
+            }
+            if (sa < pb) { if (code(s, sa) == 35) { sa = sa + 1; } }
+            var sz = parse_imm(a, s, sa, pb, ok);
+            if (checked_read(ok, 1, 0) == 0) { diag(a, ".space amount expected"); return 1; }
+            if (sz < 0) { diag(a, ".space amount must be non-negative"); return 1; }
+            if (in_data == 1) {
+                var q = 0;
+                while (q < sz) { db_push(a, 0); q = q + 1; }
+            } else {
+                if (sz % 4 != 0) { diag(a, "text .space must be a multiple of 4"); return 1; }
+                var q = 0;
+                while (q < sz) {
+                    add_nop(a, cur, checked_read(ll, lacap, idx));
+                    cur = cur + 4;
+                    q = q + 4;
+                }
+            }
+            idx = idx + 1; continue;
+        }
+        // label? ident ':' [rest]
+        if (is_alpha(code(s, pa)) == 1) {
+            var ce = find_chr(s, pa, pb, 58);
+            if (ce >= 0) {
+                var identok = 1;
+                var q = pa;
+                while (q < ce) {
+                    if (is_alnum(code(s, q)) == 0) { identok = 0; }
+                    q = q + 1;
+                }
+                if (identok == 1) {
+                    var rest = ce + 1;
+                    while (rest < pb) {
+                        if (is_space(code(s, rest)) == 0) { break; }
+                        rest = rest + 1;
+                    }
+                    var datalab = 0;
+                    if (in_data == 1) { datalab = 1; }
+                    if (is_data_directive(s, rest, pb) == 1) { datalab = 1; }
+                    if (datalab == 1) {
+                        // label-before-.quad lookahead: the label points at
+                        // the ALIGNED offset the .quad handler will use
+                        var noff = a.ndb;
+                        if (eq_lit(s, rest, rest + 5, ".quad") == 1) {
+                            if (a.ndb % 8 != 0) { noff = a.ndb + (8 - (a.ndb % 8)); }
+                        } else {
+                            if (rest < pb) {
+                                // same-line directive is data; find quad-ness
+                                if (eq_lit(s, rest, rest + 5, ".quad") == 1) {
+                                    if (a.ndb % 8 != 0) { noff = a.ndb + (8 - (a.ndb % 8)); }
+                                }
+                            }
+                        }
+                        if (rest >= pb) {
+                            // own-line label: look ahead to the next line
+                            var nxt = idx + 1;
+                            var done2 = 0;
+                            while (nxt < nlines) {
+                                if (done2 == 1) { break; }
+                                if (eq_lit(s, checked_read(la, lacap, nxt), checked_read(lb, lacap, nxt), "pos") == 1) { nxt = nxt + 1; continue; }
+                                if (eq_lit(s, checked_read(la, lacap, nxt), checked_read(lb, lacap, nxt), "srcpos") == 1) { nxt = nxt + 1; continue; }
+                                if (eq_lit(s, checked_read(la, lacap, nxt), checked_read(lb, lacap, nxt) - 0, "") == 1) { nxt = nxt + 1; continue; }
+                                if (eq_lit(s, checked_read(la, lacap, nxt), checked_read(la, lacap, nxt) + 5, ".quad") == 1) {
+                                    if (a.ndb % 8 != 0) { noff = a.ndb + (8 - (a.ndb % 8)); }
+                                }
+                                done2 = 1;
+                            }
+                        }
+                        if (ndl >= dlcap) {
+                            var oldcap = dlcap;
+                            dlcap = dlcap * 2;
+                            var nda = new Arr(dlcap);
+                            var ndb2 = new Arr(dlcap);
+                            var ndo = new Arr(dlcap);
+                            var di = 0;
+                            while (di < ndl) {
+                                checked_write(nda, dlcap, di, checked_read(dlab_a, oldcap, di));
+                                checked_write(ndb2, dlcap, di, checked_read(dlab_b, oldcap, di));
+                                checked_write(ndo, dlcap, di, checked_read(dlab_off, oldcap, di));
+                                di = di + 1;
+                            }
+                            dlab_a = nda;
+                            dlab_b = ndb2;
+                            dlab_off = ndo;
+                        }
+                        checked_write(dlab_a, dlcap, ndl, pa);
+                        checked_write(dlab_b, dlcap, ndl, ce);
+                        checked_write(dlab_off, dlcap, ndl, noff);
+                        ndl = ndl + 1;
+                    } else {
+                        if (sym_def(a, pa, ce, a.base + cur, 1) != 0) { return 1; }
+                    }
+                    if (rest >= pb) { idx = idx + 1; continue; }
+                    pa = rest;   // reprocess the directive/instruction rest
+                }
+            }
+        }
+        // data directives (regardless of section)
+        if (eq_lit(s, pa, pa + 5, ".quad") == 1) {
+            // Object mode: quads need 8-alignment; record it for the
+            // section header (content padding already happens below).
+            if (a.objmode == 1) {
+                if (a.algn_d < 3) { a.algn_d = 3; }
+            }
+            if (a.ndb % 8 != 0) {
+                var pad = 8 - (a.ndb % 8);
+                var q = 0;
+                while (q < pad) { db_push(a, 0); q = q + 1; }
+            }
+            var ta = pa + 5;
+            while (ta < pb) {
+                if (is_space(code(s, ta)) == 0) { break; }
+                ta = ta + 1;
+            }
+            var tb = ta;
+            while (tb < pb) {
+                if (is_space(code(s, tb)) == 0) { tb = tb + 1; }
+                else { break; }
+            }
+            if (looks_number(s, ta, tb) == 1) {
+                var ok = new Arr(1);
+                var v = parse_imm(a, s, ta + skip_hash(s, ta), tb, ok);
+                if (checked_read(ok, 1, 0) == 0) { diag(a, ".quad immediate expected"); return 1; }
+                var q = 0;
+                while (q < 8) { db_push(a, v >> (q * 8)); q = q + 1; }
+            } else {
+                if (a.nfx >= a.fxcap) { fx_grow(a); }
+                checked_write(a.fx_off, 16384, a.nfx, a.ndb);
+                checked_write(a.fx_a, 16384, a.nfx, ta);
+                checked_write(a.fx_b, 16384, a.nfx, tb);
+                a.nfx = a.nfx + 1;
+                var q = 0;
+                while (q < 8) { db_push(a, 0); q = q + 1; }
+            }
+            idx = idx + 1; continue;
+        }
+        if (eq_lit(s, pa, pa + 6, ".asciz") == 1) {
+            var qa = find_chr(s, pa, pb, 34);
+            if (qa < 0) { diag(a, ".asciz requires a quoted string"); return 1; }
+            var qb = qa + 1;
+            while (qb < pb) {
+                if (code(s, qb) == 92) { qb = qb + 2; continue; }
+                if (code(s, qb) == 34) { break; }
+                qb = qb + 1;
+            }
+            if (qb >= pb) { diag(a, ".asciz string not terminated"); return 1; }
+            var q = qa + 1;
+            while (q < qb) {
+                var c = code(s, q);
+                if (c == 92) {
+                    q = q + 1;
+                    var e = code(s, q);
+                    if (e == 110) { db_push(a, 10); }
+                    else if (e == 116) { db_push(a, 9); }
+                    else if (e == 114) { db_push(a, 13); }
+                    else if (e == 48) { db_push(a, 0); }
+                    else if (e == 92) { db_push(a, 92); }
+                    else if (e == 34) { db_push(a, 34); }
+                    else if (e == 120) {
+                        // \xNN: the lexer canonicalises control/non-ASCII
+                        // string bytes to 1-2 hex digits, so the production
+                        // assembler must decode them (host as accepted them
+                        // before T4 moved string encoding into ORE).
+                        var hv = 0;
+                        var hn = 0;
+                        while (hn < 2) {
+                            if (q + 1 >= qb) { break; }
+                            var hc = code(s, q + 1);
+                            if (is_hexdigit(hc) == 0) { break; }
+                            var dv = 0;
+                            if (hc >= 48 && hc <= 57) { dv = hc - 48; }
+                            if (hc >= 97 && hc <= 102) { dv = hc - 87; }
+                            if (hc >= 65 && hc <= 70) { dv = hc - 55; }
+                            hv = hv * 16 + dv;
+                            q = q + 1;
+                            hn = hn + 1;
+                        }
+                        if (hn == 0) { diag(a, "unsupported .asciz escape"); return 1; }
+                        db_push(a, hv);
+                    }
+                    else {
+                        diag(a, "unsupported .asciz escape");
+                        return 1;
+                    }
+                } else {
+                    db_push(a, c);
+                }
+                q = q + 1;
+            }
+            db_push(a, 0);
+            idx = idx + 1; continue;
+        }
+        if (eq_lit(s, pa, pa + 5, ".byte") == 1) {
+            var ta = pa + 5;
+            while (ta <= pb) {
+                while (ta < pb) {
+                    if (is_space(code(s, ta)) == 0) { break; }
+                    ta = ta + 1;
+                }
+                if (ta >= pb) { break; }
+                var tb = ta;
+                while (tb < pb) {
+                    var c = code(s, tb);
+                    if (c == 32) { break; }
+                    if (c == 9) { break; }
+                    tb = tb + 1;
+                }
+                var ok = new Arr(1);
+                var v = parse_imm(a, s, ta, tb, ok);
+                if (checked_read(ok, 1, 0) == 0) { diag(a, ".byte value expected"); return 1; }
+                if (v < 0) { if (v < -128) { diag(a, ".byte value out of range"); return 1; } }
+                if (v > 255) { diag(a, ".byte value out of range"); return 1; }
+                db_push(a, v);
+                ta = tb;
+            }
+            idx = idx + 1; continue;
+        }
+        // '#' comment lines (the handwritten sources use them as banners)
+        if (code(s, pa) == 35) { idx = idx + 1; continue; }
+        // instruction: mnemonic [operands]
+        var mb = pa;
+        while (mb < pb) {
+            var c = code(s, mb);
+            if (is_alnum(c) == 1) { mb = mb + 1; }
+            else if (c == 46) { mb = mb + 1; }
+            else { break; }
+        }
+        if (mb == pa) { idx = idx + 1; continue; }   // unrecognized: skip (oracle parity)
+        var oa = mb;
+        while (oa < pb) {
+            if (is_space(code(s, oa)) == 0) { break; }
+            oa = oa + 1;
+        }
+        add_insn(a, s, pa, mb, oa, pb, cur, checked_read(ll, lacap, idx));
+        cur = cur + 4;
+        idx = idx + 1;
+    }
+    // data section absolute start (align cur to 8 with zero words — the oracle
+    // advances cur past this padding and emits zeros there, so byte parity
+    // requires unwritten tw slots here, not NOPs)
+    while (cur % 8 != 0) {
+        cur = cur + 4;
+    }
+    var data_start = a.base + cur;
+    if (a.objmode == 1) { data_start = 0; }
+    var q = 0;
+    while (q < ndl) {
+        if (sym_def(a, checked_read(dlab_a, dlcap, q), checked_read(dlab_b, dlcap, q), data_start + checked_read(dlab_off, dlcap, q), 2) != 0) { return 1; }
+        q = q + 1;
+    }
+    // patch .quad <symbol> fixups; unresolved is a hard error.
+    // In object mode every symbolic .quad becomes an UNSIGNED relocation
+    // (absolute addresses are base-dependent, so even same-section folds
+    // would be wrong post-link); zeros stay in place. Same-section folds
+    // happen only on the absolute path, where the base is known.
+    q = 0;
+    while (q < a.nfx) {
+        var e = sym_get(a, checked_read(a.fx_a, 16384, q), checked_read(a.fx_b, 16384, q));
+        if (a.objmode == 1) {
+            var fa = checked_read(a.fx_a, 16384, q);
+            var fb = checked_read(a.fx_b, 16384, q);
+            if (symish(s, fa, fb) == 1) {
+                if (e < 0) { e = undef_sym(a, fa, fb); }
+                rl_push(a, 2, checked_read(a.fx_off, 16384, q), e, 0, 0, 8);
+                q = q + 1;
+                continue;
+            }
+        }
+        if (e < 0) {
+            diag(a, "unresolved .quad symbol");
+            return 1;
+        }
+        var v = checked_read(a.sy_addr, 262144, e);
+        var b8 = 0;
+        while (b8 < 8) {
+            checked_write(a.db, a.dbcap, checked_read(a.fx_off, 16384, q) + b8, (v >> (b8 * 8)) & 0xFF);
+            b8 = b8 + 1;
+        }
+        q = q + 1;
+    }
+    a.ntw = cur / 4;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// pass 2 + emission
+// ---------------------------------------------------------------------------
+
+fn pass2(a: Asm) -> int {
+    var k = 0;
+    while (k < a.nit) {
+        if (checked_read(a.it_a, a.itcap, k) < 0) {
+            checked_write(a.tw, a.ntw + 1, checked_read(a.it_off, a.itcap, k) / 4, 0xD503201F);   // layout nop
+            k = k + 1;
+            continue;
+        }
+        var w = enc_item(a, k);
+        if (a.errs > 0) { return 1; }
+        checked_write(a.tw, a.ntw + 1, checked_read(a.it_off, a.itcap, k) / 4, w);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn emit(a: Asm) {
+    var total = a.ntw * 4 + a.ndb;
+    var hdr = cat("OREBIN ", itoa(total));
+    print(hdr);
+    // hex bytes, 32 per line (64 hex chars)
+    var buf = "";
+    var cnt = 0;
+    var li = 0;
+    while (li < a.ntw) {
+        var w = checked_read(a.tw, a.ntw + 1, li);
+        var b = 0;
+        while (b < 4) {
+            var v = (w >> (b * 8)) & 0xFF;
+            buf = cat(buf, cat(hexdig(v / 16), hexdig(v % 16)));
+            cnt = cnt + 1;
+            if (cnt == 32) {
+                print(buf);
+                buf = "";
+                cnt = 0;
+            }
+            b = b + 1;
+        }
+        li = li + 1;
+    }
+    var d = 0;
+    while (d < a.ndb) {
+        var v = checked_read(a.db, a.dbcap, d) & 0xFF;
+        buf = cat(buf, cat(hexdig(v / 16), hexdig(v % 16)));
+        cnt = cnt + 1;
+        if (cnt == 32) {
+            print(buf);
+            buf = "";
+            cnt = 0;
+        }
+        d = d + 1;
+    }
+    if (cnt > 0) { print(buf); }
+    print(cat("ORESYM ", itoa(a.nsyms)));
+    var q = 0;
+    while (q < a.nsyms) {
+        print(cat("symbol ", cat(slice(a.src, checked_read(a.sy_a, 262144, q), checked_read(a.sy_b, 262144, q)), cat(" = 0x", itoh(checked_read(a.sy_addr, 262144, q))))));
+        q = q + 1;
+    }
+}
+
+// Object-mode emission (T4.1): translate the assembled sections, symbol
+// table, and relocation records into a Mach-O MH_OBJECT via the ORE-owned
+// writer. Absolute-path bytes are untouched (separate function, separate
+// protocol). Returns the writer rc (0 ok, 1 diagnosed).
+fn emit_obj(a: Asm) -> int {
+    var m = macho_new();
+    var t = 0;
+    while (t < a.ntw) {
+        macho_text_word(m, checked_read(a.tw, a.ntw + 1, t));
+        t = t + 1;
+    }
+    var d = 0;
+    while (d < a.ndb) {
+        macho_data_byte(m, checked_read(a.db, a.dbcap, d));
+        d = d + 1;
+    }
+    if (a.algn_t > m.text_align) { m.text_align = a.algn_t; }
+    if (a.algn_d > m.data_align) { m.data_align = a.algn_d; }
+    var i = 0;
+    while (i < a.nsyms) {
+        var na = checked_read(a.sy_a, 262144, i);
+        var nb = checked_read(a.sy_b, 262144, i);
+        var se = checked_read(a.sy_sect, 262144, i);
+        var v = checked_read(a.sy_addr, 262144, i);
+        var kind = 0;
+        if (se == 0) {
+            kind = 2;
+        } else {
+            if (in_gb(a, na, nb) == 1) { kind = 1; } else {
+                if (in_ex(a, na, nb) == 1) { kind = 1; }
+            }
+        }
+        if (macho_sym(m, a.src, na, nb, kind, se, v) < 0) { return 1; }
+        i = i + 1;
+    }
+    var r = 0;
+    while (r < a.nrl) {
+        macho_reloc(m, checked_read(a.rl_sect, 262144, r), checked_read(a.rl_off, 262144, r),
+            checked_read(a.rl_sym, 262144, r), checked_read(a.rl_type, 262144, r),
+            checked_read(a.rl_pcrel, 262144, r), checked_read(a.rl_len, 262144, r));
+        r = r + 1;
+    }
+    return macho_emit(m);
+}
+
+fn main() -> int {
+    var argc = ore_argc();
+    if (argc < 3) {
+        write_bytes("usage: assembler <file.s> <base>\n       assembler <file.s> --obj  (relocatable Mach-O object)\n", 84);
+        return 1;
+    }
+    var path = ore_arg(1);
+    var basestr = ore_arg(2);
+    var objm = 0;
+    if (eq_lit(basestr, 0, len(basestr), "--obj") == 1) { objm = 1; }
+    var ok = new Arr(1);
+    var base = 0;
+    if (objm == 0) {
+        base = parse_imm2(basestr, ok);
+        if (checked_read(ok, 1, 0) == 0) {
+            write_bytes("assembler: bad base\n", 20);
+            return 1;
+        }
+    }
+    var acap: Cap = cap_root(2);
+    var src = vfs_read_text_or_die(path, acap, "assembler: cannot read input");
+    var a = new_asm();
+    a.src = src;
+    a.base = base;
+    // Tables arrive demand-sized from new_asm (grown on append, loud
+    // ceilings preserved); no input-proportional upfront allocation.
+    // Object mode: `<file.s> --obj` assembles relocatable sections with
+    // Mach-O relocation records instead of absolute addresses.
+    a.objmode = objm;
+    if (objm == 1) {
+        a.base = 0;
+    } else {
+        a.base = base;
+    }
+    if (pass1(a) != 0) { return 1; }
+    a.tw = new Arr(a.ntw + 1);
+    if (pass2(a) != 0) { return 1; }
+    if (a.errs > 0) { return 1; }
+    if (a.objmode == 1) { return emit_obj(a); }
+    emit(a);
+    return 0;
+}
+
+// whole-string immediate parse (base arg); a throwaway Asm carries no state
+fn parse_imm2(s: str, ok: ptr) -> int {
+    var z = Asm("", 0, new Arr(1), new Arr(1), new Arr(1), new Arr(1), new Arr(1), 0,
+                new Arr(1), new Arr(1), new Arr(1), new Arr(1), new Arr(1), new Arr(1), 0,
+                new Arr(1), 0, new Arr(1), 0, 1, new Arr(1), new Arr(1), new Arr(1), 0, 0, 0,
+                0, new Arr(1), new Arr(1), new Arr(1), 0, new Arr(1), new Arr(1), 0,
+                new Arr(1), new Arr(1), new Arr(1), new Arr(1), new Arr(1), new Arr(1), 0, 0, 0,
+                0, 0, 0, 0, 0, 0, new Arr(1), new Arr(1));
+    return parse_imm(z, s, 0, len(s), ok);
+}
+
+fn new_asm() -> Asm {
+    return Asm("", 0, new Arr(65536), new Arr(1024), new Arr(1024), new Arr(1024), new Arr(1024), 0,
+               new Arr(4096), new Arr(4096), new Arr(4096), new Arr(4096), new Arr(4096), new Arr(4096), 0,
+               new Arr(1), 0, new Arr(4096), 0, 4096, new Arr(256), new Arr(256), new Arr(256), 0, 0, 0,
+               0, new Arr(1024), new Arr(64), new Arr(64), 0, new Arr(64), new Arr(64), 0,
+               new Arr(64), new Arr(64), new Arr(64), new Arr(64), new Arr(64), new Arr(64), 0, 0, 0,
+               1024, 4096, 64, 64, 64, 256, new Arr(24), new Arr(1));
+}

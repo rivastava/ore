@@ -1,0 +1,40 @@
+// Destruction census (freestanding): values moved through loop exits are
+// released exactly once — no leak, no double free. Balance is exact.
+#include "../../stdlib/vec.ore"
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+fn eat(x: Vec<int>) -> int { return x.len; }
+fn mk() -> Vec<int> { var v = vec_new_int(); var p = vec_push_int(&mut v, 7); return v; }
+fn ret_loop() -> int {
+    var done = 0;
+    while (done == 0) { var v = mk(); var e = eat(v); return e; }
+    return 0;
+}
+fn main() -> int {
+    var a0 = heap_nalloc();
+    var f0 = heap_nfree();
+    var total = 0;
+    var done = 0;
+    while (done == 0) {
+        var v = mk();
+        var e = eat(v);
+        total = total + e;
+        done = 1;
+        break;
+    }
+    total = total + ret_loop();
+    var a = mk();
+    var n = 0;
+    while (n < 3) {
+        var b = eat(a);
+        total = total + b;
+        a = mk();
+        n = n + 1;
+    }
+    total = total + eat(a);
+    if (heap_nalloc() - heap_nfree() != a0 - f0) { print("FAIL census-balance"); return 1; }
+    if (heap_nalloc() <= a0) { print("FAIL census-vacuous"); return 1; }
+    if (total != 6) { print("FAIL census-total"); return 1; }
+    print("T3-ENTRY-CENSUS-OK");
+    return 0;
+}

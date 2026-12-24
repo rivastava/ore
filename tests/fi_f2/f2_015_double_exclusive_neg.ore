@@ -1,0 +1,8 @@
+// FI-REQ-015 negative: overlapping exclusive borrows must FAIL.
+fn main() -> int {
+    var x = 0;
+    let r1 = &mut x;
+    let r2 = &mut x;
+    let a = *r1;
+    return 0;
+}

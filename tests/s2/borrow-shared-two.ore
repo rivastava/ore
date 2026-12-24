@@ -1,0 +1,9 @@
+// shared-two: two shared borrows &x may coexist, read-only, aliased
+fn main() -> int {
+    var x = 0;
+    let r1 = &x;
+    let r2 = &x;
+    let a = *r1;
+    let b = *r2;
+    return 0;
+}

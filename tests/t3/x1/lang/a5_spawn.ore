@@ -1,0 +1,13 @@
+// T3 X1 A-layer: ownership transfer and immutable sharing across spawn are
+// legal; atomic storage is the carrier for shared mutable state.
+struct Tok { v: int }
+static SHARED: Atomic<int>;
+fn main() -> int {
+    let t = Tok(1);
+    spawn(t);
+    let imm = 7;
+    spawn(imm);
+    atomic_store(SHARED, 2, Release);
+    print(atomic_load(SHARED, Acquire));
+    return 0;
+}

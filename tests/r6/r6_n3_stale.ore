@@ -1,0 +1,60 @@
+// r6_n3_stale — forged and stale Handles fail closed; slot generations
+// make reuse safe: after close the slot is free and the old key is
+// rejected, 16 open/close cycles reuse one slot, and a later open still
+// succeeds (sequential opens are unbounded; only 16 may be live).
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var keep = bytebuf_zeroed(32);
+    var forged = Handle(99);
+    var rf = vfs_read(&forged, bytebuf_as_slice(&keep), 4);
+    match (rf) {
+        Ok(n) => { print(9300); }
+        Err(e) => {
+            match (e) {
+                Stale => { print(431); }
+                _ => { print(9301); }
+            }
+        }
+    }
+    var r = vfs_open("tests/r6/r6_n3_stale.ore", cap_root(2));
+    match (r) {
+        Ok(h) => {
+            var c = vfs_close(h);
+        }
+        Err(e) => { print(9302); }
+    }
+    // The first allocation is slot 0 generation 1, so its key is 16; after
+    // close the slot is free and key 16 is stale (generation retired).
+    var stale = Handle(16);
+    var rs = vfs_read(&stale, bytebuf_as_slice(&keep), 4);
+    match (rs) {
+        Ok(n2) => { print(9305); }
+        Err(e2) => {
+            match (e2) {
+                Stale => { print(434); }
+                _ => { print(9306); }
+            }
+        }
+    }
+    var i = 0;
+    while (i < 16) {
+        var r2 = vfs_open("tests/r6/r6_n3_stale.ore", cap_root(2));
+        match (r2) {
+            Ok(h2) => { var c2 = vfs_close(h2); }
+            Err(e) => { print(9303); }
+        }
+        i = i + 1;
+    }
+    var r17 = vfs_open("tests/r6/r6_n3_stale.ore", cap_root(2));
+    match (r17) {
+        Ok(hx) => {
+            print(435);
+            var cx = vfs_close(hx);
+        }
+        Err(e3) => { print(9304); }
+    }
+    print(433);
+    return 0;
+}

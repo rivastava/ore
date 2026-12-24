@@ -1,0 +1,18 @@
+// Leaving a nested scope restores both the binding and its mutability.
+// Expected values in order are 2, 1, 20 and 30.
+fn main() -> int {
+    let x = 1;
+    if (true) {
+        let x = 2;
+        print(x);
+    }
+    print(x);
+    var y = 10;
+    if (true) {
+        let y = 20;
+        print(y);
+    }
+    y = 30;
+    print(y);
+    return 0;
+}

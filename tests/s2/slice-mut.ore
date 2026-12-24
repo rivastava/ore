@@ -1,0 +1,12 @@
+// slice-mut: mutable slice index last
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    p[0] = 1;
+    p[1] = 2;
+    p[2] = 3;
+    let s: Slice<int> = slice_from_ptr(p, 3);
+    s[2] = 99;
+    let v = s[2];
+    print(v);
+    return 0;
+}

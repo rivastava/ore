@@ -1,0 +1,18 @@
+// FI-REQ-026 positive: loop-carried REFERENCE capture identity. A
+// per-iteration `move` capture binds the value at creation; a `&`
+// capture observes the single shared cell (F-410a: shared-cell reads
+// are the correct single-slot semantics, not a defect). Both closures
+// are created and called inside the iteration, so every lender outlives
+// every call. Expected output: 0 1 1 2 2 3.
+fn main() -> int {
+    var i = 0;
+    while (i < 3) {
+        var cur = i;
+        i = i + 1;
+        let fm = fn() -> int captures[move cur] { return cur; };
+        let fr = fn() -> int captures[&i] { return i; };
+        print(fm());
+        print(fr());
+    }
+    return 0;
+}

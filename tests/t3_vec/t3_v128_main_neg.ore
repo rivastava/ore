@@ -1,0 +1,6 @@
+// negative: _start enters _main with v0 holding garbage, so a
+// V128 main parameter must fail closed.
+// Expected: RC=1.
+fn main(a: V128<u32>) -> int {
+    return 0;
+}

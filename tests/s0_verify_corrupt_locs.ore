@@ -1,0 +1,21 @@
+#include "../stdlib/front.ore"
+#include "../stdlib/array.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+fn main() -> int {
+    var b0 = IBlock(0, null, null);
+    b0.insts = INode(IRet(-1), null);
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(2);
+    vty[0]=0; vty[1]=0; velem[0]=0; velem[1]=0; locs[0]=-50; locs[1]=-100; slty[0]=0;
+    var f = IFn("bad_locs", 200, 0, 0, 2, 0, locs, 2, vty, velem, slty, b0, 1, null, 0);
+    // nspills set to 2, locs[0] -50 is invalid (-17..-1 or 0..1 or -100 only)
+    f.nspills = 2;
+    var p = IProg(f, null, null, null, "");
+    var e = verify_prog(p, null);
+    if (e > 0) { print("VERIFY-FAIL locs correctly rejected\n"); return 0; }
+    print("FAIL: corrupt locs not rejected\n");
+    return 1;
+}

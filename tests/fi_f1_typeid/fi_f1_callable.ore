@@ -1,0 +1,7 @@
+fn main() -> int {
+    var f = fn(x: int) -> int captures[] { return x * 2; };
+    var g = fn(x: int) -> int captures[] { return x + 1; };
+    print(f(21));
+    print(g(41));
+    return 0;
+}

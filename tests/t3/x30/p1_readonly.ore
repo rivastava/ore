@@ -1,0 +1,18 @@
+// X3-0 P1: move-captured owned values, read-only reusable. Neither body
+// moves a capture out, so both closures stay callable many times (value
+// reads only; borrowing a move capture is a separate pre-existing
+// limitation, not exercised here).
+#include "../../../stdlib/vec.ore"
+fn main() -> int {
+    var n = 10;
+    var f = fn(x: int) -> int captures[move n] { return n + x; };
+    print(f(1));
+    print(f(2));
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var g = fn() -> int captures[move v] { return 7; };
+    print(g());
+    print(g());
+    print(f(3));
+    return 0;
+}

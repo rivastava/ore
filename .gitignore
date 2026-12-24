@@ -19,7 +19,6 @@ bench/*.s
 bench/*.s.bin
 
 # benchmark generated material
-bench_gen/
 
 # whole-machine construction outputs (tools/build_machine.sh, machine_loop.sh)
 # — generated images and manifests, not sources. machine/machine.conf is the
@@ -41,3 +40,11 @@ __pycache__/
 
 # fuzzer failure archives
 fuzz/failures/
+
+# Local benchmark output and interrupted bootstrap staging files
+bench/LEDGER-v2.tsv
+seed/.owner.*
+seed/.rebuild.lock.owner
+seed/.obecir.*
+seed/.custody.*
+seed/.orelink.*

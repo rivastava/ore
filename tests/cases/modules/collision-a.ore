@@ -1,0 +1,5 @@
+module a;
+
+pub fn b__f() -> int {
+    return 11;
+}

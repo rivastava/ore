@@ -1,0 +1,45 @@
+// T3 X1 litmus L4 — fence case.
+// Writer (CPU0): DATA = 42; fence(Release); relaxed store FLAG = 1.
+// Reader (CPU1): relaxed-load FLAG until 1; fence(Acquire); read DATA.
+// Allowed: DATA == 42. Forbidden: DATA != 42. The guarantee depends on the
+// fences: deleting either fence breaks it (ablation E).
+#include "x1_litmus_common.ore"
+
+static DATA: int;
+static FLAG: Atomic<int>;
+static OBS: int;
+
+fn main() -> int {
+    // keep CPU1's entry alive: the compiler drops unreferenced functions
+    let keep_secondary = x1_secondary;
+    let r0 = start_cpu1();
+    if (r0 != 0) { putc(69); putc(10); return 1; }
+    var ok = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 64) {
+        DATA = 42;
+        atomic_fence(Release);
+        atomic_store(FLAG, 1, Relaxed);
+        hs_go(i + 1);
+        hs_wait_done(i + 1);
+        if (OBS == 42) { ok = ok + 1; } else { bad = bad + 1; }
+        atomic_store(FLAG, 0, Relaxed);
+        i = i + 1;
+    }
+    putc(76); putc(52); putc(58); putc(32);
+    print_census(ok, bad);
+    return 0;
+}
+
+fn x1_secondary() {
+    var i = 0;
+    while (i < 64) {
+        hs_wait_go(i + 1);
+        while (atomic_load(FLAG, Relaxed) == 0) { }
+        atomic_fence(Acquire);
+        OBS = DATA;
+        hs_done(i + 1);
+        i = i + 1;
+    }
+}

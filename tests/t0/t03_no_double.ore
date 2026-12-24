@@ -1,0 +1,20 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+fn scen() -> int {
+    var o = mk();
+    var p = o;
+    takes(p);
+    return 7;
+}fn main() -> int {
+    print(scen());
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

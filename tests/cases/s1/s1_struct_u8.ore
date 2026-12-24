@@ -1,0 +1,20 @@
+struct Pair { x: u8, y: u32 }
+fn main() -> int {
+  print(sizeof("Pair"));
+  print(strideof("Pair"));
+  print(alignof("Pair"));
+  print(field_offset("Pair", "x"));
+  print(field_offset("Pair", "y"));
+  var p = Pair(1 as u8, 2 as u32);
+  print(p.x as int);
+  print(p.y as int);
+  p.y = 99 as u32;
+  print(p.y as int);
+  p.x = 42 as u8;
+  print(p.x as int);
+  print(p.y as int);
+  // y@4 size 8 invariant
+  if (field_offset("Pair", "y") == 4) { print(1); } else { print(0); }
+  if (sizeof("Pair") == 8) { print(1); } else { print(0); }
+  return 0;
+}

@@ -1,0 +1,15 @@
+// FI-REQ-025 positive: while-body defer discharge. A defer pushed in
+// the loop body runs at each iteration end (per-body discharge, newest
+// first), not at function exit. Locks the SWhile loop-arm discipline
+// (discharge to the body-entry snapshot plus pop; joins untouched).
+// Expected output: 0 9 1 9 7.
+fn main() -> int {
+    var i = 0;
+    while (i < 2) {
+        defer { print(9); }
+        print(i);
+        i = i + 1;
+    }
+    print(7);
+    return 0;
+}

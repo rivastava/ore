@@ -1,0 +1,10 @@
+fn main() -> int {
+    region poolA {
+        let item = poolA.alloc<int>(1);
+        region poolB {
+            let other = poolB.alloc<int>(item);
+            print(other);
+        }
+    }
+    return 0;
+}

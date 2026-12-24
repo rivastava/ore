@@ -1,0 +1,9 @@
+// atomic shared mutable non-atomic - negative: var data shared across spawn
+fn main() -> int {
+    var data = 0;
+    spawn(data);
+    spawn(data);
+    return data;
+}
+// minimal spawn stub for parsing
+fn spawn(x: int) -> int { return x; }

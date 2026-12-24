@@ -1,0 +1,388 @@
+// ore_ar_main.ore — ORE-owned static archive driver.
+//
+// CLI over stdlib/orear.ore (which owns every archive semantic). Text
+// protocol only: member objects travel as MACHO hex protos, archives as
+// OREAR hex protos; tools/orear_pack.py / orear_unpack.py move bytes
+// mechanically. Built by tools/make_ore_ar.sh (same pattern as the
+// assembler binary).
+//
+// Usage:
+//   ore_ar_bin create <name=member.proto>...
+//   ore_ar_bin verify <arch.proto>
+//   ore_ar_bin list <arch.proto>
+//   ore_ar_bin extract <arch.proto> <member>   (prints MACHO proto)
+//   ore_ar_bin resolve <arch.proto> <symbol>
+//   ore_ar_bin linkcheck <member.proto>...   (duplicate-defined reject)
+// Exit 0 on success; loud diagnostic + exit 1 otherwise.
+
+#include "array.ore"
+#include "textio.ore"
+#include "sha256.ore"
+#include "orear.ore"
+
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+extern fn write_bytes(s: str, n: int) -> int;
+
+fn ar_fail(msg: str) -> int {
+    write_bytes(msg, len(msg));
+    write_bytes("\n", 1);
+    return 1;
+}
+
+fn ar_arg_eq(s: str, lit: str) -> int {
+    if (len(s) != len(lit)) { return 0; }
+    var i = 0;
+    while (i < len(s)) {
+        if (code(s, i) != code(lit, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Split text into lines (no comment stripping; protocol is exact).
+// Returns line count; lines recorded as spans in la/lb (sized n+1).
+fn ar_split(s: str, la: ptr, lb: ptr, n: int) -> int {
+    var nlines = 0;
+    var ls = 0;
+    while (ls < n) {
+        var endl = ls;
+        while (endl < n) {
+            if (code(s, endl) == 10) { break; }
+            endl = endl + 1;
+        }
+        checked_write(la, n + 1, nlines, ls);
+        checked_write(lb, n + 1, nlines, endl);
+        nlines = nlines + 1;
+        if (endl >= n) { break; }
+        ls = endl + 1;
+    }
+    return nlines;
+}
+
+fn ar_is_hexline(s: str, a: int, b: int) -> int {
+    if (a >= b) { return 0; }
+    var i = a;
+    while (i < b) {
+        var c = code(s, i);
+        var ok = 0;
+        if (c >= 48) { if (c <= 57) { ok = 1; } }
+        if (c >= 97) { if (c <= 102) { ok = 1; } }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Parse one MACHOSYM symbol line: "symbol <nm> <kind> <sect> <val>".
+// Appends defined (non-undef) symbols to the archive with member mem.
+// Returns 0 ok, 1 diagnosed.
+fn ar_symline(m: OreAr, s: str, a: int, b: int, mem: int) -> int {
+    // tokenize by spaces into up to 6 fields
+    var f0a = 0; var f0b = 0;
+    var f1a = 0; var f1b = 0;
+    var f2a = 0; var f2b = 0;
+    var nf = 0;
+    var i = a;
+    while (i < b) {
+        if (code(s, i) == 32) { i = i + 1; continue; }
+        var j = i;
+        while (j < b) {
+            if (code(s, j) == 32) { break; }
+            j = j + 1;
+        }
+        if (nf == 0) { f0a = i; f0b = j; } else {
+            if (nf == 1) { f1a = i; f1b = j; } else {
+                if (nf == 2) { f2a = i; f2b = j; }
+            }
+        }
+        nf = nf + 1;
+        i = j;
+    }
+    if (nf < 3) { return ar_fail("OREAR-DRIVER: bad symbol line"); }
+    // fields: "symbol" nm kind — index every non-undef symbol.
+    if (orear_streq(s, f0a, f0b, "symbol", 0, 6) == 0) { return ar_fail("OREAR-DRIVER: bad symbol line"); }
+    if (orear_streq(s, f2a, f2b, "undef", 0, 5) == 1) { return 0; }
+    if (orear_add_sym(m, s, f1a, f1b, mem) < 0) { return 1; }
+    return 0;
+}
+
+// Command: create <out> <name=path>...
+fn ar_create(first: int,_argc: int) -> int {
+    var m = orear_new();
+    var ai = first;
+    while (ai < _argc) {
+        var acap: Cap = cap_root(2);
+        var spec = ore_arg(ai);
+        // split name=path at the first '='
+        var eq = 0;
+        while (eq < len(spec)) {
+            if (code(spec, eq) == 61) { break; }
+            eq = eq + 1;
+        }
+        if (eq <= 0) { return ar_fail("OREAR-DRIVER: member must be name=path"); }
+        if (eq >= len(spec) - 1) { return ar_fail("OREAR-DRIVER: member missing path"); }
+        var path = slice(spec, eq + 1, len(spec));
+        var src = vfs_read_text_or_die(path, acap, "ore_ar: cannot read member");
+        var n = len(src);
+        var la = new Arr(n + 1);
+        var lb = new Arr(n + 1);
+        var nl = ar_split(src, la, lb, n);
+        // member hex = concatenation of hex lines before MACHOSYM
+        var hex = "";
+        var k = 0;
+        var inhex = 1;
+        // Symbol lines are staged (spans) and added after the member exists.
+        var sla = new Arr(n + 1);
+        var slb = new Arr(n + 1);
+        var nsl = 0;
+        while (k < nl) {
+            var a = checked_read(la, n + 1, k);
+            var b = checked_read(lb, n + 1, k);
+            if (b - a == 0) { k = k + 1; continue; }
+            if (code(src, a) == 77) {
+                // MACHO... / MACHOSYM headers end hex collection. Compare
+                // the keyword prefix (the count suffix must not participate).
+                if (b - a >= 8) {
+                    if (orear_streq(src, a, a + 8, "MACHOSYM", 0, 8) == 1) { inhex = 0; }
+                }
+                k = k + 1;
+                continue;
+            }
+            if (inhex == 1) {
+                if (ar_is_hexline(src, a, b) == 0) { return ar_fail("OREAR-DRIVER: bad member hex"); }
+                hex = cat(hex, slice(src, a, b));
+            } else {
+                checked_write(sla, n + 1, nsl, a);
+                checked_write(slb, n + 1, nsl, b);
+                nsl = nsl + 1;
+            }
+            k = k + 1;
+        }
+        var mem = orear_add_member(m, spec, 0, eq, hex);
+        if (mem < 0) { return 1; }
+        k = 0;
+        while (k < nsl) {
+            if (ar_symline(m, src, checked_read(sla, n + 1, k), checked_read(slb, n + 1, k), mem) != 0) { return 1; }
+            k = k + 1;
+        }
+        ai = ai + 1;
+    }
+    if (orear_emit(m) != 0) { return 1; }
+    return 0;
+}
+
+// Read an archive proto file, collect the image hex, parse + verify.
+// Returns the archive (check .errs: nonzero = rejected).
+fn ar_read_arch(path: str) -> OreAr {
+    var acap: Cap = cap_root(2);
+    var src = vfs_read_text_or_die(path, acap, "ore_ar: cannot read archive");
+    var n = len(src);
+    var la = new Arr(n + 1);
+    var lb = new Arr(n + 1);
+    var nl = ar_split(src, la, lb, n);
+    var hex = "";
+    var k = 0;
+    while (k < nl) {
+        var a = checked_read(la, n + 1, k);
+        var b = checked_read(lb, n + 1, k);
+        if (b - a == 0) { k = k + 1; continue; }
+        var c0 = code(src, a);
+        // Ledger lines (OREAR.../OREAMEM/member/OREASYM/symbol) are skipped;
+        // only [0-9a-f] lines carry image bytes. None of the ledger keywords
+        // starts with a hex char, and no hex line starts with one of theirs.
+        if (c0 == 79) { k = k + 1; continue; }
+        if (c0 == 109) { k = k + 1; continue; }
+        if (c0 == 115) { k = k + 1; continue; }
+        if (ar_is_hexline(src, a, b) == 0) {
+            var bad = orear_new();
+            orear_diag(bad, "OREAR-DRIVER: bad archive hex");
+            return bad;
+        }
+        hex = cat(hex, slice(src, a, b));
+        k = k + 1;
+    }
+    return orear_parse(hex);
+}
+
+fn ar_verify_cmd(path: str) -> int {
+    var m = ar_read_arch(path);
+    if (m.errs > 0) { return 1; }
+    print(cat("OREAR-VERIFY-OK members=", cat(orear_itoa(m.nmem), cat(" symbols=", orear_itoa(m.nsym)))));
+    var i = 0;
+    while (i < m.nmem) {
+        var na = checked_read(m.m_na, m.memcap, i);
+        var nb = checked_read(m.m_nb, m.memcap, i);
+        print(cat("member ", cat(slice(m.mblob, na, nb), cat(" ", cat(orear_itoa(orear_member_off(m, i)), cat(" ", cat(orear_itoa(checked_read(m.m_size, m.memcap, i)), cat(" ", orear_member_hash(m, i)))))))));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < m.nsym) {
+        var sa = checked_read(m.s_na, m.symcap, i);
+        var sb = checked_read(m.s_nb, m.symcap, i);
+        print(cat("symbol ", cat(slice(m.sblob, sa, sb), cat(" ", orear_itoa(checked_read(m.s_mem, m.symcap, i))))));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ar_resolve_cmd(path: str, sym: str) -> int {
+    var m = ar_read_arch(path);
+    if (m.errs > 0) { return 1; }
+    var mem = orear_lookup(m, sym, 0, len(sym));
+    if (mem < 0) { return ar_fail("OREAR-DRIVER: symbol not found"); }
+    var na = checked_read(m.m_na, m.memcap, mem);
+    var nb = checked_read(m.m_nb, m.memcap, mem);
+    print(slice(m.mblob, na, nb));
+    return 0;
+}
+
+// Link-time duplicate policy: a link set must not
+// contain the same DEFINED symbol twice. Overlapping members are legal in
+// storage (first-wins index) but linking them is ambiguous — the linker
+// must fail loudly rather than silently pick one. (Multi-object ORE
+// programs with shared prelude need a prelude-splitter; recorded as
+// follow-on work, not silent behavior.) Undef-only repeats are fine.
+// Whitespace-split field i of line [a,b) (0-based). "" when absent.
+fn ar_field(s: str, a: int, b: int, idx: int) -> str {
+    var nf = 0;
+    var i = a;
+    while (i < b) {
+        while (i < b) {
+            if (code(s, i) != 32) { break; }
+            i = i + 1;
+        }
+        if (i >= b) { break; }
+        var j = i;
+        while (j < b) {
+            if (code(s, j) == 32) { break; }
+            j = j + 1;
+        }
+        if (nf == idx) { return slice(s, i, j); }
+        nf = nf + 1;
+        i = j;
+    }
+    return "";
+}
+
+fn ar_linkcheck_cmd(first: int, _argc: int) -> int {
+    var seen = "";
+    var sn = new Arr(256);
+    var sl = new Arr(256);
+    var nn = 0;
+    var ai = first;
+    while (ai < _argc) {
+        var acap: Cap = cap_root(2);
+        var path = ore_arg(ai);
+        var src = vfs_read_text_or_die(path, acap, "ore_ar: cannot read member");
+        var n = len(src);
+        var la = new Arr(n + 1);
+        var lb = new Arr(n + 1);
+        var nl = ar_split(src, la, lb, n);
+        var k = 0;
+        while (k < nl) {
+            var a = checked_read(la, n + 1, k);
+            var b = checked_read(lb, n + 1, k);
+            if (b - a > 7) {
+                if (orear_streq(src, a, a + 7, "symbol ", 0, 7) == 1) {
+                    // fields: symbol <nm> <kind> <sect> <val>; index defined.
+                    var f1 = ar_field(src, a, b, 1);
+                    var f2 = ar_field(src, a, b, 2);
+                    if (len(f2) > 0) {
+                        if (orear_streq(f2, 0, len(f2), "undef", 0, 5) == 0) {
+                            var j = 0;
+                            var dup = 0;
+                            while (j < nn) {
+                                var sa = checked_read(sn, 256, j);
+                                var slen = checked_read(sl, 256, j);
+                                if (orear_streq(seen, sa, sa + slen, f1, 0, len(f1)) == 1) { dup = 1; }
+                                j = j + 1;
+                            }
+                            if (dup == 1) {
+                                write_bytes("OREAR-DRIVER: duplicate defined symbol in link set: ", 53);
+                                write_bytes(f1, len(f1));
+                                write_bytes("\n", 1);
+                                return 1;
+                            }
+                            if (nn >= 256) { return ar_fail("OREAR-DRIVER: link set too large"); }
+                            checked_write(sn, 256, nn, len(seen));
+                            checked_write(sl, 256, nn, len(f1));
+                            seen = cat(seen, f1);
+                            nn = nn + 1;
+                        }
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        ai = ai + 1;
+    }
+    print(cat("LINKCHECK-OK members=", orear_itoa(_argc - first)));
+    return 0;
+}
+
+fn ar_list_cmd(path: str) -> int {
+    var m = ar_read_arch(path);
+    if (m.errs > 0) { return 1; }
+    var i = 0;
+    while (i < m.nmem) {
+        var na = checked_read(m.m_na, m.memcap, i);
+        var nb = checked_read(m.m_nb, m.memcap, i);
+        print(slice(m.mblob, na, nb));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ar_extract_cmd(path: str, member: str) -> int {
+    var m = ar_read_arch(path);
+    if (m.errs > 0) { return 1; }
+    var idx = orear_find_mem(m, member, 0, len(member));
+    if (idx < 0) { return ar_fail("OREAR-DRIVER: member not found"); }
+    var hx = orear_member_hex(m, idx);
+    var sz = checked_read(m.m_size, m.memcap, idx);
+    print(cat("MACHO ", orear_itoa(sz)));
+    var i = 0;
+    var n = len(hx);
+    while (i < n) {
+        var e = i + 64;
+        if (e > n) { e = n; }
+        print(slice(hx, i, e));
+        i = e;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var argc = ore_argc();
+    if (argc < 2) {
+        write_bytes("usage: ore_ar_bin create|verify|list|extract ...\n", 46);
+        return 1;
+    }
+    var cmd = ore_arg(1);
+    if (ar_arg_eq(cmd, "create") == 1) {
+        if (argc < 3) { return ar_fail("usage: ore_ar_bin create <name=member>..."); }
+        return ar_create(2, argc);
+    }
+    if (ar_arg_eq(cmd, "verify") == 1) {
+        if (argc != 3) { return ar_fail("usage: ore_ar_bin verify <arch>"); }
+        return ar_verify_cmd(ore_arg(2));
+    }
+    if (ar_arg_eq(cmd, "list") == 1) {
+        if (argc != 3) { return ar_fail("usage: ore_ar_bin list <arch>"); }
+        return ar_list_cmd(ore_arg(2));
+    }
+    if (ar_arg_eq(cmd, "extract") == 1) {
+        if (argc != 4) { return ar_fail("usage: ore_ar_bin extract <arch> <member>"); }
+        return ar_extract_cmd(ore_arg(2), ore_arg(3));
+    }
+    if (ar_arg_eq(cmd, "resolve") == 1) {
+        if (argc != 4) { return ar_fail("usage: ore_ar_bin resolve <arch> <symbol>"); }
+        return ar_resolve_cmd(ore_arg(2), ore_arg(3));
+    }
+    if (ar_arg_eq(cmd, "linkcheck") == 1) {
+        if (argc < 3) { return ar_fail("usage: ore_ar_bin linkcheck <member.proto>..."); }
+        return ar_linkcheck_cmd(2, argc);
+    }
+    return ar_fail("OREAR-DRIVER: unknown command");
+}

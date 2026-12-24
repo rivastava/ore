@@ -1,0 +1,5 @@
+fn main() -> int {
+  var x: int = 9223372036854775809;
+  print(x);
+  return 0;
+}

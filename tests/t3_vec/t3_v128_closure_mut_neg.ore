@@ -1,0 +1,13 @@
+// negative: a moved V128 capture cannot be mutated in the body
+// (the box is an 8-byte place; 16-byte homes are follow-on work).
+// Expected: RC=1 with the mutate diagnostic.
+fn main() -> int {
+    var a = new Arr(4);
+    var v = v128_load_i32(a);
+    var f = fn() -> int captures[v] {
+        v = v128_splat_i32(1);
+        return 0;
+    };
+    print(f());
+    return 0;
+}

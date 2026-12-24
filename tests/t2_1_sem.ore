@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_1_sem.ore — T2.1 semantic-boundary differential corpus.
+//
+// Every value below is pinned ORE semantics; the T2.1 gate runs this
+// program under O0, new-T0 and legacy and requires byte-identical
+// output (any tier divergence is a trust-boundary violation).
+static g : int = 0;
+fn poke() -> bool {
+    g = 1;
+    return true;
+}
+fn idiv(a: int, b: int) -> int {
+    return a / b;
+}
+fn imod(a: int, b: int) -> int {
+    return a % b;
+}
+fn main() -> int {
+    // division/modulo by zero (runtime, not foldable)
+    print(idiv(5, 0));
+    print(imod(5, 0));
+    // INT64_MIN / -1 wraps; % yields 0
+    var m = 0 - 9223372036854775807 - 1;
+    print(idiv(m, -1));
+    print(imod(m, -1));
+    // wrapping add overflow
+    print(9223372036854775807 + 1);
+    // masked shift counts
+    print(1 << 65);
+    print(1 << 64);
+    // narrow top-bit arithmetic stays exact at runtime
+    var u = 100 + 100;
+    print(u);
+    // eager && / || evaluate both operands (side effects observed)
+    g = 0;
+    if (false && poke()) { print(99); }
+    print(g);
+    g = 0;
+    if (true || poke()) { print(99); }
+    print(g);
+    g = 0;
+    var r = true && poke();
+    print(g);
+    if (r) { print(7); } else { print(8); }
+    return 0;
+}

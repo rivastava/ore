@@ -1,0 +1,20 @@
+fn main() -> int {
+    var raw = new Arr(4);
+    var values: Slice<int> = slice_from_ptr(raw, 4);
+    for (var i = 0; i < slice_len(values); i = i + 1) {
+        values[i] = i + 1;
+    }
+    var sum = 0;
+    for (var j = 0; j < slice_len(values); j = j + 1) {
+        sum = sum + values[j];
+    }
+    var nested = 0;
+    for (var a = 0; a < 2; a = a + 1) {
+        for (var b = 0; b < 2; b = b + 1) {
+            nested = nested + 1;
+        }
+    }
+    print(sum);
+    print(nested);
+    return 0;
+}

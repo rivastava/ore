@@ -1,208 +1,105 @@
-# ORE ABI specification
+# ORE on AArch64
 
-This document describes the application binary interface that the ORE
-self-hosted compiler generates and consumes, for both backends:
+The [target description](../stdlib/target_aarch64.ore) defines register
+classes, argument limits, frame layout and immediate ranges. The default
+backend is [backend_reg.ore](../stdlib/backend_reg.ore). The stack backend
+is a comparison path for the subset it implements.
 
-- **reg** — the production register-allocating backend (`stdlib/backend_reg.ore`
-  + `stdlib/regalloc.ore`), used by `tools/ore.sh` and the seed.
-- **stack** — the oracle/reference backend (`stdlib/backend.ore`), used by the
-  differential gates.
+## Values and calls
 
-The ABI is exercised by `tests/cases/` and the differential assembler gate
-(`tests/asm_diff.py` byte-compares every emitted instruction form against the
-host `as`).
+- Machine words and pointers are 64 bits. Booleans use zero and one.
+  Strings are NUL-terminated byte sequences. Use byte buffers for binary data.
+- The compiler distinguishes signed and unsigned integer widths and supports
+  floating-point operations on `f32` and `f64`. The NEON backend implements
+  128-bit vector operations.
+- The internal calling convention provides nine general-purpose argument
+  registers, with additional arguments on the stack. The target description
+  limits internal calls to 64 arguments. This is a compiler convention.
+- For external C calls, the verifier admits at most eight arguments. General
+  arguments use x0–x7 and floating-point arguments use the FP register bank.
+  Integer and pointer results use x0, floating-point results use s0 or d0.
+  Keep the stack pointer aligned to 16 bytes. See the [foreign call
+  fixtures](../tests/ffi/) for the supported layouts and callbacks.
+- A closure carries code and a captured environment. Use the explicit C
+  callback interface for external calls. Internal closure and vector
+  representations are outside the supported C boundary.
 
-## Target
+## Source rules that affect generated code
 
-AArch64 (ARM64) on macOS / Apple Silicon. ORE binaries link against libSystem
-via `ld` and run natively on the host; the same output also assembles into a
-raw image booted under QEMU `virt` (see the freestanding runtime section).
+A `let` binding is immutable. A `var` binding is mutable. A nested scope can
+shadow an outer name. Redeclaration in the same block is an error.
 
-## Primitive representations
+Both operands of `&&` and `||` evaluate eagerly. Check an index in a separate
+`if` before reading a slice. A raw pointer by itself carries no length.
 
-| type  | representation                              |
-|-------|---------------------------------------------|
-| int   | 64-bit signed two's complement, x-register  |
-| float | **not a distinct representation** — see below |
-| bool  | 64-bit value, 0 = false, nonzero = true (normalized to 1 by `cset`) |
-| str   | pointer to NUL-terminated bytes (`\0` guaranteed) |
-| ptr   | 64-bit heap pointer                          |
-| struct | passed/returned as a heap pointer (reference semantics) |
-| enum   | heap object `{tag: int, field0, field1, ...}` |
-| void   | no value                                    |
+Compiler builtins lower directly to IR or runtime operations. Internal
+functions use ORE's calling convention. An external declaration refers to
+a symbol that must be supplied by a linked object or a supported host library.
+The compiler resolves a relative include beside its containing file first,
+then tries the working directory.
 
-Closures (Rust-reference-only; see the Closures section) would be a 16-byte
-heap pair `{fn_ptr, env_ptr}`. They are not reachable from current ORE source.
+## Hosted construction
 
-**Floats are not supported.** The language has a `float` type *name* and a
-`float(x)` spelling, but both are integer-backed: `float(x)` is an identity
-cast (the value stays an `int` in an x-register), and floating-point
-*literals* are rejected by the lexer (`LEX ERROR: float literals are not
-supported`). No d-register is ever emitted by either backend. Any ABI text
-about f64/d0–d15/FP registers refers to the host C ABI that ORE does **not**
-generate.
+[The driver](../tools/ore.sh) builds Mach-O objects and invokes the ORE link
+driver. The link policy checks symbol ownership and verifies the final
+executable. Apple's linker produces the executable against libSystem.
+[Region management](../stdlib/region_host.ore) and
+[file policy](../stdlib/vfs_host_policy.ore) use small platform adapters.
 
-All pointers are 8-byte aligned. Heap allocations come from `malloc` and are
-not collected (ORE has no GC; lifetimes are explicit).
+## Freestanding construction
 
-## Register usage (reg backend)
+The machine description supplies addresses and resources to the image
+builder. [The task runtime](../stdlib/rt.ore) uses architecture leaves in
+[arch_aarch64.s](../stdlib/arch_aarch64.s). The kernel handles exceptions
+and dispatches system calls. A task places the service number in x8 and
+passes arguments in x0–x2. A returning call delivers its result in x0.
+The kernel checks the task's authority and can reschedule it across a trap.
 
-| class       | registers        | role |
-|-------------|------------------|------|
-| argument    | x0–x7            | first 8 arguments (params arrive in x0..x7) |
-| return      | x0               | scalar returns |
-| caller-saved | x9–x15          | scratch; allocatable |
-| callee-saved | x19–x28         | preserved across calls; allocatable (encodings 7..16) |
-| platform    | x16, x17, x29, x30 | IP0/IP1, FP, LR — never allocated to vregs |
-| scratch     | x16, x17, x0, x1 | operand/address scratch in emitted code |
-| frame pointer | x29           | `stp x29, x30, [sp, #-16]!` at entry |
+### Selected architecture leaves
 
-The register allocator allocates **17 GP registers**: x9–x15 (caller-saved)
-and x19–x28 (callee-saved). There is no FP register class.
+Consult [the declarations](../stdlib/arch.ore) and [kernel](../stdlib/kern.ore)
+for the complete interfaces. EL1 operations require a privileged caller.
+Memory-mapped device access also requires the appropriate page attributes.
 
-**Argument limits.** The two call kinds have different register conventions:
-
-- **ORE-to-ORE calls**: the reg backend passes up to **9 arguments in
-  x0–x8**. x8 is not in the allocatable pool (x9–x15, x19–x28), so it is free
-  as the 9th argument register. Calls with more than 9 arguments are rejected
-  by the IR verifier (`call/params > 9 args unsupported (AAPCS64 stack args
-  unimplemented)`).
-- **Extern (C) calls**: AAPCS64 register arguments cover **x0–x7 only** (8
-  arguments). The x8 slot is the AAPCS64 indirect-result location, and stack
-  arguments are unimplemented, so a 9+ argument extern call is rejected by the
-  IR verifier (`extern call/params > 8 args unsupported`) rather than emitted
-  as a non-AAPCS64 call.
-
-## Stack frame layout (reg backend)
-
-```
-       higher addresses
-  +---------------------+
-  | variadic print area  |  [sp, #0..16)  printf stack args
-  | saved callee regs    |  [sp, #16+8*k)      k in encoding order 7..16
-  | spill slots          |  [sp, #16+8*ncallee+8*s)
-  | IR frame slots       |  [sp, #16+8*ncallee+8*nspills+8*s)  mutable vars
-  +---------------------+  <-- sp (16-byte aligned)
-```
-
-- `frame = align16(16 + 8*(ncallee + nspills + nslots))`.
-- Prologue: `stp x29, x30, [sp, #-16]!`; `mov x29, sp`; the frame size is
-  materialized into `x16` and `sub sp, sp, x16`. The size is emitted through a
-  register for **every** frame (there is no 12-bit-immediate cutover), so the
-  same code path handles arbitrarily large frames.
-- Callee-saved registers are saved/restored as **single `str`/`ldr` with
-  immediate offsets** at `[sp, #16+8*k]` — never `stp`/`ldp` pairs, and never
-  the register-offset `[sp, xN]` form. All spill and frame-slot accesses are
-  single str/ldr immediate.
-- Epilogue: restore callee-saved registers, `mov x16, <frame>; add sp, sp,
-  x16`, then `ldp x29, x30, [sp], #16; ret`.
-
-## Stack backend
-
-The stack backend (oracle) uses an always-constant stack and a different
-addressing scheme; it is kept only for differential comparison. Its
-prologue/epilogue pairs (`stp x29, x30`) and its tail-call elimination are not
-part of the reg backend's behavior.
-
-## Calling conventions
-
-- ORE-to-ORE arguments in x0–x8 in order (up to 9). Aggregate (struct/enum)
-  arguments are heap pointers (a single GP register). No floating-point
-  arguments exist.
-- Return: scalar in x0; structs/enums by heap pointer.
-- Tail calls: the **stack** backend compiles `[Call{dst=d}, Ret{val=d}]` at
-  block end to frame restore + `b callee`. The **reg** backend does not
-  implement tail-call elimination — every call is `bl`; tail recursion is
-  bounded by the physical stack.
-- Extern (C) calls follow AAPCS64 for the registers ORE uses: **x0–x7**
-  arguments (8 maximum), x0 return, caller/callee-saved split as above; ORE
-  never passes FP arguments. The 8-argument extern limit is enforced by the
-  IR verifier.
-
-## Strings
-
-- String literals live in `__TEXT,__const` (`LstrN: .asciz "..."`).
-- `str` is the byte pointer; `len` calls `_strlen`, `code(s,i)` is an `ldrb`,
-  `==`/`!=` call `_strcmp` (content equality), and `slice` calls the `_ore_slice`
-  runtime helper (heap-allocated substring). `_ore_cat` concatenates, `_ore_itoa`
-  formats integers.
-
-## Closures (Rust reference only)
-
-Closures are supported by the Rust reference implementation but not by the
-self-hosted ORE frontend, which cannot declare or call them. The reference ABI
-below is retained for the Rust oracle and for future frontend work; it is not
-reachable from current ORE source.
-
-- Closure object: 16 bytes `{fn_ptr, env_ptr}`, allocated with `malloc`.
-- The environment is a heap cell array of captured variables (boxed); nested
-  closures share boxes.
-- Call: `ldr x16, [clos]`; `ldr x17, [clos+8]`; `mov x0, x17` (the env is the
-  hidden first argument); further arguments follow in x1..x7; `blr x16`.
-- Closure functions are named `<owner>__clos<N>` and emitted as normal
-  functions with the env as their first parameter.
-
-## Enums
-
-- Heap object: tag (int) at offset 0, then payload fields at offsets 8.. The
-  object is sized `8 + 8*max_variant_fields`, so all variants of one enum
-  share one object size. `match` compares the tag and loads the fields; a `_`
-  wildcard arm is optional (non-matching tags skip the whole match).
-- Enum names are pre-registered before variant parsing (two-pass, like
-  structs), so enums may reference themselves (`enum Expr { EBin(op, a: Expr,
-  b: Expr) }`).
-
-## Variadic calls (print path)
-
-`print`/`println` lower to a single-conversion `_printf` call. The value is
-stored at `[sp, #0]` before `bl _printf`, because Apple's `printf` reads stack
-arguments from `[sp]`. The conversion format is chosen by the value's static
-type (`%lld` for int, `%s` for str); there is no dynamic format string.
-
-## Runtime entry helpers
-
-`_start` stashes the process argc (x0) and argv (x1) into `_ore_argc_data` /
-`_ore_argv_data` in `__DATA,__data` before calling `_main`. Three helper
-functions are emitted only when referenced, and are callable from ORE as
-`extern fn` declarations:
-
-| ORE extern        | symbol            | returns                              |
-|-------------------|-------------------|--------------------------------------|
-| `ore_argc()`      | `_ore_argc`       | `int` — process argument count      |
-| `ore_arg(i)`      | `_ore_arg`        | `str` — malloc'd copy of argv[i]    |
-| `ore_read_file(p)`| `_ore_read_file`  | `str` — whole file as a string, `""` on failure |
-
-All helpers save `x29/x30` plus the callee-saved registers they use before any
-`bl` (their final `ret` would otherwise use a clobbered LR).
-
-## Program composition
-
-A top-level `#include "path"` line splices the referenced file textually,
-recursively, before lexing. The path resolves relative to the including file's
-directory, then the current directory; circular includes are an error. This is
-how the self-hosting components (`stdlib/front.ore` — lexer, parser, AST, type
-checker, all written in ORE) compose into the driver `stdlib/orec.ore`.
-
-## Freestanding runtime (no host)
-
-When reg-backend output is assembled into a raw image and booted under QEMU
-`virt`, the libc calls the backend emits are satisfied by `tests/ore_rt.s`
-instead of libSystem:
-
-| call | implementation |
-|------|----------------|
-| `_printf` | `%s`, `%lld` (ints only); output via PL011 |
-| `_putchar` | PL011 UART at 0x09000000 (TXFF polling) |
-| `_malloc` | 16-aligned bump allocator from `_heap_cursor` |
-| `_strlen`, `_strcmp`, `_itoa_uart` | bare-metal |
-| `_open/_lseek/_read/_close` | `svc` to the kernel's ramdisk filesystem when running as an EL0 task |
-
-The compiler's own emitted helpers (`_ore_slice`, `_ore_cat`, `_ore_itoa`,
-`_ore_argc`, `_ore_arg`, `_ore_read_file`) are emitted per-program and use the
-same runtime. Under the kernel, the EL0 task boundary adds a context frame and
-TCB per task — layout is documented in `tests/kernel.s`.
-
-## Alignment
-
-- All heap allocations are 8-byte aligned (malloc guarantees >= 16).
-- Frame and `sp` are 16-byte aligned at all call boundaries.
+| ORE signature | asm symbol | priv | args (regs) | ret | clobbers | side effects |
+|---|---|---|---|---|---|---|
+| `arch_svc3(a0,a1,a2,n) -> int` | `_arch_svc3` | EL0 | x0,x1,x2,x3(n→x8) | x0 (kernel-written) | x8 (caller-saved) | traps EL0→EL1; kernel may reschedule the caller |
+| `arch_svc_putchar(c) -> int` | `_arch_svc_putchar` | EL0 | x0 | x0 | — | svc #1 (putchar syscall) |
+| `arch_svc_exit(code)` | `_arch_svc_exit` | EL0 | x0 | noreturn | — | svc #2 (kill task; never returns) |
+| `arch_svc_alloc(size) -> int` | `_arch_svc_alloc` | EL0 | x0 | x0 | — | svc #3 (kernel allocator) |
+| `arch_svc_free(base,size) -> int` | `_arch_svc_free` | EL0 | x0,x1 | x0 | — | svc #4 |
+| `arch_svc_open/lseek/read/close` | `_arch_svc_*` | EL0 | — | — | — | RETIRED aliases (svc #5–#8); the kernel fails them closed |
+| `arch_svc_auth_derive(parent,holder,base,end,rights,canDelegate) -> int` | `_arch_svc_auth_derive` | EL0 | x0–x5 | x0 (new id or -1) | — | svc #9 (authority derivation; kernel validates against AuthorityState) |
+| `arch_svc_auth_revoke(target) -> int` | `_arch_svc_auth_revoke` | EL0 | x0 | x0 | — | svc #10 (revoke authority + descendants) |
+| `arch_svc_auth_destroy(target) -> int` | `_arch_svc_auth_destroy` | EL0 | x0 | x0 | — | svc #11 (destroy authority + descendants) |
+| `arch_svc_auth_state_hash() -> int` | `_arch_svc_auth_state_hash` | EL0 | — | x0 | — | svc #12 (canonical AuthorityState hash low 64 bits) |
+| `arch_svc_dyn_alloc(parent,holder,size,rights,canDelegate) -> int` | `_arch_svc_dyn_alloc` | EL0 | x0–x4 | x0 (id or -1) | — | svc #13 (dynamic-memory authority lifecycle) |
+| `arch_svc_dyn_map(authId,vaddr,size,rights) -> int` | `_arch_svc_dyn_map` | EL0 | x0–x3 | x0 | — | svc #14 (map a dyn authority into the caller's space) |
+| `arch_svc_dyn_free(authId) -> int` | `_arch_svc_dyn_free` | EL0 | x0 | x0 | — | svc #15 (unmap + reclaim + destroy) |
+| `arch_svc_open_auth(path: str, authId) -> int` | `_arch_svc_open_auth` | EL0 | x0,x1 | x0 (fd or wire error) | — | svc #16 (file open under the presented authority) |
+| `arch_svc_mbox_send(target,cmd,arg) -> int` | `_arch_svc_mbox_send` | EL0 | x0,x1,x2 | x0 | — | svc #17 |
+| `arch_svc_mbox_recv() -> int` | `_arch_svc_mbox_recv` | EL0 | — | x0 | — | svc #18 |
+| `arch_svc_lseek_auth(handle,off,whence) -> int` | `_arch_svc_lseek_auth` | EL0 | x0,x1,x2 | x0 | — | svc #19 |
+| `arch_svc_read_auth(handle,buf: str,len) -> int` | `_arch_svc_read_auth` | EL0 | x0,x1,x2 | x0 | — | svc #20 |
+| `arch_svc_read_auth_off(handle,buf: str,off,len) -> int` | `_arch_svc_read_auth_off` | EL0 | x0,x1,x2,x3 | x0 | — | svc #20 with `buf+off` applied by the leaf (exact completion) |
+| `arch_svc_close_auth(handle) -> int` | `_arch_svc_close_auth` | EL0 | x0 | x0 | — | svc #21 |
+| `arch_svc_auth_root(kind) -> int` | `_arch_svc_auth_root` | EL0 | x0 | x0 (id or -1) | — | svc #23 (present a root authority token) |
+| `arch_svc_auth_query(id,sel) -> int` | `_arch_svc_auth_query` | EL0 | x0,x1 | x0 | — | svc #24 |
+| `arch_svc_mmio_load_auth(id,addr) -> int` | `_arch_svc_mmio_load_auth` | EL0 | x0,x1 | x0 | — | svc #25 (authority-checked word load) |
+| `arch_svc_mmio_store_auth(id,addr,val) -> int` | `_arch_svc_mmio_store_auth` | EL0 | x0,x1,x2 | x0 | — | svc #26 (authority-checked word store) |
+| `arch_svc_time() -> int` | `_arch_svc_time` | EL0 | — | x0 | — | svc #27 (raw CNTPCT_EL0 ticks; read-only machine fact) |
+| `arch_svc_time_freq() -> int` | `_arch_svc_time_freq` | EL0 | — | x0 | — | svc #28 (CNTFRQ_EL0 frequency in Hz) |
+| `arch_mmio_read8(addr) -> int` | `_arch_mmio_read8` | EL0/EL1 | x0 | x0 | — | byte load (device or normal memory) |
+| `arch_mmio_write8(addr,v)` | `_arch_mmio_write8` | EL0/EL1 | x0,x1 | — | — | byte store |
+| `arch_mmio_read32(addr) -> int` | `_arch_mmio_read32` | EL0/EL1 | x0 | x0 | — | word load |
+| `arch_mmio_write32(addr,v)` | `_arch_mmio_write32` | EL0/EL1 | x0,x1 | — | — | word store |
+| `arch_read_timer() -> int` | `_arch_read_timer` | EL1 | — | x0 | — | reads CNTPCT_EL0 |
+| `arch_read_timer_freq() -> int` | `_arch_read_timer_freq` | EL1 | — | x0 | — | reads CNTFRQ_EL0 (Hz); SVC 28 source |
+| `arch_set_timer(ticks)` | `_arch_set_timer` | EL1 | x0 | — | x9 (caller-saved) | writes CNTP_TVAL_EL0, CNTP_CTL_EL0 enable |
+| `arch_tlbi_all()` | `_arch_tlbi_all` | EL1 | — | — | x0–x17 | tlbi vmalle1; dsb sy; isb |
+| `arch_set_vbar(addr)` | `_arch_set_vbar` | EL1 | x0 | — | — | writes VBAR_EL1; isb |
+| `arch_pipeline_sync()` | `_arch_pipeline_sync` | EL1 | — | — | — | isb |
+| `arch_data_barrier()` | `_arch_data_barrier` | EL1 | — | — | — | dsb sy |
+| `arch_read_esr() -> int` | `_arch_read_esr` | EL1 | — | x0 | — | reads ESR_EL1 |
+| `arch_read_far() -> int` | `_arch_read_far` | EL1 | — | x0 | — | reads FAR_EL1 |
+| `arch_enter_user(sp,elr,spsr,ttbr0)` | `_arch_enter_user` | EL1 | x0,x1,x2,x3 | noreturn (eret) | — | writes SP_EL0/ELR_EL1/SPSR_EL1/TTBR0_EL1, tlbi+dsb+isb, eret into the user task |

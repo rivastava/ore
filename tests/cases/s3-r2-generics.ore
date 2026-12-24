@@ -1,0 +1,39 @@
+struct Box<T> {
+    value: T,
+}
+
+struct Outer<T> {
+    inner: T,
+}
+
+enum Maybe<T> {
+    Just(v: T),
+    Nothing,
+}
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn read_box<T>(b: Box<T>) -> T {
+    return b.value;
+}
+
+fn choose<T>(x: T, y: T) -> T {
+    return x;
+}
+
+fn main() -> int {
+    print(identity<int>(4));
+    var b = Box<int>(9);
+    print(read_box<int>(b));
+    var nested = Outer<Box<int>>(b);
+    print(read_box<int>(nested.inner));
+    print(choose<int>(3, 8));
+    var m: Maybe<int> = Just(6);
+    match (m) {
+        Just(v) => { print(v); }
+        Nothing => { print(-1); }
+    }
+    return 0;
+}

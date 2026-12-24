@@ -1,0 +1,10 @@
+// field-disjoint: &mut s.f and &mut s.g are disjoint (different field idx) and may coexist
+struct S { f: int, g: int }
+fn main() -> int {
+    var s = S(0, 0);
+    let r1 = &mut s.f;
+    let r2 = &mut s.g;
+    let a = *r1;
+    let b = *r2;
+    return 0;
+}

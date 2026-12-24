@@ -1,0 +1,33 @@
+// r6_n1_missing — missing files are NotFound (never ""); empty files are
+// Ok("") (never "not found"). Same source hosted and freestanding.
+#include "stdlib/textio.ore"
+
+fn main() -> int {
+    var r = vfs_open("tests/r6/no_such_file.xyz", cap_root(2));
+    match (r) {
+        Ok(h) => { print(9100); }
+        Err(e) => {
+            match (e) {
+                NotFound => { print(404); }
+                _ => { print(9101); }
+            }
+        }
+    }
+    var r2 = vfs_read_text("tests/r6/no_such_file.xyz", cap_root(2));
+    match (r2) {
+        Ok(s) => { print(9102); }
+        Err(e2) => {
+            match (e2) {
+                NotFound => { print(405); }
+                _ => { print(9103); }
+            }
+        }
+    }
+    var r3 = vfs_read_text("tests/r6/empty.txt", cap_root(2));
+    match (r3) {
+        Ok(e3) => { print(len(e3)); }
+        Err(e4) => { print(9104); }
+    }
+    print(406);
+    return 0;
+}

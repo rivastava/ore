@@ -1,0 +1,7 @@
+// r6_s2_forge_reject — int cannot become a Handle in safe ORE.
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var h: Handle = 5 as Handle;
+    print(vfs_close(h));
+    return 0;
+}

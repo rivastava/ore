@@ -1,0 +1,146 @@
+// r4_nested.ore -- T1 R4 nested-ownership regression family (QEMU-only).
+// General proof that nested owning values transfer and finalize exactly
+// once across every boundary: scope, pass-by-value, return, move-through
+// -return, reassignment. Two shapes: Solo (String member) and VWrap
+// (Vec<int> member, non-String). Census methodology is strict: no
+// matches in measured scopes (matches live in callees or not at all),
+// no live-value prints (FAIL-only), no copyable nominals on measured
+// paths, every check runs after all values it measures are dead.
+// Each block ends with pass = pass + 1; exact count pinned by t1_r4_gate.
+#include "../../stdlib/string.ore"
+extern fn heap_live_bytes() -> int;
+
+struct Solo {
+    s: String
+}
+
+struct VWrap {
+    v: Vec<int>
+}
+
+fn solo_destroy(x: Solo) -> int {
+    return 0;
+}
+
+fn vwdestroy(x: VWrap) -> int {
+    return 0;
+}
+
+fn solo_len(w: &Solo) -> int {
+    return w.s.buf.len;
+}
+
+fn solo_byte(w: &Solo, i: int) -> int {
+    if (i < 0 || i >= w.s.buf.len) {
+        var z: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var b = bytebuf_word_read(w.s.buf.buf, w.s.buf.len, i >> 3);
+    return (b >> ((i & 7) << 3)) & 255;
+}
+
+fn mk_solo() -> Solo {
+    var s = string_new();
+    string_push_str(&mut s, "hello!");
+    var w = Solo(s);
+    return w;
+}
+
+fn mk_empty_solo() -> Solo {
+    var e = string_new();
+    var w = Solo(e);
+    return w;
+}
+
+fn mk_vw() -> VWrap {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 11);
+    vec_push_int(&mut v, 22);
+    var w = VWrap(v);
+    return w;
+}
+
+// P4 shape: move through return; the source scope exits while the
+// destination survives whole.
+fn mk_solo2() -> Solo {
+    var a = mk_solo();
+    var b = a;
+    return b;
+}
+
+// P1: nested scope-drop balances (callee scope, no explicit destroy).
+fn n1use() -> int {
+    var w = mk_solo();
+    if (solo_len(&w) != 6) { return 1; }
+    if (solo_byte(&w, 0) != 104) { return 1; }
+    return 0;
+}
+
+// P1 non-String: VWrap scope-drop balances (element values are R3's
+// own proof; only length is read here -- borrows form over whole
+// variables, never over fields, so &w.v is inexpressible).
+fn n2use() -> int {
+    var w = mk_vw();
+    if (w.v.len != 2) { return 1; }
+    return 0;
+}
+
+// P6: reassignment frees the previous nested owner exactly once.
+// Self-calibrating (same-context only): freed must equal owned.
+fn n7use(base: int) -> int {
+    var s = mk_solo();
+    var before = heap_live_bytes();
+    var t = mk_empty_solo();
+    var after_t = heap_live_bytes();
+    s = t;
+    var after = heap_live_bytes();
+    if (after_t - after != before - base) { return 1; }
+    return 0;
+}
+
+fn main() -> int {
+    var pass = 0;
+    var l0 = heap_live_bytes();
+    // N1 (P1): Solo scope-drop balances.
+    if (n1use() != 0) { print("FAIL n1"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL n1live"); return 1; }
+    pass = pass + 1;
+    // N2 (P1): VWrap scope-drop balances (non-String shape).
+    if (n2use() != 0) { print("FAIL n2"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL n2live"); return 1; }
+    pass = pass + 1;
+    // N3 (P2): Solo pass-by-value destroy balances.
+    var s3 = mk_solo();
+    solo_destroy(s3);
+    if (heap_live_bytes() != l0) { print("FAIL n3live"); return 1; }
+    pass = pass + 1;
+    // N4 (P2): VWrap pass-by-value destroy balances (non-String).
+    var v4 = mk_vw();
+    vwdestroy(v4);
+    if (heap_live_bytes() != l0) { print("FAIL n4live"); return 1; }
+    pass = pass + 1;
+    // N5 (P3+P5): Solo return-transfer arrives intact, final
+    // destination destroys exactly once.
+    var s5 = mk_solo();
+    if (solo_len(&s5) != 6) { print("FAIL n5len"); return 1; }
+    if (solo_byte(&s5, 5) != 33) { print("FAIL n5val"); return 1; }
+    solo_destroy(s5);
+    if (heap_live_bytes() != l0) { print("FAIL n5live"); return 1; }
+    pass = pass + 1;
+    // N6 (P4): move-through-return survives source scope exit, then
+    // balances exactly once.
+    var s6 = mk_solo2();
+    if (solo_len(&s6) != 6) { print("FAIL n6len"); return 1; }
+    if (solo_byte(&s6, 1) != 101) { print("FAIL n6val"); return 1; }
+    solo_destroy(s6);
+    if (heap_live_bytes() != l0) { print("FAIL n6live"); return 1; }
+    pass = pass + 1;
+    // N7 (P6): Solo reassignment frees the previous nested owner once.
+    if (n7use(l0) != 0) { print("FAIL n7"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL n7live"); return 1; }
+    pass = pass + 1;
+    if (pass != 7) { print("FAIL count"); return 1; }
+    print("R4-NESTED-OK passes=");
+    print(pass);
+    return 0;
+}

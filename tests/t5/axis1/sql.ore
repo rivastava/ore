@@ -1,0 +1,750 @@
+// sql.ore — T5 Axis 1 thin SQL adapter over the T2 store engine.
+//
+// The T2 engine (store.ore) remains the SOLE storage owner: pager, cache,
+// redo WAL, transactions, B-tree, D13-A durability, crash/recovery,
+// integrity_check. This file adds NO storage semantics: it parses a frozen
+// SQL subset, plans point-vs-scan, encodes rows as ints, and threads the
+// existing transaction API. No host DB is linked or called.
+//
+// F1-class boundary (same class as T4 F1/F3), now resolved: the canonical
+// Result owner (stdlib/result.ore, SR5) is shared via idempotent include,
+// so string.ore co-includes with store.ore (see c1 proof).
+// The int engine still works on builtin str via len()/code()/strcmp with
+// manual ASCII validation at the boundary; TEXT literals additionally
+// validate through String (see F2 below).
+//
+// F2 TEXT path (RB4; SR2 real persistence): string.ore IS co-included
+// via the canonical Result owner (see c1 proof). Two channels:
+//   ECHO TEXT 'literal' — String-validation unit (prints the literal).
+//   textkv persisted TEXT — INSERT INTO textkv VALUES (id, 'value')
+//     validates through String, encodes to bytes in the adapter, stores
+//     through the existing T2 B-tree path (length row + byte rows under
+//     partitioned keys, same txn/commit/checkpoint owner), and SELECT
+//     text FROM textkv WHERE id = N decodes + revalidates through String.
+//     Quoted literals travel the quoted channel only; the ASCII skeleton
+//     validator is untouched — every no-quote statement behaves as before.
+//     Malformed UTF-8 is a loud 7, never silent mojibake.
+//
+// Frozen subset (strict uppercase shapes; anything else is a loud error):
+//   INSERT INTO kv VALUES (id, a, b)
+//   SELECT a b FROM kv WHERE id = N        (point plan: btree_find)
+//   SELECT id a b FROM kv WHERE a = N      (scan plan: ascending probe)
+//   UPDATE kv SET a = V WHERE id = N       (read-modify-write upsert)
+//   BEGIN / COMMIT / ROLLBACK              (explicit txn across statements)
+//   INTEGRITY                              (engine integrity_check)
+//   ECHO TEXT 'literal'                    (String-validation unit)
+//   INSERT INTO textkv VALUES (id, 'txt')  (persisted TEXT via T2 B-tree)
+//   SELECT text FROM textkv WHERE id = N   (persisted TEXT decode)
+// Table name must be kv (or textkv for the TEXT shapes). DELETE and all
+// else: loud unsupported (the I3 engine has no delete; the adapter
+// invents none).
+//
+// Row encoding: key = id in [1,999999]; fields a,b in [0,999999];
+// val = a*1000000 + b. Key 0 is the meta row holding maxid. Out-of-range
+// is a loud range error, never silent truncation.
+//
+// Return codes: 0 ok, 1 parse, 2 table, 3 unsupported, 4 range,
+// 50+i storage (engine StoreError mapped), 6 txn, 7 text-validation
+// (quoted literal is malformed UTF-8 per String validation).
+#include "../../../stdlib/store.ore"
+#include "../../../stdlib/string.ore"
+
+struct SqlSess {
+    tx: int,
+    open: int,
+    maxid: int
+}
+
+struct SqlInt {
+    v: int,
+    pos: int,
+    ok: int
+}
+
+fn sql_sess_new() -> SqlSess {
+    return SqlSess(0, 0, 0);
+}
+
+fn sql_sto_code(e: StoreError) -> int {
+    match (e) {
+        TdbIo => { return 50; }
+        TdbNotFound => { return 51; }
+        TdbStale => { return 52; }
+        TdbDenied => { return 53; }
+        TdbNoSlot => { return 54; }
+        TdbBadRange => { return 55; }
+        TdbEof => { return 56; }
+        TdbReadOnly => { return 57; }
+        TdbCorrupt => { return 58; }
+        TdbBadVersion => { return 59; }
+        TdbBadMagic => { return 60; }
+        TdbCacheFull => { return 61; }
+        TdbBusy => { return 62; }
+        TdbBadTx => { return 63; }
+        TdbNoCommit => { return 64; }
+        TdbTooBig => { return 65; }
+        TdbVolatile => { return 66; }
+    }
+    return 67;
+}
+
+// Byte match of kw at q[pos..]; 1 iff equal (caller checks boundary).
+fn sql_kw_at(q: str, pos: int, kw: str) -> int {
+    var n = len(kw);
+    var i = 0;
+    while (i < n) {
+        if (code(q, pos + i) != code(kw, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn sql_is_space(c: int) -> int {
+    if (c == 32) { return 1; }
+    return 0;
+}
+
+fn sql_skip_spaces(q: str, pos: int) -> int {
+    var p = pos;
+    while (code(q, p) == 32) { p = p + 1; }
+    return p;
+}
+
+// Parse unsigned decimal at pos; ok=0 on empty/too-big. Cap 1000000000
+// keeps a*1000000+b inside int64 with margin (parse-time bound, loud).
+fn sql_parse_int(q: str, pos: int) -> SqlInt {
+    var p = pos;
+    var v = 0;
+    var any = 0;
+    while (code(q, p) >= 48) {
+        if (code(q, p) > 57) { break; }
+        v = v * 10 + (code(q, p) - 48);
+        if (v >= 1000000000) { return SqlInt(0, p, 0); }
+        any = 1;
+        p = p + 1;
+    }
+    if (any == 0) { return SqlInt(0, pos, 0); }
+    return SqlInt(v, p, 1);
+}
+
+// ASCII validation boundary: every byte must be printable ASCII, space,
+// parens, comma, equals, or NUL terminator. Anything else (including
+// embedded NUL mid-text, high bytes) is rejected before parsing.
+fn sql_validate(q: str) -> int {
+    var i = 0;
+    while (true) {
+        var c = code(q, i);
+        if (c == 0) { return 1; }
+        if (c == 32) { i = i + 1; continue; }
+        if (c >= 48) {
+            if (c <= 57) { i = i + 1; continue; }
+        }
+        if (c >= 65) {
+            if (c <= 90) { i = i + 1; continue; }
+        }
+        if (c >= 97) {
+            if (c <= 122) { i = i + 1; continue; }
+        }
+        if (c == 40) { i = i + 1; continue; }
+        if (c == 41) { i = i + 1; continue; }
+        if (c == 44) { i = i + 1; continue; }
+        if (c == 61) { i = i + 1; continue; }
+        return 0;
+    }
+    return 0;
+}
+
+fn sql_pack(a: int, b: int) -> int {
+    return a * 1000000 + b;
+}
+
+fn sql_unpack_a(v: int) -> int {
+    return v / 1000000;
+}
+
+fn sql_unpack_b(v: int) -> int {
+    return v - (v / 1000000) * 1000000;
+}
+
+// Load maxid from meta row 0. Missing meta (fresh table) means empty.
+// Any OTHER engine failure propagates loudly: a corrupt/unreadable meta
+// row must never become a silent "empty table" (A1 hostile finding).
+fn sql_load_maxid(db: &mut StoDb) -> SqlInt {
+    var f = sto_btree_find(&mut *db, 0);
+    match (f) {
+        StOk(v) => { return SqlInt(v, 0, 1); }
+        StErr(e) => {
+            match (e) {
+                TdbNotFound => { return SqlInt(0, 0, 1); }
+                _ => { return SqlInt(sql_sto_code(e), 0, 0); }
+            }
+        }
+    }
+    return SqlInt(63, 0, 0);
+}
+
+fn sql_open(db: &mut StoDb, sess: &mut SqlSess) -> int {
+    var o = sto_open(&mut *db);
+    match (o) {
+        StOk(a) => {}
+        StErr(e) => { return sql_sto_code(e); }
+    }
+    var m = sql_load_maxid(&mut *db);
+    if (m.ok == 0) { return m.v; }
+    sess.maxid = m.v;
+    sess.tx = 0;
+    sess.open = 0;
+    return 0;
+}
+
+// Ensure a txn: join explicit one, else begin a private one (caller
+// commits it). Returns txid or negative error.
+fn sql_need_tx(db: &mut StoDb, sess: &mut SqlSess) -> int {
+    if (sess.open == 1) { return sess.tx; }
+    var b = sto_begin(&mut *db);
+    match (b) {
+        StOk(t) => { return t; }
+        StErr(e) => { return 0 - sql_sto_code(e); }
+    }
+    return 0 - 63;
+}
+
+fn sql_finish_auto(db: &mut StoDb, sess: &mut SqlSess, tx: int) -> int {
+    if (sess.open == 1) { return 0; }
+    var cm = sto_commit(&mut *db, tx);
+    match (cm) {
+        StOk(t2) => {}
+        StErr(e) => {
+            sto_abort(&mut *db, tx);
+            return sql_sto_code(e);
+        }
+    }
+    var ck = sto_checkpoint(&mut *db);
+    match (ck) {
+        StOk(x) => {}
+        StErr(e2) => { return sql_sto_code(e2); }
+    }
+    return 0;
+}
+
+fn sql_do_insert(db: &mut StoDb, sess: &mut SqlSess, id: int, a: int, b: int) -> int {
+    if (id < 1) { return 4; }
+    if (id > 999999) { return 4; }
+    if (a < 0) { return 4; }
+    if (a > 999999) { return 4; }
+    if (b < 0) { return 4; }
+    if (b > 999999) { return 4; }
+    var tx = sql_need_tx(&mut *db, &mut *sess);
+    if (tx <= 0) { return 0 - tx; }
+    var ins = sto_btree_insert(&mut *db, tx, id, sql_pack(a, b));
+    match (ins) {
+        StOk(x) => {}
+        StErr(e) => {
+            if (sess.open == 0) { sto_abort(&mut *db, tx); }
+            return sql_sto_code(e);
+        }
+    }
+    if (id > sess.maxid) {
+        var mm = sto_btree_insert(&mut *db, tx, 0, id);
+        match (mm) {
+            StOk(x2) => { sess.maxid = id; }
+            StErr(e2) => {
+                if (sess.open == 0) { sto_abort(&mut *db, tx); }
+                return sql_sto_code(e2);
+            }
+        }
+    }
+    return sql_finish_auto(&mut *db, &mut *sess, tx);
+}
+
+fn sql_do_update(db: &mut StoDb, sess: &mut SqlSess, id: int, na: int) -> int {
+    if (id < 1) { return 4; }
+    if (id > 999999) { return 4; }
+    if (na < 0) { return 4; }
+    if (na > 999999) { return 4; }
+    var tx = sql_need_tx(&mut *db, &mut *sess);
+    if (tx <= 0) { return 0 - tx; }
+    var f = sto_btree_find(&mut *db, id);
+    var oldb = 0;
+    match (f) {
+        StOk(v) => { oldb = sql_unpack_b(v); }
+        StErr(e) => {
+            if (sess.open == 0) { sto_abort(&mut *db, tx); }
+            return sql_sto_code(e);
+        }
+    }
+    var up = sto_btree_insert(&mut *db, tx, id, sql_pack(na, oldb));
+    match (up) {
+        StOk(x) => {}
+        StErr(e2) => {
+            if (sess.open == 0) { sto_abort(&mut *db, tx); }
+            return sql_sto_code(e2);
+        }
+    }
+    return sql_finish_auto(&mut *db, &mut *sess, tx);
+}
+
+// Expect exact keyword then a single space or end/paren boundary.
+fn sql_expect_kw(q: str, pos: int, kw: str) -> int {
+    if (sql_kw_at(q, pos, kw) == 0) { return -1; }
+    var after = pos + len(kw);
+    var c = code(q, after);
+    if (c == 0) { return after; }
+    if (c == 32) { return after; }
+    if (c == 40) { return after; }
+    if (c == 41) { return after; }
+    return -1;
+}
+
+// SR2 persisted TEXT (textkv) over the existing T2 B-tree path.
+//
+// Ownership: String owns text validity (string_from_str on INSERT,
+// string_from_bytebuf on SELECT); storage owns bytes/persistence
+// (sto_btree_insert/find, txn, commit, checkpoint, recovery); the
+// adapter owns ONLY encoding (String -> byte rows) and decoding
+// (byte rows -> String). No third text authority. Bytes remain bytes:
+// page/record payloads are never converted to String internally; the
+// boundary is explicit at these two functions.
+//
+// Key partition: kv uses 0..999999; textkv uses 1000000 + id*64 + slot
+// (slot 0 = length row, slots 1..n = byte rows). No collision by
+// construction. Bounds: id 1..9999, byte length 0..48 (longer is a
+// loud 4, never silent truncation).
+fn sql_text_lenkey(id: int) -> int {
+    return 1000000 + id * 64;
+}
+fn sql_text_chunkkey(id: int, j: int) -> int {
+    return 1000000 + id * 64 + 1 + j;
+}
+
+fn sql_do_text_insert(db: &mut StoDb, sess: &mut SqlSess, id: int, lit: str) -> int {
+    if (id < 1 || id > 9999) { return 4; }
+    var vr = string_from_str(lit);
+    match (vr) {
+        SErr(e) => { return 7; }
+        SOk(s) => {
+            var n = string_len(&s);
+            if (n > 48) { return 4; }
+            var tx = sql_need_tx(&mut *db, &mut *sess);
+            if (tx <= 0) { return 0 - tx; }
+            var li = sto_btree_insert(&mut *db, tx, sql_text_lenkey(id), n);
+            match (li) {
+                StErr(e2) => {
+                    if (sess.open == 0) { sto_abort(&mut *db, tx); }
+                    return sql_sto_code(e2);
+                }
+                StOk(x) => {}
+            }
+            var j = 0;
+            while (j < n) {
+                var b = string_get(&s, j);
+                var ci = sto_btree_insert(&mut *db, tx, sql_text_chunkkey(id, j), b);
+                match (ci) {
+                    StErr(e3) => {
+                        if (sess.open == 0) { sto_abort(&mut *db, tx); }
+                        return sql_sto_code(e3);
+                    }
+                    StOk(x2) => {}
+                }
+                j = j + 1;
+            }
+            return sql_finish_auto(&mut *db, &mut *sess, tx);
+        }
+    }
+    return 7;
+}
+
+fn sql_do_text_select(db: &mut StoDb, sess: &mut SqlSess, id: int) -> int {
+    if (id < 1 || id > 9999) { return 4; }
+    var f = sto_btree_find(&mut *db, sql_text_lenkey(id));
+    var n = 0;
+    var have = 0;
+    match (f) {
+        StErr(e) => {
+            match (e) {
+                TdbNotFound => { return 51; }
+                _ => { return sql_sto_code(e); }
+            }
+        }
+        StOk(v) => { n = v; have = 1; }
+    }
+    if (have == 0) { return 51; }
+    if (n < 0 || n > 48) { return 7; }
+    var nb = bytebuf_new();
+    var j = 0;
+    while (j < n) {
+        var g = sto_btree_find(&mut *db, sql_text_chunkkey(id, j));
+        match (g) {
+            StErr(e2) => {
+                match (e2) {
+                    TdbNotFound => { return 7; }
+                    _ => { return sql_sto_code(e2); }
+                }
+            }
+            StOk(w) => {
+                if (w < 0 || w > 255) { return 7; }
+                if (bytebuf_push(&mut nb, w) != 0) { return 7; }
+            }
+        }
+        j = j + 1;
+    }
+    var vr2 = string_from_bytebuf(&nb);
+    match (vr2) {
+        SErr(e3) => { return 7; }
+        SOk(s2) => {
+            print(3000);
+            print(n);
+            var k = 0;
+            while (k < n) {
+                print(string_get(&s2, k));
+                k = k + 1;
+            }
+            return 0;
+        }
+    }
+    return 7;
+}
+
+// F2 TEXT channel: 1 when the query contains a single-quote. Quoted
+// queries route to the ECHO TEXT shape only (sql_exec_quoted); the ASCII
+// skeleton validator never sees them, so existing pins are untouched.
+fn sql_has_quote(q: str) -> int {
+    var i = 0;
+    while (true) {
+        var c = code(q, i);
+        if (c == 0) { return 0; }
+        if (c == 39) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ECHO TEXT 'literal': the literal content validates through String.
+// SOk prints the validated content (round-trip) and returns 0; SErr is a
+// loud 7. INSERT INTO textkv VALUES (id, 'txt') persists through the T2
+// path (see SR2 above). Any other quoted shape is a parse error (1).
+fn sql_exec_quoted(db: &mut StoDb, sess: &mut SqlSess, q: str, pos: int) -> int {
+    var pe = sql_expect_kw(q, pos, "ECHO");
+    if (pe >= 0) {
+        var pt = sql_expect_kw(q, sql_skip_spaces(q, pe), "TEXT");
+        if (pt < 0) { return 1; }
+        var pq = sql_skip_spaces(q, pt);
+        if (code(q, pq) != 39) { return 1; }
+        var cs = pq + 1;
+        var ce = cs;
+        while (code(q, ce) != 0 && code(q, ce) != 39) { ce = ce + 1; }
+        if (code(q, ce) != 39) { return 1; }
+        if (code(q, sql_skip_spaces(q, ce + 1)) != 0) { return 1; }
+        var lit = slice(q, cs, ce);
+        var vr = string_from_str(lit);
+        match (vr) {
+            SOk(s) => { print(lit); return 0; }
+            SErr(e) => { return 7; }
+        }
+        return 7;
+    }
+    var pi = sql_expect_kw(q, pos, "INSERT");
+    if (pi >= 0) {
+        return sql_exec_text_insert(&mut *db, &mut *sess, q, pi);
+    }
+    return 1;
+}
+
+// INSERT INTO textkv VALUES (id, 'txt'): id is decimal, txt is the raw
+// bytes between the quotes (may contain spaces). Wrong table -> 2;
+// malformed shape -> 1; text policy -> sql_do_text_insert codes.
+fn sql_exec_text_insert(db: &mut StoDb, sess: &mut SqlSess, q: str, pi: int) -> int {
+    var p2 = sql_skip_spaces(q, pi);
+    var p3 = sql_expect_kw(q, p2, "INTO");
+    if (p3 < 0) { return 1; }
+    var p4 = sql_skip_spaces(q, p3);
+    var p5 = sql_expect_kw(q, p4, "textkv");
+    if (p5 < 0) {
+        if (sql_kw_at(q, p4, "textkv") == 1) { return 1; }
+        return 2;
+    }
+    var p6 = sql_skip_spaces(q, p5);
+    var p7 = sql_expect_kw(q, p6, "VALUES");
+    if (p7 < 0) { return 1; }
+    var p8 = sql_skip_spaces(q, p7);
+    if (code(q, p8) != 40) { return 1; }
+    var p9 = sql_skip_spaces(q, p8 + 1);
+    var ri = sql_parse_int(q, p9);
+    if (ri.ok == 0) { return 1; }
+    var p10 = sql_skip_spaces(q, ri.pos);
+    if (code(q, p10) != 44) { return 1; }
+    var pq = sql_skip_spaces(q, p10 + 1);
+    if (code(q, pq) != 39) { return 1; }
+    var cs = pq + 1;
+    var ce = cs;
+    while (code(q, ce) != 0 && code(q, ce) != 39) { ce = ce + 1; }
+    if (code(q, ce) != 39) { return 1; }
+    var p12 = sql_skip_spaces(q, ce + 1);
+    if (code(q, p12) != 41) { return 1; }
+    if (code(q, sql_skip_spaces(q, p12 + 1)) != 0) { return 1; }
+    var lit = slice(q, cs, ce);
+    return sql_do_text_insert(&mut *db, &mut *sess, ri.v, lit);
+}
+
+fn sql_exec(db: &mut StoDb, sess: &mut SqlSess, q: str) -> int {
+    if (sql_has_quote(q) == 1) {
+        return sql_exec_quoted(&mut *db, &mut *sess, q, sql_skip_spaces(q, 0));
+    }
+    if (sql_validate(q) == 0) { return 1; }
+    var pos = sql_skip_spaces(q, 0);
+    // BEGIN / COMMIT / ROLLBACK / INTEGRITY
+    var pb = sql_expect_kw(q, pos, "BEGIN");
+    if (pb >= 0) {
+        if (code(q, sql_skip_spaces(q, pb)) != 0) { return 1; }
+        if (sess.open == 1) { return 6; }
+        var b = sto_begin(&mut *db);
+        match (b) {
+            StOk(t) => { sess.tx = t; sess.open = 1; return 0; }
+            StErr(e) => { return sql_sto_code(e); }
+        }
+        return 63;
+    }
+    var pc = sql_expect_kw(q, pos, "COMMIT");
+    if (pc >= 0) {
+        if (code(q, sql_skip_spaces(q, pc)) != 0) { return 1; }
+        if (sess.open == 0) { return 6; }
+        var cm = sto_commit(&mut *db, sess.tx);
+        match (cm) {
+            StOk(t2) => {}
+            StErr(e2) => {
+                // F12/RA11: a failed explicit COMMIT aborts exactly like the
+                // auto path (sql_finish_auto): the session closes so a retry
+                // COMMIT observes no open txn (6) instead of re-appending
+                // history onto a stale txid. Never silent double-apply.
+                sto_abort(&mut *db, sess.tx);
+                sess.open = 0;
+                sess.tx = 0;
+                return sql_sto_code(e2);
+            }
+        }
+        // Commit ACKed; the txn is closed even if the home-copy below
+        // reports. The session clears so ROLLBACK cannot abort history.
+        sess.open = 0;
+        sess.tx = 0;
+        var ck = sto_checkpoint(&mut *db);
+        match (ck) {
+            StOk(x) => {}
+            StErr(e3) => { return sql_sto_code(e3); }
+        }
+        return 0;
+    }
+    var pr = sql_expect_kw(q, pos, "ROLLBACK");
+    if (pr >= 0) {
+        if (code(q, sql_skip_spaces(q, pr)) != 0) { return 1; }
+        if (sess.open == 0) { return 6; }
+        var ab = sto_abort(&mut *db, sess.tx);
+        match (ab) {
+            StOk(x2) => {}
+            StErr(e4) => { return sql_sto_code(e4); }
+        }
+        sess.open = 0;
+        sess.tx = 0;
+        var m = sql_load_maxid(&mut *db);
+        if (m.ok == 0) { return m.v; }
+        sess.maxid = m.v;
+        return 0;
+    }
+    var pi = sql_expect_kw(q, pos, "INTEGRITY");
+    if (pi >= 0) {
+        if (code(q, sql_skip_spaces(q, pi)) != 0) { return 1; }
+        var ig = sto_integrity(&mut *db);
+        match (ig) {
+            StOk(p) => { print(p); return 0; }
+            StErr(e5) => { return sql_sto_code(e5); }
+        }
+        return 63;
+    }
+    // INSERT INTO kv VALUES (id, a, b)
+    var p1 = sql_expect_kw(q, pos, "INSERT");
+    if (p1 >= 0) {
+        var p2 = sql_skip_spaces(q, p1);
+        var p3 = sql_expect_kw(q, p2, "INTO");
+        if (p3 < 0) { return 1; }
+        var p4 = sql_skip_spaces(q, p3);
+        var p5 = sql_expect_kw(q, p4, "kv");
+        if (p5 < 0) {
+            if (sql_kw_at(q, p4, "kv") == 1) { return 1; }
+            return 2;
+        }
+        var p6 = sql_skip_spaces(q, p5);
+        var p7 = sql_expect_kw(q, p6, "VALUES");
+        if (p7 < 0) { return 1; }
+        var p8 = sql_skip_spaces(q, p7);
+        if (code(q, p8) != 40) { return 1; }
+        var p9 = sql_skip_spaces(q, p8 + 1);
+        var ri = sql_parse_int(q, p9);
+        if (ri.ok == 0) { return 1; }
+        var p10 = sql_skip_spaces(q, ri.pos);
+        if (code(q, p10) != 44) { return 1; }
+        var ra = sql_parse_int(q, sql_skip_spaces(q, p10 + 1));
+        if (ra.ok == 0) { return 1; }
+        var p11 = sql_skip_spaces(q, ra.pos);
+        if (code(q, p11) != 44) { return 1; }
+        var rb = sql_parse_int(q, sql_skip_spaces(q, p11 + 1));
+        if (rb.ok == 0) { return 1; }
+        var p12 = sql_skip_spaces(q, rb.pos);
+        if (code(q, p12) != 41) { return 1; }
+        if (code(q, sql_skip_spaces(q, p12 + 1)) != 0) { return 1; }
+        return sql_do_insert(&mut *db, &mut *sess, ri.v, ra.v, rb.v);
+    }
+    // SELECT a b FROM kv WHERE id = N   (point plan)
+    // SELECT id a b FROM kv WHERE a = N (scan plan)
+    // SELECT text FROM textkv WHERE id = N (persisted TEXT decode)
+    var ps = sql_expect_kw(q, pos, "SELECT");
+    if (ps >= 0) {
+        var txsel = sql_exec_text_select(&mut *db, &mut *sess, q, ps);
+        if (txsel >= 0) { return txsel; }
+        return sql_do_select(&mut *db, &mut *sess, q, ps);
+    }
+    // UPDATE kv SET a = V WHERE id = N
+    var pu = sql_expect_kw(q, pos, "UPDATE");
+    if (pu >= 0) {
+        var q2 = sql_skip_spaces(q, pu);
+        var q3 = sql_expect_kw(q, q2, "kv");
+        if (q3 < 0) {
+            if (sql_kw_at(q, q2, "kv") == 1) { return 1; }
+            return 2;
+        }
+        var q4 = sql_skip_spaces(q, q3);
+        var q5 = sql_expect_kw(q, q4, "SET");
+        if (q5 < 0) { return 1; }
+        var q6 = sql_skip_spaces(q, q5);
+        if (sql_kw_at(q, q6, "a") == 0) { return 1; }
+        var q7 = sql_skip_spaces(q, q6 + 1);
+        if (code(q, q7) != 61) { return 1; }
+        var rv = sql_parse_int(q, sql_skip_spaces(q, q7 + 1));
+        if (rv.ok == 0) { return 1; }
+        var q8 = sql_skip_spaces(q, rv.pos);
+        var q9 = sql_expect_kw(q, q8, "WHERE");
+        if (q9 < 0) { return 1; }
+        var q10 = sql_skip_spaces(q, q9);
+        if (sql_kw_at(q, q10, "id") == 0) { return 1; }
+        var q11 = sql_skip_spaces(q, q10 + 2);
+        if (code(q, q11) != 61) { return 1; }
+        var rn = sql_parse_int(q, sql_skip_spaces(q, q11 + 1));
+        if (rn.ok == 0) { return 1; }
+        if (code(q, sql_skip_spaces(q, rn.pos)) != 0) { return 1; }
+        return sql_do_update(&mut *db, &mut *sess, rn.v, rv.v);
+    }
+    // DELETE is parsed (honest surface) but loudly unsupported: the I3
+    // engine has no delete, and the adapter invents no storage semantics.
+    var pd = sql_expect_kw(q, pos, "DELETE");
+    if (pd >= 0) { return 3; }
+    return 3;
+}
+
+// SELECT text FROM textkv WHERE id = N: -1 when not the text shape
+// (caller falls through to the kv planner); otherwise the text-select
+// result code. Wrong table -> 2; malformed shape -> 1.
+fn sql_exec_text_select(db: &mut StoDb, sess: &mut SqlSess, q: str, ps: int) -> int {
+    var p = sql_skip_spaces(q, ps);
+    if (sql_kw_at(q, p, "text") == 0) { return -1; }
+    if (code(q, p + 4) != 32) { return -1; }
+    var p2 = sql_skip_spaces(q, p + 4);
+    var p3 = sql_expect_kw(q, p2, "FROM");
+    if (p3 < 0) { return -1; }
+    var p4 = sql_skip_spaces(q, p3);
+    var p5 = sql_expect_kw(q, p4, "textkv");
+    if (p5 < 0) {
+        if (sql_kw_at(q, p4, "textkv") == 1) { return 1; }
+        return -1;
+    }
+    var p6 = sql_skip_spaces(q, p5);
+    var p7 = sql_expect_kw(q, p6, "WHERE");
+    if (p7 < 0) { return 1; }
+    var p8 = sql_skip_spaces(q, p7);
+    if (sql_kw_at(q, p8, "id") == 0) { return 1; }
+    var p9 = sql_skip_spaces(q, p8 + 2);
+    if (code(q, p9) != 61) { return 1; }
+    var rn = sql_parse_int(q, sql_skip_spaces(q, p9 + 1));
+    if (rn.ok == 0) { return 1; }
+    if (code(q, sql_skip_spaces(q, rn.pos)) != 0) { return 1; }
+    return sql_do_text_select(&mut *db, &mut *sess, rn.v);
+}
+
+// SELECT planner: column list chooses the plan. "a b ... WHERE id" is the
+// point plan (primary B-tree); "id a b ... WHERE a" is the scan plan.
+// Any other column/where shape is a loud parse error (no silent fallback).
+fn sql_do_select(db: &mut StoDb, sess: &mut SqlSess, q: str, ps: int) -> int {
+    var p = sql_skip_spaces(q, ps);
+    // point shape: a b FROM kv WHERE id = N
+    if (sql_kw_at(q, p, "a b") == 1) {
+        var p2 = sql_skip_spaces(q, p + 3);
+        var p3 = sql_expect_kw(q, p2, "FROM");
+        if (p3 < 0) { return 1; }
+        var p4 = sql_skip_spaces(q, p3);
+        var p5 = sql_expect_kw(q, p4, "kv");
+        if (p5 < 0) {
+            if (sql_kw_at(q, p4, "kv") == 1) { return 1; }
+            return 2;
+        }
+        var p6 = sql_skip_spaces(q, p5);
+        var p7 = sql_expect_kw(q, p6, "WHERE");
+        if (p7 < 0) { return 1; }
+        var p8 = sql_skip_spaces(q, p7);
+        if (sql_kw_at(q, p8, "id") == 0) { return 1; }
+        var p9 = sql_skip_spaces(q, p8 + 2);
+        if (code(q, p9) != 61) { return 1; }
+        var rn = sql_parse_int(q, sql_skip_spaces(q, p9 + 1));
+        if (rn.ok == 0) { return 1; }
+        if (code(q, sql_skip_spaces(q, rn.pos)) != 0) { return 1; }
+        print(1000);
+        var f = sto_btree_find(&mut *db, rn.v);
+        match (f) {
+            StOk(v) => { print(sql_unpack_a(v)); print(sql_unpack_b(v)); return 0; }
+            StErr(e) => { return sql_sto_code(e); }
+        }
+        return 63;
+    }
+    // scan shape: id a b FROM kv WHERE a = N (ascending id probe)
+    if (sql_kw_at(q, p, "id a b") == 1) {
+        var s2 = sql_skip_spaces(q, p + 6);
+        var s3 = sql_expect_kw(q, s2, "FROM");
+        if (s3 < 0) { return 1; }
+        var s4 = sql_skip_spaces(q, s3);
+        var s5 = sql_expect_kw(q, s4, "kv");
+        if (s5 < 0) {
+            if (sql_kw_at(q, s4, "kv") == 1) { return 1; }
+            return 2;
+        }
+        var s6 = sql_skip_spaces(q, s5);
+        var s7 = sql_expect_kw(q, s6, "WHERE");
+        if (s7 < 0) { return 1; }
+        var s8 = sql_skip_spaces(q, s7);
+        if (sql_kw_at(q, s8, "a") == 0) { return 1; }
+        var s9 = sql_skip_spaces(q, s8 + 1);
+        if (code(q, s9) != 61) { return 1; }
+        var sn = sql_parse_int(q, sql_skip_spaces(q, s9 + 1));
+        if (sn.ok == 0) { return 1; }
+        if (code(q, sql_skip_spaces(q, sn.pos)) != 0) { return 1; }
+        print(2000);
+        var hits = 0;
+        var id = 1;
+        while (id <= sess.maxid) {
+            var g = sto_btree_find(&mut *db, id);
+            match (g) {
+                StOk(w) => {
+                    if (sql_unpack_a(w) == sn.v) {
+                        print(id);
+                        print(sql_unpack_a(w));
+                        print(sql_unpack_b(w));
+                        hits = hits + 1;
+                    }
+                }
+                // A failed row read aborts the scan loudly (A2 hostile
+                // finding): a torn/corrupt row is never silently skipped
+                // behind a partial success.
+                StErr(e2) => { return sql_sto_code(e2); }
+            }
+            id = id + 1;
+        }
+        print(hits);
+        return 0;
+    }
+    return 1;
+}

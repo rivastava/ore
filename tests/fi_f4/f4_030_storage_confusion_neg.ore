@@ -1,0 +1,19 @@
+// f4_030_storage_confusion_neg: FI-REQ-030 negative — generic storage
+// preserves nominal identity. A value stored through Box<S0> inside
+// store<S0> comes out as S0; binding it as S1 must be rejected.
+// Must fail to compile.
+struct Box<T> {
+    value: T,
+}
+struct S0 { v: int }
+struct S1 { v: int }
+fn store<T>(x: T) -> T {
+    var b = Box<T>(x);
+    return b.value;
+}
+fn main() -> int {
+    var s = store<S0>(S0(1));
+    var t: S1 = s;
+    print(t.v);
+    return 0;
+}

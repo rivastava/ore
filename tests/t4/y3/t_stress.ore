@@ -1,0 +1,188 @@
+// Y3 STRESS §47 (mock-clock deterministic): 20 timer suspend/resume
+// cycles, 10 channel full/empty churns, 5 cancel/wake races, duplicate
+// wakes (task + queue dedupe counted), scope teardown with 2 Pending
+// children, queue bound fill, retire-all. Measures are informational;
+// structural facts (edge-sum 0, queue 0, all retired, no leak) are gates.
+#include "../../../stdlib/exec.ore"
+struct St {
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var ra = task_spawn<St>(sid, St(0));
+                    var rb = task_spawn<St>(sid, St(0));
+                    match (ra) {
+                        SyncOk(ta) => {
+                            match (rb) {
+                                SyncOk(tb) => {
+                                    var ida = ta.id;
+                                    var idb = tb.id;
+                                    var cycles = 0;
+                                    var i = 0;
+                                    while (i < 20) {
+                                        var p0 = exec_poll(sid, ida);
+                                        match (p0) {
+                                            SyncOk(v) => {
+                                                if (v != 1) { print(900); return 1; }
+                                            }
+                                            SyncErr(e) => { print(901); return 1; }
+                                        }
+                                        var rr = async_sleep_register(ida, 100, 1);
+                                        match (rr) {
+                                            SyncOk(v) => {}
+                                            SyncErr(e) => { print(902); return 1; }
+                                        }
+                                        var ra2 = async_mock_advance(100);
+                                        match (ra2) {
+                                            SyncOk(v) => {}
+                                            SyncErr(e) => { print(903); return 1; }
+                                        }
+                                        var rp = exec_poll(sid, ida);
+                                        match (rp) {
+                                            SyncOk(v) => {
+                                                if (v != 1) { print(904); return 1; }
+                                            }
+                                            SyncErr(e) => { print(905); return 1; }
+                                        }
+                                        var ry = task_note_yield(ida, 0, 0);
+                                        match (ry) {
+                                            SyncOk(v) => {}
+                                            SyncErr(e) => { print(906); return 1; }
+                                        }
+                                        cycles = cycles + 1;
+                                        i = i + 1;
+                                    }
+                                    print(cycles);
+                                    var churns = 0;
+                                    var j = 0;
+                                    print(showi(exec_poll(sid, idb)));
+                                    while (j < 10) {
+                                        var s1 = async_chan_send(idb, &ch, j);
+                                        match (s1) {
+                                            SyncOk(v) => {}
+                                            SyncErr(e) => { print(905); return 1; }
+                                        }
+                                        var g1 = async_chan_recv(idb, &ch);
+                                        match (g1) {
+                                            SyncOk(v) => {}
+                                            SyncErr(e) => { print(906); return 1; }
+                                        }
+                                        churns = churns + 1;
+                                        j = j + 1;
+                                    }
+                                    print(churns);
+                                    var races = 0;
+                                    var k = 0;
+                                    var rsb = scope_try_new();
+                                    match (rsb) {
+                                        SyncOk(sb) => {
+                                            var sid2 = sb.id;
+                                            while (k < 5) {
+                                        var rrk = task_spawn<St>(sid2, St(0));
+                                        match (rrk) {
+                                            SyncOk(tk) => {
+                                                var idk = tk.id;
+                                                var pk = exec_poll(sid2, idk);
+                                                match (pk) {
+                                                    SyncOk(v) => {
+                                                        if (v != 1) { print(907); return 1; }
+                                                    }
+                                                    SyncErr(e) => { print(908); return 1; }
+                                                }
+                                                var q1 = async_sleep_register(idk, 200, 1);
+                                                match (q1) {
+                                                    SyncOk(v) => {}
+                                                    SyncErr(e) => { print(909); return 1; }
+                                                }
+                                                var q2 = task_cancel(idk);
+                                                match (q2) {
+                                                    SyncOk(v) => {}
+                                                    SyncErr(e) => { print(910); return 1; }
+                                                }
+                                                var q3 = async_mock_advance(200);
+                                                match (q3) {
+                                                    SyncOk(v) => {}
+                                                    SyncErr(e) => { print(911); return 1; }
+                                                }
+                                                var q4 = exec_poll(sid2, idk);
+                                                match (q4) {
+                                                    SyncOk(v) => {
+                                                        if (v != 1) { print(912); return 1; }
+                                                    }
+                                                    SyncErr(e) => { print(913); return 1; }
+                                                }
+                                                var q5 = task_note_done(idk, 2);
+                                                match (q5) {
+                                                    SyncOk(v) => {}
+                                                    SyncErr(e) => { print(914); return 1; }
+                                                }
+                                                var q6 = task_join<St>(&tk);
+                                                match (q6) {
+                                                    SyncOk(v) => {
+                                                        if (v != 2) { print(915); return 1; }
+                                                    }
+                                                    SyncErr(e) => { print(916); return 1; }
+                                                }
+                                            }
+                                            SyncErr(e) => { print(917); return 1; }
+                                        }
+                                        races = races + 1;
+                                        k = k + 1;
+                                    }
+                                        }
+                                        SyncErr(e) => { print(921); return 1; }
+                                    }
+                                    print(races);
+                                    print(showi(exec_ready_push(ida)));
+                                    print(showi(exec_ready_push(ida)));
+                                    print(exec_wake_dup());
+                                    print(exec_ready_pop());
+                                    print(exec_queue_len());
+                                    var w1 = task_wake(ida);
+                                    match (w1) {
+                                        SyncOk(v) => { print(918); return 1; }
+                                        SyncErr(e) => { print(task_err_code(e)); }
+                                    }
+                                    print(showi(exec_poll(sid, ida)));
+                                    print(showi(task_note_done(ida, 0)));
+                                    print(showi(exec_local_retire(ida)));
+                                    print(showi(exec_local_retire(ida)));
+                                    print(task_at(4, ida - 1) + task_at(6, ida - 1));
+                                    print(exec_polls());
+                                    print(showi(task_note_done(idb, 0)));
+                                    var jb = task_join<St>(&tb);
+                                    match (jb) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(919); return 1; }
+                                    }
+                                    var ja = task_join<St>(&ta);
+                                    match (ja) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(916); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(917); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(918); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(919); return 1; }
+            }
+        }
+        SyncErr(e) => { print(920); return 1; }
+    }
+    return 0;
+}

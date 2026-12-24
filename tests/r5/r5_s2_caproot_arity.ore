@@ -1,0 +1,6 @@
+// R5: cap_root takes exactly one int (kind).
+fn main() -> int {
+    var c: Cap = cap_root();
+    print(cap_valid(c));
+    return 0;
+}

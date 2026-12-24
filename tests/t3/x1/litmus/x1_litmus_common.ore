@@ -1,0 +1,53 @@
+// T3 X1 litmus common harness. Shared state lives in statics because atomic
+// operations require real storage (a place); round handshakes are explicit
+// acquire/release spins so the harness has no sleeps, no randomness and no
+// retry-until-interesting behavior. The printed census is the E-layer
+// evidence; it is never the whole proof (A-D carry the semantics).
+
+extern fn litmus_putc(c: int);
+extern fn litmus_entry_addr() -> int;
+extern fn litmus_cpu_on(target: int, entry: int, ctx: int) -> int;
+
+fn putc(c: int) { litmus_putc(c); }
+
+fn print_int(v: int) {
+    if (v < 0) { putc(45); v = 0 - v; }
+    if (v == 0) { putc(48); return; }
+    var buf = new Arr(24);
+    var i = 24;
+    var x = v;
+    while (x > 0) {
+        i = i - 1;
+        buf[i] = x % 10 + 48;
+        x = x / 10;
+    }
+    while (i < 24) {
+        putc(buf[i]);
+        i = i + 1;
+    }
+}
+
+// census line: ok/bad
+fn print_census(ok: int, bad: int) {
+    print_int(ok);
+    putc(47);
+    print_int(bad);
+    putc(10);
+}
+
+fn start_cpu1() -> int {
+    let e = litmus_entry_addr();
+    return litmus_cpu_on(1, e, 0);
+}
+
+static GO: Atomic<int>;
+static DONE: Atomic<int>;
+
+fn hs_go(r: int) { atomic_store(GO, r, Release); }
+fn hs_wait_go(r: int) {
+    while (atomic_load(GO, Acquire) != r) { }
+}
+fn hs_done(r: int) { atomic_store(DONE, r, Release); }
+fn hs_wait_done(r: int) {
+    while (atomic_load(DONE, Acquire) != r) { }
+}

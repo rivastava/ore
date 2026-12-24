@@ -1,0 +1,4 @@
+// M11.1 rejection: unary `&` is only supported on statics. Taking the
+// address of a frame local would let a stack address escape the frame
+// (unsound), so &x on a local must fail the build.
+fn main() -> int { var x = 1; var p = &x; return 0; }

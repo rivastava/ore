@@ -1,0 +1,15 @@
+// FI-REQ-027/032: closure call arguments bind in source order (body + type).
+// Regression: the literal-param list arrives reversed from the front; the
+// helper body binding double-reversed it, so a 2-arg closure returning a0
+// printed a1 (and 63-arg printed a62). Mixed-type closures were additionally
+// rejected at the call site against the reversed type vector.
+// Expected output: 1 7 9 (RC=0).
+fn main() -> int {
+    var f = fn(a0: int, a1: int) -> int captures[] { return a0; };
+    print(f(1, 9));
+    var g = fn(a: int, b: str) -> int captures[] { return a; };
+    print(g(7, "hi"));
+    var h = fn(a: str, b: int) -> int captures[] { return b; };
+    print(h("yo", 9));
+    return 0;
+}

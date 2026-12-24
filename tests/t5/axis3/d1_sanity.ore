@@ -1,0 +1,100 @@
+// d1_sanity: 3-chain A->B->C over T3 tasks + T4 poll + channel handoff.
+// Node tasks spawn only after dag_enter admits them; a premature entry
+// probe pins the guard (ablation A flips it). B also takes a mock timer
+// wait (genuine Pending -> wake -> resume inside the DAG flow).
+#include "dag.ore"
+struct Nd {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var g = dag_new();
+    print(dag_add(&mut g, 0));
+    print(dag_add(&mut g, 1));
+    print(dag_add(&mut g, 3));
+    // guard probe: node 1 before node 0 is done -> PREMATURE (2)
+    print(dag_enter(&mut g, 1));
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 2);
+            match (rc) {
+                SyncOk(ch) => {
+                    var ra = task_spawn<Nd>(sid, Nd(0));
+                    match (ra) {
+                        SyncOk(ta) => {
+                            var ida = ta.id;
+                            print(showi(exec_poll(sid, ida)));
+                            print(dag_enter(&mut g, 0));
+                            print(showi(async_chan_send(ida, &ch, 100)));
+                            print(dag_complete(&mut g, 0, 100));
+                            print(showi(task_note_done(ida, 0)));
+                            var rb = task_spawn<Nd>(sid, Nd(1));
+                            match (rb) {
+                                SyncOk(tb) => {
+                                    var idb = tb.id;
+                                    print(showi(exec_poll(sid, idb)));
+                                    print(showi(async_sleep_register(idb, 500, 1)));
+                                    print(showi(async_mock_advance(500)));
+                                    print(showi(exec_poll(sid, idb)));
+                                    print(showi(async_chan_recv(idb, &ch)));
+                                    print(dag_enter(&mut g, 1));
+                                    print(showi(async_chan_send(idb, &ch, 200)));
+                                    print(dag_complete(&mut g, 1, 200));
+                                    print(showi(task_note_done(idb, 0)));
+                                    var rc2 = task_spawn<Nd>(sid, Nd(2));
+                                    match (rc2) {
+                                        SyncOk(tc) => {
+                                            var idc = tc.id;
+                                            print(showi(exec_poll(sid, idc)));
+                                            print(showi(async_chan_recv(idc, &ch)));
+                                            print(dag_enter(&mut g, 2));
+                                            print(dag_complete(&mut g, 2, 300));
+                                            print(showi(task_note_done(idc, 0)));
+                                            print(dag_take(&mut g, 0));
+                                            print(dag_take(&mut g, 1));
+                                            print(dag_take(&mut g, 2));
+                                            print(dag_terminal(&g));
+                                            var ja = task_join<Nd>(&ta);
+                                            match (ja) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(900); return 1; }
+                                            }
+                                            var jb = task_join<Nd>(&tb);
+                                            match (jb) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(901); return 1; }
+                                            }
+                                            var jc = task_join<Nd>(&tc);
+                                            match (jc) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(902); return 1; }
+                                            }
+                                            var rf = scope_finish(&s);
+                                            match (rf) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(903); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(904); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(905); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(906); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(907); return 1; }
+            }
+        }
+        SyncErr(e) => { print(908); return 1; }
+    }
+    return 0;
+}

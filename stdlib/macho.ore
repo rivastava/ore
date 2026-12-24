@@ -1,0 +1,813 @@
+// macho.ore — ORE-owned Mach-O MH_OBJECT (arm64) writer.
+//
+// Owns every semantic decision in a relocatable object file: section layout,
+// symbol classification (local/defined-global/undefined), relocation records,
+// table ordering, and all offsets/sizes. The byte serialization below is the
+// production realization of those decisions; host `as`/`otool` are
+// differential oracles only, never consulted in production.
+//
+// Supported section set (frozen B4 §2.1/§2.5 boundary for T4.1):
+//   sect 1: __TEXT,__text (4-byte words, pure instructions)
+//   sect 2: __DATA,__data (bytes)
+// Supported relocation families (frozen: exactly what ORE's hosted backend
+// emits; anything else fails closed as unsupported, never silently folded):
+//   UNSIGNED  (type 0): .quad <sym> absolute 8-byte (len 8, pcrel 0)
+//   BRANCH26  (type 2): b/bl to another section or undefined (len 4, pcrel 1)
+//   PAGE21    (type 3): adrp to another section or undefined (len 4, pcrel 1)
+//   PAGEOFF12 (type 4): add/ldr/str @PAGEOFF paired with adrp (len 4, pcrel 0)
+// Same-section local branches resolve at assembly time (no record), matching
+// the host assembler. adr to another section, SUBTRACTOR/ADDEND/GOT/TLVP,
+// and b.cond/cbz/cbnz to cross-section symbols are UNSUPPORTED (loud
+// reject); the assembler object mode must not construct them.
+//
+// ORE && / || are eager: every multi-condition guard uses nested control flow.
+//
+// Output protocol (stdout, consumed by tools/macho_pack.py, mechanical only):
+//   MACHO <total-bytes>
+//   <hex bytes, lowercase, 64 per line>
+//   MACHOSYM <count>
+//   symbol <name> <local|extdef|undef> <sect> <value>
+// Unsupported input or violated invariant: diagnostic on stderr, nonzero exit,
+// and NO output bytes (fail closed, never a truncated object).
+
+#include "array.ore"
+
+extern fn write_bytes(s: str, n: int) -> int;
+
+struct Macho {
+    tw: ptr,     // text words (little-endian words, section-relative)
+    ntw: int,
+    twcap: int,
+    db: ptr,     // data bytes
+    ndb: int,
+    dbcap: int,
+    text_align: int,  // log2, max requested (default 2)
+    data_align: int,  // log2, max requested (default 0)
+    nmhead: ptr<NameChunk>,  // per-symbol name chunks in builder order
+    nmtail: ptr<NameChunk>,  // append tail for O(1) insert
+    sy_na: ptr,
+    sy_nb: ptr,
+    sy_kind: ptr,  // 0 local, 1 extdef, 2 undef
+    sy_sect: ptr,  // 0 undef, 1 text, 2 data
+    sy_val: ptr,   // section offset (undef: 0)
+    nsyms: int,
+    symcap: int,
+    rl_sect: ptr,
+    rl_off: ptr,
+    rl_sym: ptr,   // builder-order symbol index (remapped at emit)
+    rl_type: ptr,
+    rl_pcrel: ptr,
+    rl_len: ptr,   // 4 or 8
+    nrl: int,
+    rlcap: int,
+    errs: int,
+    fin_idx: ptr, // builder->final symbol order (built once by ensure)
+    fin_inv: ptr, // final->builder inverse (built once by ensure)
+    fin_done: int,
+}
+
+fn macho_new() -> Macho {
+    var m = Macho(new Arr(64), 0, 64, new Arr(64), 0, 64, 2, 0, null, null,
+        new Arr(16), new Arr(16), new Arr(16), new Arr(16), new Arr(16), 0, 16,
+        new Arr(16), new Arr(16), new Arr(16), new Arr(16), new Arr(16), new Arr(16), 0, 16, 0,
+        new Arr(1), new Arr(1), 0);
+    return m;
+}
+
+fn mdiag(m: Macho, msg: str) {
+    m.errs = m.errs + 1;
+    write_bytes("MACHO-REJECT ", 13);
+    write_bytes(msg, len(msg));
+    write_bytes("\n", 1);
+}
+
+fn mgrow_words(m: Macho) {
+    var nc = m.twcap * 2;
+    var nd = new Arr(nc);
+    var i = 0;
+    while (i < m.ntw) { nd[i] = checked_read(m.tw, m.twcap, i); i = i + 1; }
+    m.tw = nd;
+    m.twcap = nc;
+}
+
+fn mgrow_bytes(m: Macho) {
+    var nc = m.dbcap * 2;
+    if (nc < 64) { nc = 64; }
+    var nd = new Arr(nc);
+    var i = 0;
+    while (i < m.ndb) { nd[i] = checked_read(m.db, m.dbcap, i); i = i + 1; }
+    m.db = nd;
+    m.dbcap = nc;
+}
+
+fn mgrow_syms(m: Macho) {
+    var nc = m.symcap * 2;
+    var a1 = new Arr(nc); var a2 = new Arr(nc); var a3 = new Arr(nc);
+    var a4 = new Arr(nc); var a5 = new Arr(nc);
+    var i = 0;
+    while (i < m.nsyms) {
+        a1[i] = checked_read(m.sy_na, m.symcap, i);
+        a2[i] = checked_read(m.sy_nb, m.symcap, i);
+        a3[i] = checked_read(m.sy_kind, m.symcap, i);
+        a4[i] = checked_read(m.sy_sect, m.symcap, i);
+        a5[i] = checked_read(m.sy_val, m.symcap, i);
+        i = i + 1;
+    }
+    m.sy_na = a1; m.sy_nb = a2; m.sy_kind = a3; m.sy_sect = a4; m.sy_val = a5;
+    m.symcap = nc;
+}
+
+fn mgrow_rl(m: Macho) {
+    var nc = m.rlcap * 2;
+    var a1 = new Arr(nc); var a2 = new Arr(nc); var a3 = new Arr(nc);
+    var a4 = new Arr(nc); var a5 = new Arr(nc); var a6 = new Arr(nc);
+    var i = 0;
+    while (i < m.nrl) {
+        a1[i] = checked_read(m.rl_sect, m.rlcap, i);
+        a2[i] = checked_read(m.rl_off, m.rlcap, i);
+        a3[i] = checked_read(m.rl_sym, m.rlcap, i);
+        a4[i] = checked_read(m.rl_type, m.rlcap, i);
+        a5[i] = checked_read(m.rl_pcrel, m.rlcap, i);
+        a6[i] = checked_read(m.rl_len, m.rlcap, i);
+        i = i + 1;
+    }
+    m.rl_sect = a1; m.rl_off = a2; m.rl_sym = a3;
+    m.rl_type = a4; m.rl_pcrel = a5; m.rl_len = a6;
+    m.rlcap = nc;
+}
+
+// Relocation type constants (Mach-O ARM64_RELOC_* numeric values,
+// verified against host-as oracle output in T4.1a).
+fn macho_r_unsigned() -> int { return 0; }
+fn macho_r_branch26() -> int { return 2; }
+fn macho_r_page21() -> int { return 3; }
+fn macho_r_pageoff12() -> int { return 4; }
+
+// Section ids (frozen T4.1 set).
+fn macho_sect_text() -> int { return 1; }
+fn macho_sect_data() -> int { return 2; }
+
+// Symbol kinds.
+fn macho_sym_local() -> int { return 0; }
+fn macho_sym_extdef() -> int { return 1; }
+fn macho_sym_undef() -> int { return 2; }
+
+struct NameChunk {
+    text: str,
+    next: ptr<NameChunk>,
+}
+// Per-symbol names live in one chunk each (O(len) copy at define time,
+// zero retained temporaries); lookup walks builder order. This replaces
+// the old single-blob design, whose per-byte cat was O(n^2) time and
+// retained garbage (jetsam-scale on seed.s).
+fn names_add(m: Macho, part: str) {
+    var node = NameChunk(part, null);
+    if (m.nmtail == null) {
+        m.nmhead = node;
+    } else {
+        m.nmtail.next = node;
+    }
+    m.nmtail = node;
+}
+fn names_at(m: Macho, idx: int) -> str {
+    var cur = m.nmhead;
+    var i = 0;
+    while (cur != null) {
+        if (i == idx) { return cur.text; }
+        cur = cur.next;
+        i = i + 1;
+    }
+    mdiag(m, "name index out of range");
+    return "";
+}
+
+
+fn macho_itoa(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    var buf = "00000000000000000000";
+    var i = 20;
+    while (x > 0) {
+        i = i - 1;
+        var d = x % 10;
+        buf = cat(slice(buf, 0, i), cat(slice("0123456789", d, d + 1), slice(buf, i + 1, 20)));
+        x = x / 10;
+    }
+    var out = slice(buf, i, 20);
+    if (neg == 1) { out = cat("-", out); }
+    return out;
+}
+
+// Builder-order symbol lookup by name span; -1 when absent.
+fn macho_find(m: Macho, s: str, na: int, nb: int) -> int {
+    var cur = m.nmhead;
+    var i = 0;
+    while (cur != null) {
+        if (i >= m.nsyms) { mdiag(m, "name table overrun"); return 0 - 1; }
+        var st = cur.text;
+        if (len(st) == nb - na) {
+            var k = 0;
+            var same = 1;
+            while (k < len(st)) {
+                if (code(st, k) != code(s, na + k)) { same = 0; break; }
+                k = k + 1;
+            }
+            if (same == 1) { return i; }
+        }
+        cur = cur.next;
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn macho_text_word(m: Macho, w: int) {
+    if (m.ntw >= m.twcap) { mgrow_words(m); }
+    checked_write(m.tw, m.twcap, m.ntw, w);
+    m.ntw = m.ntw + 1;
+}
+
+// Pad text with NOP (0xD503201F) to 2^log2 alignment.
+fn macho_text_align(m: Macho, log2: int) {
+    if (log2 < 0) { mdiag(m, "negative text alignment"); return; }
+    if (log2 > 12) { mdiag(m, "text alignment exceeds 2^12"); return; }
+    if (log2 > m.text_align) { m.text_align = log2; }
+    var amt = 1 << log2;
+    var cur = m.ntw * 4;
+    while (cur % amt != 0) {
+        macho_text_word(m, 0xD503201F);
+        cur = cur + 4;
+    }
+}
+
+fn macho_data_byte(m: Macho, b: int) {
+    if (m.ndb >= m.dbcap) { mgrow_bytes(m); }
+    checked_write(m.db, m.dbcap, m.ndb, b & 0xFF);
+    m.ndb = m.ndb + 1;
+}
+
+fn macho_data_align(m: Macho, log2: int) {
+    if (log2 < 0) { mdiag(m, "negative data alignment"); return; }
+    if (log2 > 12) { mdiag(m, "data alignment exceeds 2^12"); return; }
+    if (log2 > m.data_align) { m.data_align = log2; }
+    var amt = 1 << log2;
+    while (m.ndb % amt != 0) { macho_data_byte(m, 0); }
+}
+
+fn macho_data_quad(m: Macho, v: int) {
+    macho_data_align(m, 3);
+    var b = 0;
+    while (b < 8) {
+        macho_data_byte(m, (v >> (b * 8)) & 0xFF);
+        b = b + 1;
+    }
+}
+
+// Define or declare a symbol. kind: 0 local, 1 extdef, 2 undef.
+// Returns the builder-order index, or -1 after diagnosing.
+fn macho_sym(m: Macho, s: str, na: int, nb: int, kind: int, sect: int, val: int) -> int {
+    if (kind < 0) { mdiag(m, "bad symbol kind"); return 0 - 1; }
+    if (kind > 2) { mdiag(m, "bad symbol kind"); return 0 - 1; }
+    if (kind == 2) {
+        if (sect != 0) { mdiag(m, "undefined symbol must have sect 0"); return 0 - 1; }
+        if (val != 0) { mdiag(m, "undefined symbol must have value 0"); return 0 - 1; }
+    } else {
+        if (sect != 1) {
+            if (sect != 2) { mdiag(m, "defined symbol needs sect 1 or 2"); return 0 - 1; }
+        }
+        if (val < 0) { mdiag(m, "negative symbol value"); return 0 - 1; }
+    }
+    var e = macho_find(m, s, na, nb);
+    if (e >= 0) {
+        // Duplicate definition is a hard error; duplicate undef decl merges.
+        var ek = checked_read(m.sy_kind, m.symcap, e);
+        if (kind == 2) {
+            if (ek == 2) { return e; }
+            mdiag(m, "duplicate symbol definition");
+            return 0 - 1;
+        }
+        mdiag(m, "duplicate symbol definition");
+        return 0 - 1;
+    }
+    if (m.nsyms >= m.symcap) { mgrow_syms(m); }
+    names_add(m, slice(s, na, nb));
+    checked_write(m.sy_na, m.symcap, m.nsyms, 0);
+    checked_write(m.sy_nb, m.symcap, m.nsyms, nb - na);
+    checked_write(m.sy_kind, m.symcap, m.nsyms, kind);
+    checked_write(m.sy_sect, m.symcap, m.nsyms, sect);
+    checked_write(m.sy_val, m.symcap, m.nsyms, val);
+    m.nsyms = m.nsyms + 1;
+    return m.nsyms - 1;
+}
+
+// Record a relocation. sym is a builder-order index. Type must be one of
+// the four frozen families; SUBTRACTOR/ADDEND/GOT/TLVP are unsupported.
+fn macho_reloc(m: Macho, sect: int, off: int, sym: int, rtype: int, pcrel: int, rlen: int) {
+    if (sect != 1) {
+        if (sect != 2) { mdiag(m, "reloc needs sect 1 or 2"); return; }
+    }
+    if (off < 0) { mdiag(m, "negative reloc offset"); return; }
+    if (sym < 0) { mdiag(m, "negative reloc symbol"); return; }
+    if (sym >= m.nsyms) { mdiag(m, "reloc symbol out of range"); return; }
+    if (rtype != 0) {
+        if (rtype != 2) {
+            if (rtype != 3) {
+                if (rtype != 4) { mdiag(m, "unsupported relocation family"); return; }
+            }
+        }
+    }
+    if (pcrel != 0) {
+        if (pcrel != 1) { mdiag(m, "pcrel must be 0 or 1"); return; }
+    }
+    if (rlen != 4) {
+        if (rlen != 8) { mdiag(m, "reloc length must be 4 or 8"); return; }
+    }
+    if (rtype == 0) {
+        if (rlen != 8) { mdiag(m, "UNSIGNED reloc must be length 8"); return; }
+        if (pcrel != 0) { mdiag(m, "UNSIGNED reloc must not be pcrel"); return; }
+    } else {
+        if (rlen != 4) { mdiag(m, "PCREl-family reloc must be length 4"); return; }
+        if (rtype == 2) {
+            if (pcrel != 1) { mdiag(m, "BRANCH26 reloc must be pcrel"); return; }
+        }
+        if (rtype == 3) {
+            if (pcrel != 1) { mdiag(m, "PAGE21 reloc must be pcrel"); return; }
+        }
+        if (rtype == 4) {
+            if (pcrel != 0) { mdiag(m, "PAGEOFF12 reloc must not be pcrel"); return; }
+        }
+    }
+    if (m.nrl >= m.rlcap) { mgrow_rl(m); }
+    checked_write(m.rl_sect, m.rlcap, m.nrl, sect);
+    checked_write(m.rl_off, m.rlcap, m.nrl, off);
+    checked_write(m.rl_sym, m.rlcap, m.nrl, sym);
+    checked_write(m.rl_type, m.rlcap, m.nrl, rtype);
+    checked_write(m.rl_pcrel, m.rlcap, m.nrl, pcrel);
+    checked_write(m.rl_len, m.rlcap, m.nrl, rlen);
+    m.nrl = m.nrl + 1;
+}
+
+// ---- layout queries (pure; the unit tests pin these) ----
+
+fn macho_text_size(m: Macho) -> int { return m.ntw * 4; }
+fn macho_data_size(m: Macho) -> int { return m.ndb; }
+
+// Effective text size: padded up to the data alignment so the __DATA
+// section (file bytes and section address) satisfies its alignment.
+// The linker rejects misaligned pointers (observed: `pointer not aligned`).
+fn macho_text_eff(m: Macho) -> int {
+    var ts = macho_text_size(m);
+    if (m.data_align == 0) { return ts; }
+    var amt = 1 << m.data_align;
+    var rem = ts - (ts / amt) * amt;
+    if (rem != 0) { return ts + (amt - rem); }
+    return ts;
+}
+
+fn macho_nsects(m: Macho) -> int {
+    if (m.ndb > 0) { return 2; }
+    return 1;
+}
+
+fn macho_sizeofcmds(m: Macho) -> int {
+    var n = macho_nsects(m);
+    return 72 + 80 * n + 24 + 80;
+}
+
+fn macho_fileoff_text(m: Macho) -> int { return 32 + macho_sizeofcmds(m); }
+
+// Final-order symbol index: locals, then extdef, then undef; stable within
+// class by builder order. Built once per link (O(n)); every use below is an
+// O(1) array read with a -1 fallback for out-of-range input, identical in
+// mapping to the retired per-query scan.
+fn macho_ensure_fin(m: Macho) {
+    if (m.fin_done == 1) { return; }
+    var n = m.nsyms;
+    var c0 = 0;
+    var c1 = 0;
+    var c2 = 0;
+    var i = 0;
+    while (i < n) {
+        var k = checked_read(m.sy_kind, m.symcap, i);
+        if (k == 0) { c0 = c0 + 1; } else {
+            if (k == 1) { c1 = c1 + 1; } else { c2 = c2 + 1; }
+        }
+        i = i + 1;
+    }
+    var fin = new Arr(n + 1);
+    var inv = new Arr(n + 1);
+    var s0 = 0;
+    var s1 = c0;
+    var s2 = c0 + c1;
+    var b = 0;
+    while (b < n) {
+        var kb = checked_read(m.sy_kind, m.symcap, b);
+        if (kb == 0) {
+            checked_write(fin, n + 1, b, s0);
+            checked_write(inv, n + 1, s0, b);
+            s0 = s0 + 1;
+        } else {
+            if (kb == 1) {
+                checked_write(fin, n + 1, b, s1);
+                checked_write(inv, n + 1, s1, b);
+                s1 = s1 + 1;
+            } else {
+                checked_write(fin, n + 1, b, s2);
+                checked_write(inv, n + 1, s2, b);
+                s2 = s2 + 1;
+            }
+        }
+        b = b + 1;
+    }
+    m.fin_idx = fin;
+    m.fin_inv = inv;
+    m.fin_done = 1;
+}
+
+// Final-order symbol index: locals, then extdef, then undef; stable within
+// class by builder order. O(1) via the precomputed table (-1 when the
+// builder index is unknown). Single query point: the writer unit test
+// pins the mapping here (final-foo/final-bar), and internal loops read
+// the tables directly.
+fn macho_final_index(m: Macho, b: int) -> int {
+    if (b < 0) { return 0 - 1; }
+    if (b >= m.nsyms) { return 0 - 1; }
+    macho_ensure_fin(m);
+    return checked_read(m.fin_idx, m.nsyms + 1, b);
+}
+
+fn macho_count_kind(m: Macho, kind: int) -> int {
+    var c = 0;
+    var i = 0;
+    while (i < m.nsyms) {
+        if (checked_read(m.sy_kind, m.symcap, i) == kind) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn macho_symoff(m: Macho) -> int {
+    var off = macho_fileoff_text(m) + macho_text_eff(m) + macho_data_size(m);
+    // relocs: 8 bytes each, text section's then data section's.
+    off = off + m.nrl * 8;
+    return off;
+}
+
+fn macho_stroff(m: Macho) -> int {
+    return macho_symoff(m) + m.nsyms * 16;
+}
+
+fn macho_strsize(m: Macho) -> int {
+    // leading NUL + each name + NUL.
+    macho_ensure_fin(m);
+    var n = 1;
+    var i = 0;
+    while (i < m.nsyms) {
+        // final order via the precomputed inverse map (O(1) each).
+        var b = checked_read(m.fin_inv, m.nsyms + 1, i);
+        var aa = checked_read(m.sy_na, m.symcap, b);
+        var ab = checked_read(m.sy_nb, m.symcap, b);
+        n = n + (ab - aa) + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---- byte emission ----
+
+fn mhexdig(d: int) -> str {
+    return slice("0123456789abcdef", d, d + 1);
+}
+
+fn mpush_byte(m: Macho, buf: str, v: int) -> str {
+    var b = v & 0xFF;
+    return cat(buf, cat(mhexdig(b / 16), mhexdig(b % 16)));
+}
+
+// Emit path: ORE strings are immutable and arrays hold ints, so the
+// serializer threads the hex buffer as a plain str return value.
+// Hex output buffer: the whole Mach-O hex used to be one cat-built string
+// (O(n^2) time and retained garbage on the never-freeing bump heap:
+// ~4GB for a 12k-line input). Chunks now stream through a 64-char line
+// buffer, preserving the exact historical line layout with O(1) extra
+// memory. The MACHO total is known analytically up front
+// (symoff + nsyms*16 + strsize); the packer re-verifies the count.
+struct HexBuf {
+    line: str,
+    total: int
+}
+fn mout(cur: HexBuf, s: str) -> HexBuf {
+    cur.line = cat(cur.line, s);
+    while (len(cur.line) >= 64) {
+        print(slice(cur.line, 0, 64));
+        cur.line = slice(cur.line, 64, len(cur.line));
+    }
+    cur.total = cur.total + len(s);
+    return cur;
+}
+
+fn mout32(cur: HexBuf, v: int) -> HexBuf {
+    var b = 0;
+    while (b < 4) {
+        var x = (v >> (b * 8)) & 0xFF;
+        cur = mout(cur, cat(mhexdig(x / 16), mhexdig(x % 16)));
+        b = b + 1;
+    }
+    return cur;
+}
+
+fn mout64(cur: HexBuf, v: int) -> HexBuf {
+    var b = 0;
+    while (b < 8) {
+        var x = (v >> (b * 8)) & 0xFF;
+        cur = mout(cur, cat(mhexdig(x / 16), mhexdig(x % 16)));
+        b = b + 1;
+    }
+    return cur;
+}
+
+fn hex_flush(h: HexBuf) {
+    if (len(h.line) > 0) { print(h.line); }
+}
+
+fn mout16(cur: HexBuf, v: int) -> HexBuf {
+    var b = 0;
+    while (b < 2) {
+        var x = (v >> (b * 8)) & 0xFF;
+        cur = mout(cur, cat(mhexdig(x / 16), mhexdig(x % 16)));
+        b = b + 1;
+    }
+    return cur;
+}
+
+fn mout_str16(cur: HexBuf, s: str) -> HexBuf {
+    var i = 0;
+    while (i < 16) {
+        var c = 0;
+        if (i < len(s)) { c = code(s, i); }
+        cur = mout(cur, cat(mhexdig(c / 16), mhexdig(c % 16)));
+        i = i + 1;
+    }
+    return cur;
+}
+
+// Serialize the full MH_OBJECT image as lowercase hex. Returns "" after
+// diagnosing when any invariant is violated (fail closed: no partial object).
+fn macho_serialize(m: Macho) -> HexBuf {
+    macho_ensure_fin(m);
+    // Validate: defined values in range; reloc offsets in range; every
+    // non-local defined symbol referenced or not, values must fit.
+    var ts = macho_text_size(m);
+    var ds = macho_data_size(m);
+    var tseff = macho_text_eff(m);
+    var dspad = tseff - ts;
+    var i = 0;
+    while (i < m.nsyms) {
+        var k = checked_read(m.sy_kind, m.symcap, i);
+        var se = checked_read(m.sy_sect, m.symcap, i);
+        var v = checked_read(m.sy_val, m.symcap, i);
+        if (k != 2) {
+            if (se == 1) {
+                if (v > ts) { mdiag(m, "text symbol value out of range"); return HexBuf("", 0); }
+            } else {
+                if (v > ds) { mdiag(m, "data symbol value out of range"); return HexBuf("", 0); }
+            }
+        }
+        i = i + 1;
+    }
+    var r = 0;
+    while (r < m.nrl) {
+        var rs = checked_read(m.rl_sect, m.rlcap, r);
+        var ro = checked_read(m.rl_off, m.rlcap, r);
+        var rl = checked_read(m.rl_len, m.rlcap, r);
+        if (rs == 1) {
+            if (ro + rl > ts) { mdiag(m, "text reloc out of range"); return HexBuf("", 0); }
+        } else {
+            if (ro + rl > ds) { mdiag(m, "data reloc out of range"); return HexBuf("", 0); }
+        }
+        r = r + 1;
+    }
+    var n = macho_nsects(m);
+    var scmds = macho_sizeofcmds(m);
+    var fot = macho_fileoff_text(m);
+    var fod = fot + tseff;
+    var nloc = macho_count_kind(m, 0);
+    var next = macho_count_kind(m, 1);
+    var nund = macho_count_kind(m, 2);
+    var symoff = macho_symoff(m);
+    var stroff = macho_stroff(m);
+    var strsize = macho_strsize(m);
+    // Count relocs per section (text records first, then data).
+    var nrt = 0;
+    var nrd = 0;
+    r = 0;
+    while (r < m.nrl) {
+        if (checked_read(m.rl_sect, m.rlcap, r) == 1) { nrt = nrt + 1; } else { nrd = nrd + 1; }
+        r = r + 1;
+    }
+    var hex = HexBuf("", 0);
+    var htotal = symoff + m.nsyms * 16 + strsize;
+    if (htotal == 0) { return hex; }
+    print(cat("MACHO ", macho_itoa(htotal)));
+    // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds,
+    // sizeofcmds, flags, reserved.
+    hex = mout32(hex, 0xFEEDFACF);
+    hex = mout32(hex, 0x0100000C);
+    hex = mout32(hex, 0);
+    hex = mout32(hex, 1);
+    hex = mout32(hex, 3);
+    hex = mout32(hex, scmds);
+    hex = mout32(hex, 0);
+    hex = mout32(hex, 0);
+    // LC_SEGMENT_64: cmd, cmdsize, segname(16 zero), vmaddr, vmsize,
+    // fileoff, filesize, maxprot, initprot, nsects, flags.
+    hex = mout32(hex, 0x19);
+    hex = mout32(hex, 72 + 80 * n);
+    hex = mout_str16(hex, "");
+    hex = mout64(hex, 0);
+    hex = mout64(hex, tseff + ds);
+    hex = mout64(hex, fot);
+    hex = mout64(hex, tseff + ds);
+    hex = mout32(hex, 7);
+    hex = mout32(hex, 7);
+    hex = mout32(hex, n);
+    hex = mout32(hex, 0);
+    // section_64 text: names, addr, size, offset, align, reloff, nreloc,
+    // flags, res1/2/3.
+    hex = mout_str16(hex, "__text");
+    hex = mout_str16(hex, "__TEXT");
+    hex = mout64(hex, 0);
+    hex = mout64(hex, tseff);
+    hex = mout32(hex, fot);
+    hex = mout32(hex, m.text_align);
+    // reloc block starts right after data bytes; text records first.
+    var text_reloff = fod + ds;
+    hex = mout32(hex, text_reloff);
+    hex = mout32(hex, nrt);
+    hex = mout32(hex, 0x80000400);
+    hex = mout32(hex, 0);
+    hex = mout32(hex, 0);
+    hex = mout32(hex, 0);
+    if (n == 2) {
+        hex = mout_str16(hex, "__data");
+        hex = mout_str16(hex, "__DATA");
+        hex = mout64(hex, tseff);
+        hex = mout64(hex, ds);
+        hex = mout32(hex, fod);
+        hex = mout32(hex, m.data_align);
+        hex = mout32(hex, fod + ds + nrt * 8);
+        hex = mout32(hex, nrd);
+        hex = mout32(hex, 0);
+        hex = mout32(hex, 0);
+        hex = mout32(hex, 0);
+        hex = mout32(hex, 0);
+    }
+    // LC_SYMTAB.
+    hex = mout32(hex, 0x2);
+    hex = mout32(hex, 24);
+    hex = mout32(hex, symoff);
+    hex = mout32(hex, m.nsyms);
+    hex = mout32(hex, stroff);
+    hex = mout32(hex, strsize);
+    // LC_DYSYMTAB: partitions + 12 zero table pairs.
+    hex = mout32(hex, 0xB);
+    hex = mout32(hex, 80);
+    hex = mout32(hex, 0);
+    hex = mout32(hex, nloc);
+    hex = mout32(hex, nloc);
+    hex = mout32(hex, next);
+    hex = mout32(hex, nloc + next);
+    hex = mout32(hex, nund);
+    // 6 table pairs (toc, modtab, extref, indirect, extrel, locrel),
+    // all zero: no tables in a plain MH_OBJECT. 2 + 6 + 12 = 20 words.
+    var z = 0;
+    while (z < 6) {
+        hex = mout32(hex, 0);
+        hex = mout32(hex, 0);
+        z = z + 1;
+    }
+    // Section bytes: text words LE, then data bytes.
+    var t = 0;
+    while (t < m.ntw) {
+        var w = checked_read(m.tw, m.twcap, t);
+        var b = 0;
+        while (b < 4) {
+            var x = (w >> (b * 8)) & 0xFF;
+            hex = mout(hex, cat(mhexdig(x / 16), mhexdig(x % 16)));
+            b = b + 1;
+        }
+        t = t + 1;
+    }
+    var pz = 0;
+    while (pz < dspad) {
+        hex = mout(hex, "00");
+        pz = pz + 1;
+    }
+    var d = 0;
+    while (d < m.ndb) {
+        var y = checked_read(m.db, m.dbcap, d) & 0xFF;
+        hex = mout(hex, cat(mhexdig(y / 16), mhexdig(y % 16)));
+        d = d + 1;
+    }
+    // Reloc records: text section's first (in record order), then data's.
+    // r_word = sym[0:24] pcrel[24] len[25:26] ext[27] type[28:32];
+    // len field is log2(size): 2 for 4 bytes, 3 for 8 bytes.
+    var pass = 1;
+    while (pass <= 2) {
+        r = 0;
+        while (r < m.nrl) {
+            if (checked_read(m.rl_sect, m.rlcap, r) == pass) {
+                var ro2 = checked_read(m.rl_off, m.rlcap, r);
+                var rsyraw = checked_read(m.rl_sym, m.rlcap, r);
+                var rsy = 0 - 1;
+                if (rsyraw >= 0) {
+                    if (rsyraw < m.nsyms) {
+                        rsy = checked_read(m.fin_idx, m.nsyms + 1, rsyraw);
+                    }
+                }
+                var rty = checked_read(m.rl_type, m.rlcap, r);
+                var rpc = checked_read(m.rl_pcrel, m.rlcap, r);
+                var rln = checked_read(m.rl_len, m.rlcap, r);
+                var lfield = 2;
+                if (rln == 8) { lfield = 3; }
+                hex = mout32(hex, ro2);
+                var word = (rsy & 0xFFFFFF) | (rpc << 24) | (lfield << 25) | (1 << 27) | (rty << 28);
+                hex = mout32(hex, word);
+            }
+            r = r + 1;
+        }
+        pass = pass + 1;
+    }
+    // nlist_64 in final order: strx, n_type, n_sect, n_desc, n_value.
+    // String offsets computed with the same order.
+    var fi = 0;
+    var stroff_cur = 1;
+    while (fi < m.nsyms) {
+        var bi = checked_read(m.fin_inv, m.nsyms + 1, fi);
+                var ba = checked_read(m.sy_na, m.symcap, bi);
+                var bb = checked_read(m.sy_nb, m.symcap, bi);
+                var bk = checked_read(m.sy_kind, m.symcap, bi);
+                var bs = checked_read(m.sy_sect, m.symcap, bi);
+                var bv = checked_read(m.sy_val, m.symcap, bi);
+                // n_value is section address + offset (the linker checks
+                // membership in the designated section): text base is 0,
+                // data base is the text size.
+                if (bk != 2) {
+                    if (bs == 2) { bv = bv + tseff; }
+                }
+                hex = mout32(hex, stroff_cur);
+                var nt = 0x0E;
+                if (bk == 1) { nt = 0x0F; } else {
+                    if (bk == 2) { nt = 0x01; }
+                }
+                hex = mout(hex, cat(mhexdig(nt / 16), mhexdig(nt % 16)));
+                hex = mout(hex, cat(mhexdig(bs / 16), mhexdig(bs % 16)));
+                hex = mout16(hex, 0);
+                hex = mout64(hex, bv);
+                stroff_cur = stroff_cur + (bb - ba) + 1;
+        fi = fi + 1;
+    }
+    // String table: NUL + names in final order.
+    hex = mout(hex, "00");
+    fi = 0;
+    while (fi < m.nsyms) {
+        var bj = checked_read(m.fin_inv, m.nsyms + 1, fi);
+                var st = names_at(m, bj);
+                var cc = 0;
+                while (cc < len(st)) {
+                    var chv = code(st, cc);
+                    hex = mout(hex, cat(mhexdig(chv / 16), mhexdig(chv % 16)));
+                    cc = cc + 1;
+                }
+                hex = mout(hex, "00");
+        fi = fi + 1;
+    }
+    return hex;
+}
+
+// Emit the MACHO protocol (hex + symbol ledger). Returns 0 on success,
+// 1 after diagnosing (no partial object is printed).
+fn macho_emit(m: Macho) -> int {
+    macho_ensure_fin(m);
+    var hex = macho_serialize(m);
+    if (m.errs > 0) { return 1; }
+    if (hex.total == 0) { return 1; }
+    hex_flush(hex);
+    print(cat("MACHOSYM ", macho_itoa(m.nsyms)));
+    var fi = 0;
+    while (fi < m.nsyms) {
+        var bj = checked_read(m.fin_inv, m.nsyms + 1, fi);
+                var bk = checked_read(m.sy_kind, m.symcap, bj);
+                var bs = checked_read(m.sy_sect, m.symcap, bj);
+                var bv = checked_read(m.sy_val, m.symcap, bj);
+                var nm = names_at(m, bj);
+                var ks = "local";
+                if (bk == 1) { ks = "extdef"; } else {
+                    if (bk == 2) { ks = "undef"; }
+                }
+                print(cat("symbol ", cat(nm, cat(" ", cat(ks, cat(" ", cat(macho_itoa(bs), cat(" ", macho_itoa(bv)))))))));
+        fi = fi + 1;
+    }
+    return 0;
+}

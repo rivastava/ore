@@ -1,0 +1,6 @@
+// M11.1.5 rejection: unary minus on a non-int constant must not silently
+// coerce. `static x : int = -null;` would currently reduce to -0 == 0 (null
+// is not an int constant), creating invalid typed state. The initializer
+// kind check rejects it loudly.
+static x : int = -null;
+fn main() -> int { return 0; }

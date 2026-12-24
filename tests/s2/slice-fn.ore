@@ -1,0 +1,14 @@
+// slice-fn: slice passed to fn
+fn foo(s: Slice<int>) -> int {
+    return s[0];
+}
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    p[0] = 7;
+    p[1] = 8;
+    p[2] = 9;
+    let s: Slice<int> = slice_from_ptr(p, 3);
+    let v = foo(s);
+    print(v);
+    return 0;
+}

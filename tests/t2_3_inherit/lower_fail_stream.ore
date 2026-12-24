@@ -1,0 +1,8 @@
+// F-205 regression: LOWER-FAIL diagnostics must go to stderr, never stdout.
+struct Foo { foo_x: int }
+enum E { Foo, Bar }
+fn main() -> int {
+    var s = Foo(7);
+    print(s.foo_x);
+    return 0;
+}

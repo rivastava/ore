@@ -1,0 +1,50 @@
+// T3 X1 litmus L3 — CAS ownership (exactly-once state transition).
+// Both CPUs attempt one claim per round on the X1 state cell; exactly one
+// must win. Forbidden: zero or two winners in a round. The winner releases
+// before the next round; the round handshakes are acquire/release.
+#include "x1_litmus_common.ore"
+#include "../x1_cell.ore"
+
+static CLAIM1: int;
+static RELEASED: Atomic<int>;
+
+fn main() -> int {
+    // keep CPU1's entry alive: the compiler drops unreferenced functions
+    let keep_secondary = x1_secondary;
+    let r0 = start_cpu1();
+    if (r0 != 0) { putc(69); putc(10); return 1; }
+    var ok = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 64) {
+        hs_go(i + 1);
+        let c0 = x1_cell_claim();
+        hs_wait_done(i + 1);
+        let total = c0 + CLAIM1;
+        if (total == 1) { ok = ok + 1; } else { bad = bad + 1; }
+        if (c0 == 1) {
+            x1_cell_release();
+            atomic_store(RELEASED, i + 1, Release);
+        }
+        while (atomic_load(RELEASED, Acquire) != i + 1) { }
+        i = i + 1;
+    }
+    putc(76); putc(51); putc(58); putc(32);
+    print_census(ok, bad);
+    return 0;
+}
+
+fn x1_secondary() {
+    var i = 0;
+    while (i < 64) {
+        hs_wait_go(i + 1);
+        let c1 = x1_cell_claim();
+        CLAIM1 = c1;
+        hs_done(i + 1);
+        if (c1 == 1) {
+            x1_cell_release();
+            atomic_store(RELEASED, i + 1, Release);
+        }
+        i = i + 1;
+    }
+}

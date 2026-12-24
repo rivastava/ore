@@ -1,0 +1,6 @@
+// cap-missing: volatile without cap/unsafe
+fn main() -> int {
+    let v = volatile_load(0x09000000, 0x09000000);
+    print(v);
+    return 0;
+}

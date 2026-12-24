@@ -1,0 +1,13 @@
+enum Result {
+    Ok(v: int),
+    Err(e: int),
+}
+
+fn bad() -> int {
+    var v = Ok(1)?;
+    return v;
+}
+
+fn main() -> int {
+    return bad();
+}

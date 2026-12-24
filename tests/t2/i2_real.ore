@@ -1,0 +1,104 @@
+// i2_real.ore — T2 I2 real monotonic clock under the deadline policy.
+// Directional checks only (values differ by machine and run): reads are
+// nondecreasing, the source eventually progresses, a zero budget is expired
+// immediately, a large budget is not, and a negative budget is rejected.
+// No raw timestamps are printed, so hosted and QEMU outputs carry the same
+// semantic outcome markers.
+#include "stdlib/clock.ore"
+
+fn main() -> int {
+    var np = 0;
+    var r = clock_real();
+
+    // 1: a fresh real clock reads successfully with a nonnegative value.
+    var n0 = clock_now(&r);
+    var first = -1;
+    match (n0) {
+        COk(v) => {
+            if (v >= 0) { np = np + 1; first = v; } else { print("FAIL i2r_neg"); }
+        }
+        CErr(e) => { print("FAIL i2r_now"); }
+    }
+    // 2: a sequence of reads is nondecreasing.
+    var i = 0;
+    var prev = first;
+    var last = first;
+    var mono = 1;
+    while (i < 8) {
+        var n = clock_now(&r);
+        match (n) {
+            COk(v) => {
+                if (v < prev) { mono = 0; }
+                prev = v;
+                last = v;
+            }
+            CErr(e) => { print("FAIL i2r_seq"); mono = 0; }
+        }
+        var j = 0;
+        while (j < 200000) {
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (mono == 1) { np = np + 1; } else { print("FAIL i2r_mono"); }
+    // 3: the real source eventually progresses over real work.
+    if (last > first) { np = np + 1; } else { print("FAIL i2r_prog"); }
+    // 4: budget 0 is expired immediately with remaining clamped at 0.
+    var d0 = deadline_start(&r, 0);
+    match (d0) {
+        DOk(dd) => {
+            var rem = deadline_remaining(&r, &dd);
+            match (rem) {
+                COk(v) => {
+                    if (v == 0) { np = np + 1; } else { print("FAIL i2r_rem0"); }
+                }
+                CErr(e) => { print("FAIL i2r_rem0e"); }
+            }
+            var exp = deadline_expired(&r, &dd);
+            match (exp) {
+                COk(v) => {
+                    if (v == 1) { np = np + 1; } else { print("FAIL i2r_exp0"); }
+                }
+                CErr(e) => { print("FAIL i2r_exp0e"); }
+            }
+        }
+        DErr(e) => { print("FAIL i2r_d0"); }
+    }
+    // 5: a large budget is not expired; remaining stays in (0, budget].
+    var budget = 1000000000000000000;
+    var d1 = deadline_start(&r, budget);
+    match (d1) {
+        DOk(dd) => {
+            var rem = deadline_remaining(&r, &dd);
+            match (rem) {
+                COk(v) => {
+                    if (v > 0 && v <= budget) { np = np + 1; } else { print("FAIL i2r_rem"); }
+                }
+                CErr(e) => { print("FAIL i2r_reme"); }
+            }
+            var exp = deadline_expired(&r, &dd);
+            match (exp) {
+                COk(v) => {
+                    if (v == 0) { np = np + 1; } else { print("FAIL i2r_exp"); }
+                }
+                CErr(e) => { print("FAIL i2r_expe"); }
+            }
+        }
+        DErr(e) => { print("FAIL i2r_d1"); }
+    }
+    // 6: a negative budget is rejected before any clock read.
+    var db = deadline_start(&r, -1);
+    match (db) {
+        DOk(dd) => { print("FAIL i2r_bud"); }
+        DErr(e) => {
+            match (e) {
+                BadBudget => { np = np + 1; }
+                _ => { print("FAIL i2r_bude"); }
+            }
+        }
+    }
+
+    print("I2-REAL-OK");
+    print(np);
+    return 0;
+}

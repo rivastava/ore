@@ -1,0 +1,118 @@
+// i3_cache2.ore — I3 cache-pressure proof: dirty-uncommitted pin
+// (CacheFull, loud) + committed eviction without state loss and without
+// hidden syncs (P5). Hosted file backend.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_file("build/t2/i3_evict.db", "build/t2/i3_evict.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => { np = np + 1; }
+        StErr(e0) => { tdb_fail("FAIL open"); }
+    }
+    // pin test: 16 allocs fill every slot dirty-uncommitted; the 17th
+    // reports CacheFull loudly instead of spilling uncommitted bytes.
+    var b = sto_begin(&mut db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; np = np + 1; }
+        StErr(e1) => { tdb_fail("FAIL begin"); }
+    }
+    var a = 0;
+    while (a < 16) {
+        var al = sto_alloc_page(&mut db, tx);
+        match (al) {
+            StOk(p) => {}
+            StErr(e2) => { tdb_fail("FAIL alloc"); }
+        }
+        a = a + 1;
+    }
+    var al2 = sto_alloc_page(&mut db, tx);
+    match (al2) {
+        StOk(p2) => { tdb_fail("FAIL pinfull"); }
+        StErr(e3) => {
+            match (e3) {
+                TdbCacheFull => { np = np + 1; }
+                _ => { tdb_fail("FAIL pinfullE"); }
+            }
+        }
+    }
+    var ab = sto_abort(&mut db, tx);
+    match (ab) {
+        StOk(x) => { np = np + 1; }
+        StErr(e4) => { tdb_fail("FAIL abort"); }
+    }
+    // P5: 200 keys across 10 committed txns, NO checkpoint between them.
+    // Distinct pages exceed the 16 slots, so committed evictions spill
+    // home write-through; the sync counter must not move on eviction
+    // (the WAL protects committed bytes, not extra syncs).
+    var s0 = sto_sync_count();
+    var t = 0;
+    while (t < 10) {
+        var bb = sto_begin(&mut db);
+        var tx2 = 0;
+        match (bb) {
+            StOk(q) => { tx2 = q; }
+            StErr(e5) => { tdb_fail("FAIL beginN"); }
+        }
+        var j = 1;
+        while (j <= 20) {
+            var k = t * 20 + j;
+            var ins = sto_btree_insert(&mut db, tx2, k, k * 3);
+            match (ins) {
+                StOk(x2) => {}
+                StErr(e6) => { tdb_fail("FAIL insertN"); }
+            }
+            j = j + 1;
+        }
+        var cm = sto_commit(&mut db, tx2);
+        match (cm) {
+            StOk(q2) => {}
+            StErr(e7) => { tdb_fail("FAIL commitN"); }
+        }
+        t = t + 1;
+    }
+    np = np + 1;
+    // 10 commits = 10 wal syncs exactly
+    if (sto_sync_count() == s0 + 10) { np = np + 1; } else { tdb_fail("FAIL syncN"); }
+    if (db.page_count > 16) { np = np + 1; } else { tdb_fail("FAIL pages"); }
+    print(db.page_count);
+    // churn reads across all pages: evictions spill, counter must not move
+    var s1 = sto_sync_count();
+    var bad = 0;
+    var q = 1;
+    while (q <= 200) {
+        var f = sto_btree_find(&mut db, q);
+        match (f) {
+            StOk(v) => {
+                if (v != q * 3) { bad = 1; }
+            }
+            StErr(e8) => { bad = 1; }
+        }
+        q = q + 1;
+    }
+    if (bad == 0) { np = np + 1; } else { tdb_fail("FAIL finds"); }
+    if (sto_sync_count() == s1) { np = np + 1; } else { tdb_fail("FAIL evsync"); }
+    var ck = sto_checkpoint(&mut db);
+    match (ck) {
+        StOk(x3) => { np = np + 1; }
+        StErr(e9) => { tdb_fail("FAIL ckpt"); }
+    }
+    if (sto_sync_count() == s1 + 2) { np = np + 1; } else { tdb_fail("FAIL syncN2"); }
+    var ig = sto_integrity(&mut db);
+    match (ig) {
+        StOk(p) => {
+            if (p == 0) { np = np + 1; } else { tdb_fail("FAIL clean"); }
+        }
+        StErr(e10) => { tdb_fail("FAIL integ"); }
+    }
+    print("I3-CACHE2-OK");
+    print(np);
+    return 0;
+}

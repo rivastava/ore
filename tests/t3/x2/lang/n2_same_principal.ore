@@ -1,0 +1,49 @@
+// X2 N2 (binding D6): same protection domain, distinct RuntimeTaskIds.
+// Hosted execution is one domain, so both tasks share it; the contender
+// still observes Busy (distinct, never conflated), the alien release still
+// rejects, and the failed attempt changes nothing (destroy-still-held).
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var r1 = lock_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g1) => {
+                    var r2 = lock_try_acquire(&l, t2);
+                    match (r2) {
+                        SyncOk(gx) => { print(100); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                    match (lock_release(&l, g1, t2)) {
+                        SyncOk(v) => { print(101); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                    match (lock_destroy(l)) {
+                        SyncOk(v) => { print(102); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Hosted raw VFS ABI. All admission, normalized errors and checked
+// positioning/transfer decisions are ORE code. Native leaves expose only
+// POSIX observations; the typed vfs.ore slot policy is unchanged.
+extern fn vh_open_fact(path:str,flags:int)->int;
+extern fn vh_create_fact(path:str,mode:int)->int;
+extern fn vh_lseek_fact(h:int,off:int,whence:int)->int;
+extern fn vh_read_fact(h:int,buf:Slice<u8>,off:int,n:int)->int;
+extern fn vh_write_fact(h:int,buf:Slice<u8>,off:int,n:int)->int;
+extern fn vh_close_fact(h:int)->int;
+extern fn vh_sync_fact(h:int)->int;
+extern fn vh_trunc_fact(h:int,n:int)->int;
+
+fn vh_allowed(auth:int)->int { if(auth==2){return 1;}return 0; }
+fn arch_svc_auth_root(kind:int)->int { if(vh_allowed(kind)==1){return 2;}return -1; }
+// Success carries the nonnegative fd. Failure carries -(errno+1) as a
+// mechanical observation captured immediately after the POSIX call.
+fn vh_open_result(raw:int)->int {
+    if(raw>=0){return raw;}
+    if(raw== -3){return -2;} // Darwin ENOENT=2
+    if(raw== -2 || raw== -14){return -5;} // EPERM=1; EACCES=13
+    return -1;
+}
+fn vfs_open_raw(path:str,auth:int)->int {
+    if(vh_allowed(auth)==0){return -5;}
+    return vh_open_result(vh_open_fact(path,0)); // O_RDONLY
+}
+fn vfs_open_write_raw(path:str,auth:int)->int {
+    if(vh_allowed(auth)==0){return -5;}
+    return vh_open_result(vh_open_fact(path,1)); // O_WRONLY only, no create/truncate
+}
+fn vfs_create_raw(path:str,auth:int)->int {
+    if(vh_allowed(auth)==0){return -5;}
+    return vh_open_result(vh_create_fact(path,438)); // 0666, process umask applies
+}
+
+fn vh_range(len:int,off:int,n:int)->int {
+    if(len<0 || off<0 || n<0 || off>len){return 0;}
+    if(n>len-off){return 0;}return 1;
+}
+fn vh_count(actual:int,requested:int)->int {
+    if(actual<0 || actual>requested){return -1;}return actual;
+}
+fn vh_quantum(n:int)->int {if(n>4096){return 4096;}return n;}
+fn vfs_read_off_raw(h:int,buf:Slice<u8>,off:int,n:int)->int {
+    if(vh_range(slice_len(buf),off,n)==0){return -1;}
+    if(n==0){return 0;}
+    return vh_count(vh_read_fact(h,buf,off,n),n);
+}
+fn vfs_read_raw(h:int,buf:Slice<u8>,n:int)->int {return vfs_read_off_raw(h,buf,0,n);}
+fn vfs_write_off_raw(h:int,buf:Slice<u8>,off:int,n:int)->int {
+    if(vh_range(slice_len(buf),off,n)==0){return -1;}
+    if(n==0){return 0;}
+    var q=vh_quantum(n);return vh_count(vh_write_fact(h,buf,off,q),q);
+}
+fn vfs_write_raw(h:int,buf:Slice<u8>,n:int)->int {return vfs_write_off_raw(h,buf,0,n);}
+
+// Raw boundary enforces the same bounded signed positioning as vfs.ore.
+// Distinct private names avoid exporting the same symbol from the user
+// program and the standalone ABI library.
+fn vh_seek_target(cur:int,end:int,delta:int,whence:int)->int {
+    if(cur<0 || end<0 || whence<0 || whence>2){return -1;}
+    var base=0;
+    if(whence==1){base=cur;}else if(whence==2){base=end;}
+    if(delta<0-base || delta>end-base){return -1;}
+    return base+delta;
+}
+fn vfs_seek_raw(h:int,off:int,whence:int)->int {
+    if(whence<0 || whence>2){return -1;}
+    var cur=vh_lseek_fact(h,0,1);if(cur<0){return -1;}
+    var end=vh_lseek_fact(h,0,2);
+    if(end<0){var restore=vh_lseek_fact(h,cur,0);return -1;}
+    var dst=vh_seek_target(cur,end,off,whence);
+    if(dst>=0){
+        if(dst==end){return end;}
+        var got=vh_lseek_fact(h,dst,0);if(got==dst){return got;}
+    }
+    var restore2=vh_lseek_fact(h,cur,0);return -1;
+}
+fn vh_status(r:int)->int {if(r==0){return 0;}return -1;}
+fn vfs_close_raw(h:int)->int {return vh_status(vh_close_fact(h));}
+fn vfs_sync_raw(h:int)->int {return vh_status(vh_sync_fact(h));}
+fn vfs_truncate_raw(h:int,n:int)->int {
+    if(n<0){return -1;}return vh_status(vh_trunc_fact(h,n));
+}

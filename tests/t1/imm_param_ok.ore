@@ -1,0 +1,10 @@
+// imm_param_ok.ore — parameters stay assignable (no redesign).
+// Must print 2.
+fn f(x: int) -> int {
+    x = x + 1;
+    return x;
+}
+fn main() -> int {
+    print(f(1));
+    return 0;
+}

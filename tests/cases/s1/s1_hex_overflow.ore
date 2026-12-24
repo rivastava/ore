@@ -1,0 +1,5 @@
+fn main() -> int {
+  var x: u64 = 0xFFFFFFFFFFFFFFFFF;
+  print(x);
+  return 0;
+}

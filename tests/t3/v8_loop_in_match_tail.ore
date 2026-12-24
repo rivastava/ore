@@ -1,0 +1,14 @@
+// Valid: loop with move+return inside a match-arm tail.
+#include "_common.inc"
+enum K { K1, K2 }
+fn main() -> int {
+    var k = K1;
+    match (k) {
+        K1 => {
+            var done = 0;
+            while (done == 0) { var t = mk(); var e = eat(t); return e; }
+            return 0;
+        }
+        K2 => { return 1; }
+    }
+}

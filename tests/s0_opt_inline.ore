@@ -1,0 +1,49 @@
+// s0_opt_inline.ore — optimizer adversarial: function inlining.
+// Tickle: tiny leaf callee (<=4 insts) called from two sites vs single-site;
+// caller size bound; callee must not be recursive, not contain IBr/IAlloc.
+// O0 vs Oopt must agree whether callee was inlined or kept.
+
+fn add3(x: int) -> int {
+    return x + 3;
+}
+
+fn mul2(y: int) -> int {
+    return y * 2;
+}
+
+fn square(n: int) -> int {
+    return mul2(n) + add3(n) - 3;
+}
+
+fn tiny(a: int, b: int) -> int {
+    return a + b;
+}
+
+fn main() -> int {
+    // single-site callee (tiny called once) — inliner must splice and drop callee, still correct
+    print(tiny(10, 20));
+    // multi-site tiny callees (add3/mul2) — each called from two places; only <=4 inst callees may duplicate
+    print(add3(5));
+    print(mul2(6));
+    print(add3(10) + mul2(10));
+    // deep call chain through inlinable functions
+    var sum = 0;
+    var i = 0;
+    while (i < 10) {
+        sum = sum + square(i);
+        i = i + 1;
+    }
+    print(sum);
+    // square via helper helpers
+    print(square(7));
+    print(square(0));
+    // ensure callee that contains a call is not inlined in a way that breaks types
+    var acc = 0;
+    i = 0;
+    while (i < 5) {
+        acc = acc + square(mul2(i % 3));
+        i = i + 1;
+    }
+    print(acc);
+    return 0;
+}

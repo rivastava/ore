@@ -1,0 +1,20 @@
+// Y1 N4 (compile REJECT): use after the move-only state moved into spawn.
+// The SyncSeal carrier makes St non-copyable: spawn takes it by value and
+// the source binding is dead. Reading st.a afterwards must not compile.
+#include "../../../stdlib/async.ore"
+struct St {
+    seal: SyncSeal,
+    n: int
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var st = St(SyncSeal(atomic_new(0)), 1);
+            var ra = task_spawn<St>(s.id, st);
+            print(st.n);
+        }
+        SyncErr(e) => { print(901); }
+    }
+    return 0;
+}

@@ -1,0 +1,33 @@
+// object.ore — S3-E nominal objects with pub and impl methods
+pub struct S {
+    pub x: int,
+    y: int
+}
+impl S {
+    fn get(self: ptr<S>) -> int {
+        // can access private y inside impl
+        return self.y;
+    }
+    pub fn getPub(self: ptr<S>) -> int {
+        return self.x;
+    }
+}
+fn makeS(a: int, b: int) -> S {
+    return S(a, b);
+}
+fn main() -> int {
+    var s = makeS(5, 7);
+    var px = s.x;
+    print(px);
+    // s.y is private, should not be accessible here: uncomment to get private field error
+    // var py = s.y;
+    var v1 = s.get();
+    print(v1);
+    var v2 = s.getPub();
+    print(v2);
+    // also test ptr method sugar p.next() style via S_get
+    var ps: ptr<S> = &s;
+    var v3 = ps.get();
+    print(v3);
+    return px + v1 + v2;
+}

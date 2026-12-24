@@ -1,0 +1,12 @@
+// slice-onepast: one-past deref
+fn main() -> int {
+    let p: ptr<int, Heap> = new Arr(3);
+    p[0]=1; p[1]=2; p[2]=3;
+    let s: Slice<int> = slice_from_ptr(p, 3);
+    // one-past pointer deref
+    let myptr = p + 3;
+    // one-past deref
+    let v = *myptr;
+    print(v);
+    return 0;
+}

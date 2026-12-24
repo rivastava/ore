@@ -1,0 +1,7 @@
+module main;
+import "modules/relocated-b/logic.ore" as logic;
+
+fn main() -> int {
+    print(logic::value(9));
+    return 0;
+}

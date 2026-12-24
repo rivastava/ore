@@ -1,0 +1,11 @@
+// return-tied: returning borrow tied to input param is allowed (lifetime tied to caller)
+fn id(x: &int) -> &int {
+    return x;
+}
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    let r2 = id(r);
+    let a = *r2;
+    return 0;
+}

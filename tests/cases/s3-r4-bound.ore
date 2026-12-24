@@ -1,0 +1,20 @@
+trait Eq<T> {
+    fn eq(a: T, b: T) -> bool;
+}
+
+impl Eq for int {
+    eq: eq_int
+}
+
+fn eq_int(a: int, b: int) -> bool {
+    return a == b;
+}
+
+fn keep<T:Eq>(a: T, b: T) -> T {
+    return a;
+}
+
+fn main() -> int {
+    print(keep<int>(4, 5));
+    return 0;
+}

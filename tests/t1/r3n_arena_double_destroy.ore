@@ -1,0 +1,13 @@
+// r3n_arena_double_destroy.ore — the arena moves into the Vec at
+// construction (single owner); destroying the moved name rejects.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    region arena {
+        var v = vec_new_int_in(arena, 4);
+        vec_push_int(&mut v, 1);
+        destroy(arena);
+        print(vec_get_int(&v, 0));
+        return 0;
+    }
+    return 0;
+}

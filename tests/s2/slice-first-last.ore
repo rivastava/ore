@@ -1,0 +1,17 @@
+// slice-first-last: index first and last
+fn main() -> int {
+    let p: ptr<int> = new Arr(4);
+    p[0] = 11;
+    p[1] = 22;
+    p[2] = 33;
+    p[3] = 44;
+    let s: Slice<int> = slice_from_ptr(p, 4);
+    let a = s[0];
+    let b = s[3];
+    print(a);
+    print(b);
+    let sub = slice_sub(s, 0, 4);
+    let l = slice_len(sub);
+    print(l);
+    return 0;
+}

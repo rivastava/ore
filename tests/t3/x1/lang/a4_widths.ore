@@ -1,0 +1,14 @@
+// T3 X1 A-layer: scalar widths 1/2/4/8 accepted.
+fn main() -> int {
+    let a: Atomic<u8> = atomic_new(1 as u8);
+    let b: Atomic<u16> = atomic_new(2 as u16);
+    let c: Atomic<u32> = atomic_new(3 as u32);
+    let d: Atomic<u64> = atomic_new(4 as u64);
+    let e: Atomic<bool> = atomic_new(false);
+    print(atomic_load(a, Relaxed) as int);
+    print(atomic_load(b, Relaxed) as int);
+    print(atomic_load(c, Relaxed) as int);
+    print(atomic_load(d, Relaxed) as int);
+    print(atomic_load(e, Acquire));
+    return 0;
+}

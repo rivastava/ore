@@ -1,0 +1,216 @@
+// r2_func.ore — T1 R2 Arena/Region/Slab functional proof (both worlds).
+// Portable behavior only (no census: whole-heap census is freestanding
+// truth, owned by r2_prov). Each block ends with pass = pass + 1; the
+// program self-asserts the exact manifest count and the gate requires it
+// independently (proof-chain custody, mirrors R1).
+struct Node { val: int, next: int }
+struct Pt { x: int, y: int }
+enum Option<T> {
+    Some(v: int),
+    None
+}
+extern fn slab_ctl_create(stride: int, per: int) -> int;
+extern fn slab_ctl_alloc(s: Slab) -> int;
+extern fn slab_ctl_free(s: Slab, p: int) -> int;
+extern fn slab_ctl_owns(s: Slab, p: int) -> int;
+extern fn slab_ctl_destroy(s: Slab);
+fn ret_from_region() -> int {
+    region arena {
+        let p = arena.alloc<int>(7);
+        // The region value itself cannot escape (checker rejects); the
+        // detached status code proves the return path ran with cleanup.
+        if (p == 7) { return 100; }
+        return -1;
+    }
+    return -2;
+}
+fn break_from_region() -> int {
+    var i = 0;
+    var acc = 0;
+    while (i < 5) {
+        region arena {
+            let p = arena.alloc<int>(i * 10);
+            acc = acc + p;
+            if (i == 2) { break; }
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+fn continue_in_region() -> int {
+    var i = 0;
+    var acc = 0;
+    while (i < 4) {
+        i = i + 1;
+        region arena {
+            let p = arena.alloc<int>(i);
+            if (p == 2) { continue; }
+            acc = acc + p;
+        }
+    }
+    return acc;
+}
+fn query_region(v: int) -> Option<int> {
+    region arena {
+        let p = arena.alloc<int>(v);
+        if (p < 0) { return None; }
+        // Region aliases cannot escape (even through ?); compare inside
+        // and propagate only detached status.
+        var tmp: Option<int> = Some(p);
+        let q = tmp?;
+        if (q != v) { return None; }
+        return Some(0);
+    }
+    return None;
+}
+fn main() -> int {
+    var pass = 0;
+    // P1 basic arena allocation, read, destroy on fallthrough
+    region arena {
+        let p = arena.alloc<int>(42);
+        if (p != 42) { print("FAIL p1"); return 1; }
+    }
+    pass = pass + 1;
+    // P2 multiple allocations share one arena
+    region arena {
+        let a = arena.alloc<int>(1);
+        let b = arena.alloc<int>(2);
+        let c = arena.alloc<int>(3);
+        if (a + b + c != 6) { print("FAIL p2"); return 1; }
+    }
+    pass = pass + 1;
+    // P3 distinct arenas: destroying A leaves B intact
+    region arenaA {
+        let pa = arenaA.alloc<int>(11);
+        region arenaB {
+            let pb = arenaB.alloc<int>(22);
+            destroy(arenaA);
+            if (pb != 22) { print("FAIL p3"); return 1; }
+        }
+    }
+    pass = pass + 1;
+    // P4 arena move: destination owns, source is statically dead
+    region arena {
+        let owned = arena;
+        let m = owned.alloc<int>(9);
+        if (m != 9) { print("FAIL p4"); return 1; }
+    }
+    pass = pass + 1;
+    // N8-shape as positive: aliases stay valid across a move (the region
+    // stays open; only the owner name changes)
+    region arena {
+        let early = arena.alloc<int>(5);
+        let moved = arena;
+        let late = moved.alloc<int>(6);
+        if (early + late != 11) { print("FAIL p4b"); return 1; }
+    }
+    pass = pass + 1;
+    // S2 mirror: destroy-ok executes
+    region arena {
+        let p = arena.alloc<int>(10);
+        print(p);
+        destroy(arena);
+    }
+    pass = pass + 1;
+    // P12 cyclic graph executes (logical cycle through ints, reclaimed whole)
+    region arena {
+        let n1 = arena.alloc<Node>(Node(1, 0));
+        let n2 = arena.alloc<Node>(Node(2, 0));
+        n1.next = 2;
+        n2.next = 1;
+        let v1 = n1.val;
+        let v2 = n2.val;
+        print(v1);
+        print(v2);
+        print(n1.next);
+        if (v1 != 1 || v2 != 2 || n1.next != 2 || n2.next != 1) { print("FAIL p12"); return 1; }
+    }
+    pass = pass + 1;
+    // aggregate write-back through the handle
+    region arena {
+        let s = arena.alloc<Pt>(Pt(3, 4));
+        s.x = 30;
+        if (s.x != 30 || s.y != 4) { print("FAIL agg"); return 1; }
+    }
+    pass = pass + 1;
+    // P7 return from inside a region cleans up and delivers status
+    if (ret_from_region() != 100) { print("FAIL p7"); return 1; }
+    pass = pass + 1;
+    // P8 break across a region cleans up (0 + 10 + 20 accumulated)
+    if (break_from_region() != 30) { print("FAIL p8"); return 1; }
+    pass = pass + 1;
+    // P9 continue across a region cleans up (1 + 3 + 4, skipping 2)
+    if (continue_in_region() != 8) { print("FAIL p9"); return 1; }
+    pass = pass + 1;
+    // for-loop region with break (0 + 10, breaking at i==1)
+    var facc = 0;
+    for (var fi = 0; fi < 5; fi = fi + 1) {
+        region arena {
+            let fp = arena.alloc<int>(fi * 10);
+            facc = facc + fp;
+            if (fi == 1) { break; }
+        }
+    }
+    if (facc != 10) { print("FAIL for"); return 1; }
+    pass = pass + 1;
+    // break inside a loop inside a region keeps the region alive: a later
+    // alloc must succeed (over-destroy would return null and trap loudly).
+    region arena {
+        let w = arena.alloc<int>(100);
+        var wi = 0;
+        while (wi < 5) {
+            wi = wi + 1;
+            if (wi == 2) { break; }
+        }
+        let z = arena.alloc<int>(wi);
+        if (w + z != 102) { print("FAIL keep"); return 1; }
+    }
+    pass = pass + 1;
+    // P10 ? early propagation cleans up (Some(0) unwraps to 0)
+    var qro = query_region(5);
+    match (qro) { Some(v) => { if (v != 0) { print("FAIL p10"); return 1; } } None => { print("FAIL p10b"); return 1; } }
+    pass = pass + 1;
+    // N12-shape as positive: no "arena" spelling anywhere, yet the
+    // region owns, checks, and reclaims exactly the same way.
+    region pool {
+        let z = pool.alloc<int>(3);
+        if (z != 3) { print("FAIL pool"); return 1; }
+    }
+    pass = pass + 1;
+    // P11 defer runs inside the region (reads valid region data)
+    region arena {
+        let d = arena.alloc<int>(77);
+        defer { print(d); }
+    }
+    pass = pass + 1;
+    // P13 Slab real consumer-lite: fixed-stride alloc/use/free/reuse
+    var slab = slab_create(32, 4);
+    var h1 = slab_alloc(slab, Pt(1, 2));
+    var h2 = slab_alloc(slab, Pt(3, 4));
+    if (h1.x != 1 || h2.y != 4) { print("FAIL slab1"); return 1; }
+    h1.x = 10;
+    if (h1.x != 10) { print("FAIL slab2"); return 1; }
+    if (slab_ctl_owns(slab, h1 as int) != 1) { print("FAIL slab3"); return 1; }
+    if (slab_ctl_free(slab, h1 as int) != 0) { print("FAIL slab4"); return 1; }
+    var h3 = slab_alloc(slab, Pt(5, 6));
+    if (h3 as int != h1 as int) { print("FAIL slab5"); return 1; }
+    if (h3.x != 5) { print("FAIL slab6"); return 1; }
+    if (slab_ctl_free(slab, h2 as int) != 0) { print("FAIL slab7"); return 1; }
+    if (slab_ctl_free(slab, h3 as int) != 0) { print("FAIL slab8"); return 1; }
+    slab_ctl_destroy(slab);
+    pass = pass + 1;
+    // slab growth past the first chunk
+    var slab2 = slab_create(16, 2);
+    var g1 = slab_alloc(slab2, 1);
+    var g2 = slab_alloc(slab2, 2);
+    var g3 = slab_alloc(slab2, 3);
+    if (g1 + g2 + g3 != 6) { print("FAIL slab9"); return 1; }
+    slab_ctl_destroy(slab2);
+    pass = pass + 1;
+    // Current R2 manifest count: deleting a block without updating this
+    // constant and the gate's expectation trips RED (proof-chain custody).
+    if (pass != 18) { print("FAIL count"); return 1; }
+    print("R2-FUNC-OK passes=");
+    print(pass);
+    return 0;
+}

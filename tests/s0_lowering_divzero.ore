@@ -1,0 +1,31 @@
+fn rdiv(n: int, d: int) -> int {
+    return n / d;
+}
+
+fn rmod(n: int, d: int) -> int {
+    return n % d;
+}
+
+fn main() -> int {
+    // ORE integer division is branch-free sdiv (interp.ore + s0_semantics.ore,
+    // S0-gated): x/0 == 0, x%0 == x, INT64_MIN/-1 == INT64_MIN. Never a trap.
+    // Constant divisors (must survive folding + optimizer untouched):
+    print(1 / 0);
+    print(1 % 0);
+    print(-1 / 0);
+    print(-1 % 0);
+    print(0 / 5);
+    print(0 % 5);
+    print(0x8000000000000000 / -1);
+    print(0x8000000000000000 % -1);
+    // Runtime zero divisor (not constant-only): optimizer must not assume
+    // d != 0, and both interpreters must agree with native.
+    print(rdiv(100, 0));
+    print(rmod(100, 0));
+    print(rdiv(-7, 0));
+    print(rmod(-7, 0));
+    // Sanity: nonzero divisors unchanged.
+    print(rdiv(7, 2));
+    print(rmod(7, 2));
+    return 0;
+}

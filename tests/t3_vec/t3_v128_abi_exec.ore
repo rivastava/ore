@@ -1,0 +1,103 @@
+// vector ABI execution (direct calls). NOT in the gate until the
+// ABI implementation lands; until then the call verifier rejects vectors.
+// Every helper carries a branch so the inliner cannot dissolve the call
+// (i_candidate rejects IBr bodies) — these are genuine bl/branch sequences.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+fn lane32(w: int, i: int) -> int { return (w >> (i * 32)) & 4294967295; }
+
+// pooled/reg vector args + vector return through a real call.
+fn vadd2(a: V128<u32>, b: V128<u32>, k: int) -> V128<u32> {
+    var c = v128_add_u32(a, b);
+    if (k == 0 - 1) {
+        return v128_add_u32(c, c);
+    }
+    return c;
+}
+
+// mixed GP + FP + vector args (shared NSRN: d,s then v, no qN collision).
+fn vmix(g: int, f: float, va: V128<u32>, n: int) -> V128<u32> {
+    var s = v128_splat_u32(g);
+    var t = v128_add_u32(va, s);
+    if (n == 0 - 1 || f == 0.0 - 1.0) {
+        return va;
+    }
+    return t;
+}
+
+// vector return in v0.
+fn vret(k: int) -> V128<u32> {
+    if (k == 0 - 1) {
+        return v128_splat_u32(1);
+    }
+    return v128_splat_u32(7);
+}
+
+// 9 vector args: the 9th rides the stack (16-byte slot).
+fn v9(a0: V128<u8>, a1: V128<u8>, a2: V128<u8>, a3: V128<u8>, a4: V128<u8>, a5: V128<u8>, a6: V128<u8>, a7: V128<u8>, a8: V128<u8>, k: int) -> V128<u8> {
+    var c = v128_add_u8(a0, a8);
+    if (k == 0 - 1) {
+        return a1;
+    }
+    return c;
+}
+
+// 8 f64 + 2 vectors: NSRN exhausts at 8, both vectors overflow to stack.
+fn vov(f0: float, f1: float, f2: float, f3: float, f4: float, f5: float, f6: float, f7: float, v0: V128<f64>, v1: V128<f64>, k: int) -> V128<f64> {
+    var c = v128_add_f64(v0, v1);
+    if (k == 0 - 1 || f0 == 0.0 - 1.0) {
+        return v0;
+    }
+    return c;
+}
+
+fn main() -> int {
+    var bad = 0;
+    var c0 = new Arr(4);
+    // direct call, pooled args + return.
+    v128_store_u32(c0, vadd2(v128_splat_u32(3), v128_splat_u32(4), 0));
+    if (check_lane("abi-add", lane32(c0[0], 0), 7) != 0) { bad = 1; }
+    // mixed args: 5 + 10 = 15 in every lane; float arg present but unused.
+    v128_store_u32(c0, vmix(5, 1.5, v128_splat_u32(10), 0));
+    if (check_lane("abi-mix", lane32(c0[0], 0), 15) != 0) { bad = 1; }
+    if (check_lane("abi-mix3", lane32(c0[1], 1), 15) != 0) { bad = 1; }
+    // vector return + live-across-call survival (spill/fill around calls).
+    var r1 = vret(0);
+    var r2 = vret(0);
+    var s = vadd2(vret(0), vret(0 - 1), 0);
+    var t1 = new Arr(4);
+    var t2 = new Arr(4);
+    var t3 = new Arr(4);
+    v128_store_u32(t1, r1);
+    v128_store_u32(t2, r2);
+    v128_store_u32(t3, s);
+    if (check_lane("abi-live1", lane32(t1[0], 0), 7) != 0) { bad = 1; }
+    if (check_lane("abi-live2", lane32(t2[1], 1), 7) != 0) { bad = 1; }
+    if (check_lane("abi-live3", lane32(t3[0], 0), 8) != 0) { bad = 1; }
+    // stack-overflow vector arg (9th).
+    var s8 = v128_splat_u8(100);
+    var e9 = new Arr(4);
+    v128_store_u8(e9, v9(v128_splat_u8(1), v128_splat_u8(0), v128_splat_u8(0), v128_splat_u8(0), v128_splat_u8(0), v128_splat_u8(0), v128_splat_u8(0), v128_splat_u8(0), s8, 0));
+    if (check_lane("abi-stack9", (e9[0] >> 0) & 255, 101) != 0) { bad = 1; }
+    // NSRN overflow: vectors on stack behind 8 full FP regs.
+    var d = new Arr(4);
+    v128_store_f64(d, vov(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, v128_splat_f64(4609434218613702656), v128_splat_f64(4612811918334230528), 0));
+    if (check_lane("abi-f64ov", d[0], 4616189618054758400) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-ABI-MATCH\n");
+    } else {
+        print("T3-VEC-ABI-MISMATCH\n");
+    }
+    return bad;
+}

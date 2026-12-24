@@ -1,0 +1,27 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4d loop analysis: the conditional is an in-body spatial join,
+// so the untaken path discharges in the if end block every iteration.
+// Exact balance; the loop exit itself carries no obligation.
+fn scen() -> int {
+    var o = mk();
+    var i = 0;
+    while (i < 1) {
+        i = i + 1;
+        if (i == 2) { takes(o); }
+    }
+    return 7;
+}
+fn main() -> int {
+    print(scen());
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

@@ -1,0 +1,13 @@
+fn main() -> int {
+    var value = 1;
+    var write = fn() -> int captures[&mut value] {
+        value = value + 1;
+        return value;
+    };
+    var read = fn() -> int captures[&value] {
+        return value;
+    };
+    print(write());
+    print(read());
+    return 0;
+}

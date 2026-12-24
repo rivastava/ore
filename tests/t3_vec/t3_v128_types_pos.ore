@@ -1,0 +1,10 @@
+// V128<T> distinct identities per element type compile clean.
+// Expected: RC=0 (no output; type layer only, codegen arrives in T3.2).
+fn id_i32(v: V128<i32>) -> V128<i32> { return v; }
+fn id_f32(v: V128<f32>) -> V128<f32> { return v; }
+fn id_u8(v: V128<u8>) -> V128<u8> { return v; }
+fn same(a: V128<i32>, b: V128<i32>) -> int {
+    a = b;
+    return 0;
+}
+fn main() -> int { return 0; }

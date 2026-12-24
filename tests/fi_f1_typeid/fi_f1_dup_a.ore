@@ -1,0 +1,6 @@
+// fi_f1_dup_a.ore — F-441 shared helper: defines dup() returning 1.
+// Included twice by fi_f1_dup_idem_pos.ore (idempotence probe) and once
+// by fi_f1_dup_conf_neg.ore (conflict probe).
+fn dup() -> int {
+    return 1;
+}

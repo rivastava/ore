@@ -1,0 +1,15 @@
+// i1n_use_after_close — a consumed Handle cannot be borrowed again.
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var r = vfs_open("tests/t2/i1n_use_after_close.ore", cap_root(2));
+    match (r) {
+        Ok(h) => {
+            var c = vfs_close(h);
+            var buf = cat("                ", "");
+            var b = vfs_read(&h, buf, 4);
+            print(1);
+        }
+        Err(e) => { print(0); }
+    }
+    return 0;
+}

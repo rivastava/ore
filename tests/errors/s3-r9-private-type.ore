@@ -1,0 +1,10 @@
+module main;
+import "../cases/modules/ns-a.ore" as first;
+
+fn leak(value: first::Hidden) -> int {
+    return 0;
+}
+
+fn main() -> int {
+    return 0;
+}

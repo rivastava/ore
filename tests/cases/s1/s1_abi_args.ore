@@ -1,0 +1,17 @@
+fn add8(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {
+  return (a + b + c + d + e + f + g + h) as u8;
+}
+fn add32(a: u32, b: u32, c: u32, d: u32) -> u32 { return a + b + c + d; }
+fn echo_i8(x: i8) -> i8 { return x; }
+fn echo_u16(x: u16) -> u16 { return x; }
+fn main() -> int {
+  var r1: u8 = add8(1 as u8, 2 as u8, 3 as u8, 4 as u8, 5 as u8, 6 as u8, 7 as u8, 8 as u8);
+  print(r1 as int);
+  var r2: u32 = add32(100 as u32, 200 as u32, 300 as u32, 400 as u32);
+  print(r2 as int);
+  var r3: i8 = echo_i8(-10 as i8);
+  print(r3 as int);
+  var r4: u16 = echo_u16(50000 as u16);
+  print(r4 as int);
+  return 0;
+}

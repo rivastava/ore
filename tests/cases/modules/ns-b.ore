@@ -1,0 +1,9 @@
+module ns_b;
+
+pub struct Item {
+    pub value: int,
+}
+
+pub fn make_item(value: int) -> Item {
+    return Item(value + 100);
+}

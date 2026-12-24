@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+// vm_desc.ore — single owner of AArch64 stage-1 descriptor construction.
+//
+// Both the construction-time page-table generator (machine.ore) and the
+// kernel runtime demote path (kern.ore) build descriptors with identical
+// bit policy (4 KiB granule, 48-bit VA). They share this file instead of
+// restating the constants, so the UXN/SH/AF/AP encoding has exactly one
+// textual owner. Depends on nothing; included by both programs (they are
+// never linked into one binary).
+
+// Descriptor bit facts (ARMv8-A stage-1, 4 KiB granule).
+fn vm_uxn_bit() -> int { return 0x40000000000000; }
+fn vm_sh_inner() -> int { return 0x300; }
+fn vm_af_bit() -> int { return 0x400; }
+
+fn vm_desc_table(next: int) -> int { return next | 3; }
+
+fn vm_desc_block(pa: int, ap: int, xn: int, attr: int) -> int {
+    var d = pa | 1 | (attr << 2) | (ap << 6) | 0x300 | 0x400;
+    if (xn == 1) { d = d | 0x40000000000000; }
+    return d;
+}
+
+fn vm_desc_page(pa: int, ap: int, xn: int, attr: int) -> int {
+    var d = pa | 3 | (attr << 2) | (ap << 6) | 0x300 | 0x400;
+    if (xn == 1) { d = d | 0x40000000000000; }
+    return d;
+}

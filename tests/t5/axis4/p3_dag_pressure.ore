@@ -1,0 +1,81 @@
+// p3_dag_pressure: structured runtime as resource pressure.
+// A 3-chain over real tasks + channel handoff, with op accounting.
+#include "../axis3/dag.ore"
+struct Nd {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var ops = 0;
+    var g = dag_new();
+    dag_add(&mut g, 0);
+    dag_add(&mut g, 1);
+    dag_add(&mut g, 3);
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 2);
+            match (rc) {
+                SyncOk(ch) => {
+                    if (pstep(sid, &ch, &mut g, 0, 51, 0) != 0) { return 1; }
+                    ops = ops + 1;
+                    if (pstep(sid, &ch, &mut g, 1, 52, 51) != 0) { return 1; }
+                    ops = ops + 1;
+                    if (pstep(sid, &ch, &mut g, 2, 0, 52) != 0) { return 1; }
+                    ops = ops + 1;
+                    print(ops);
+                    print(dag_take(&mut g, 2));
+                    print(dag_terminal(&g));
+                    var rf = scope_finish(&s);
+                    match (rf) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}
+// li: node; snd: value to send (0 = none); get: expect this value (0 = none).
+fn pstep(sid: int, ch: &Chan, g: &mut Dag, li: int, snd: int, get: int) -> int {
+    var rr = task_spawn<Nd>(sid, Nd(li));
+    match (rr) {
+        SyncOk(t) => {
+            var id = t.id;
+            print(showi(exec_poll(sid, id)));
+            print(dag_enter(&mut *g, li));
+            if (get != 0) {
+                var gr = async_chan_recv(id, &*ch);
+                match (gr) {
+                    SyncOk(v) => {
+                        if (v != get) { print(903); return 1; }
+                        print(100 + v);
+                    }
+                    SyncErr(e) => { print(904); return 1; }
+                }
+            }
+            if (snd != 0) {
+                print(showi(async_chan_send(id, &*ch, snd)));
+            }
+            print(dag_complete(&mut *g, li, 50 + li));
+            print(showi(task_note_done(id, 0)));
+            var rj = task_join<Nd>(&t);
+            match (rj) {
+                SyncOk(x) => { print(x); }
+                SyncErr(e) => { print(905); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(906); return 1; }
+    }
+    return 1;
+}

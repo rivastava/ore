@@ -1,0 +1,25 @@
+// X3: scope exhaustion, spawn into finished scope, finish-twice shape.
+#include "../../../../stdlib/task.ore"
+struct St0 {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn shows(r: SyncResult<Scope, TaskError>) -> int {
+    match (r) {
+        SyncOk(s) => { return 100 + s.id; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    print(shows(scope_try_new()));
+    print(shows(scope_try_new()));
+    print(shows(scope_try_new()));
+    print(shows(scope_try_new()));
+    print(shows(scope_try_new()));
+    return 0;
+}

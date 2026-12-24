@@ -1,0 +1,36 @@
+// X2 D-snippet: exercises ONLY the try-acquire path (plus observers), so
+// the emitted exclusive instructions belong to acquisition alone. The C
+// layer asserts exclusives are present; ablation D (load/store protocol)
+// asserts they vanish. No release/acquire call appears here by design.
+#include "../../../../stdlib/sync.ore"
+fn sinkd(g: Guard) -> int {
+    return 0;
+}
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var s = lock_slot(&l);
+            var r1 = lock_try_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g) => {
+                    print(sinkd(g));
+                    print(sync_lock_state(s));
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

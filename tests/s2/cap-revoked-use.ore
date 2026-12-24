@@ -1,0 +1,10 @@
+// cap-revoked-use: use after revoke
+fn main() -> int {
+    let c: Cap = cap_create(1, 0x1000, 0x2000);
+    destroy(c);
+    unsafe(c) {
+        let v = volatile_load(c, 0x1000);
+        print(v);
+    }
+    return 0;
+}

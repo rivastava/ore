@@ -1,0 +1,589 @@
+// orear.ore — ORE-owned static archive format + index.
+//
+// OREAR v1: a deterministic, hash-pinned container for relocatable objects.
+// Every semantic decision (membership, ordering, offsets, symbol index,
+// hashes) is ORE code; byte packing of the text protocol is mechanical
+// (tools/orear_pack.py), exactly like the orebin/macho_pack precedent.
+//
+// Binary image (little-endian), emitted/parsed as hex in the protocol:
+//   "OREAR1\n" (7 bytes magic)
+//   u32 nmembers
+//   per member: u32 namelen, name bytes, u64 size, u8[32] raw SHA-256
+//   u32 nsymbols
+//   per symbol: u32 namelen, name bytes, u32 member-index
+//   member bytes concatenated in member order (no padding; offsets exact)
+// Text protocol (stdout, consumed by tools/orear_pack.py):
+//   OREAR <total-bytes>
+//   <hex, lowercase, 64 per line>
+//   OREAMEM <n>
+//   member <name> <offset> <size> <sha256hex>
+//   OREASYM <k>
+//   symbol <name> <member-index>
+// Invariants (violations fail closed with a named diagnostic):
+//   member names unique and non-empty; symbol names unique and non-empty;
+//   sizes/offsets exact; hashes match content; symbol member in range;
+//   no trailing bytes; magic exact. Tamper, truncation, duplication,
+//   and boundary lies are all loud.
+
+#include "array.ore"
+#include "sha256.ore"
+
+extern fn write_bytes(s: str, n: int) -> int;
+
+struct OreAr {
+    mblob: str,   // concatenated member names (decoded chars)
+    m_na: ptr,    // name spans
+    m_nb: ptr,
+    m_size: ptr,  // byte sizes
+    xblob: str,   // concatenated member bytes as hex (2 per byte)
+    x_off: ptr,   // hex offset per member (== 2 * byte offset)
+    hblob: str,   // concatenated 64-char hex digests (member i at i*64)
+    nmem: int,
+    memcap: int,
+    sblob: str,   // concatenated symbol names (decoded chars)
+    s_na: ptr,
+    s_nb: ptr,
+    s_mem: ptr,   // member index per symbol
+    nsym: int,
+    symcap: int,
+    errs: int,
+}
+
+fn orear_new() -> OreAr {
+    return OreAr("", new Arr(16), new Arr(16), new Arr(16), "", new Arr(16), "", 0, 16,
+        "", new Arr(16), new Arr(16), new Arr(16), 0, 16, 0);
+}
+
+fn orear_diag(m: OreAr, msg: str) {
+    m.errs = m.errs + 1;
+    write_bytes("OREAR-REJECT ", 13);
+    write_bytes(msg, len(msg));
+    write_bytes("\n", 1);
+}
+
+fn orear_grow_mem(m: OreAr) {
+    var nc = m.memcap * 2;
+    var a1 = new Arr(nc); var a2 = new Arr(nc); var a3 = new Arr(nc);
+    var a4 = new Arr(nc);
+    var i = 0;
+    while (i < m.nmem) {
+        a1[i] = checked_read(m.m_na, m.memcap, i);
+        a2[i] = checked_read(m.m_nb, m.memcap, i);
+        a3[i] = checked_read(m.m_size, m.memcap, i);
+        a4[i] = checked_read(m.x_off, m.memcap, i);
+        i = i + 1;
+    }
+    m.m_na = a1; m.m_nb = a2; m.m_size = a3; m.x_off = a4;
+    m.memcap = nc;
+}
+
+fn orear_grow_sym(m: OreAr) {
+    var nc = m.symcap * 2;
+    var a1 = new Arr(nc); var a2 = new Arr(nc); var a3 = new Arr(nc);
+    var i = 0;
+    while (i < m.nsym) {
+        a1[i] = checked_read(m.s_na, m.symcap, i);
+        a2[i] = checked_read(m.s_nb, m.symcap, i);
+        a3[i] = checked_read(m.s_mem, m.symcap, i);
+        i = i + 1;
+    }
+    m.s_na = a1; m.s_nb = a2; m.s_mem = a3;
+    m.symcap = nc;
+}
+
+// Name alphabet (frozen): archive member/symbol names are file and symbol
+// identifiers. Anything outside [A-Za-z0-9_.$/-] is rejected loudly at
+// add and at parse time (no silent mangling, no escape tricks).
+fn orear_chr(b: int) -> str {
+    var tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$/-";
+    if (b >= 65) {
+        if (b <= 90) { return slice(tab, b - 65, b - 65 + 1); }
+        if (b >= 97) {
+            if (b <= 122) { return slice(tab, 26 + b - 97, 26 + b - 97 + 1); }
+        }
+    }
+    if (b >= 48) { if (b <= 57) { return slice(tab, 52 + b - 48, 52 + b - 48 + 1); } }
+    if (b == 95) { return slice(tab, 62, 63); }
+    if (b == 46) { return slice(tab, 63, 64); }
+    if (b == 36) { return slice(tab, 64, 65); }
+    if (b == 47) { return slice(tab, 65, 66); }
+    if (b == 45) { return slice(tab, 66, 67); }
+    return "";
+}
+
+// Decode a hex span to a name string. "" when any byte is non-hex or
+// outside the name alphabet.
+fn orear_name_of_hex(h: str, ha: int, hb: int) -> str {
+    var out = "";
+    var i = ha;
+    while (i < hb) {
+        var hi = orear_hexval(code(h, i));
+        var lo = orear_hexval(code(h, i + 1));
+        if (hi < 0) { return ""; }
+        if (lo < 0) { return ""; }
+        var ch = orear_chr(hi * 16 + lo);
+        if (len(ch) == 0) { return ""; }
+        out = cat(out, ch);
+        i = i + 2;
+    }
+    return out;
+}
+
+fn orear_streq(a: str, aa: int, ab: int, b: str, ba: int, bb: int) -> int {
+    if (ab - aa != bb - ba) { return 0; }
+    var k = 0;
+    while (k < ab - aa) {
+        if (code(a, aa + k) != code(b, ba + k)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+fn orear_find_mem(m: OreAr, s: str, na: int, nb: int) -> int {
+    var i = 0;
+    while (i < m.nmem) {
+        var aa = checked_read(m.m_na, m.memcap, i);
+        var ab = checked_read(m.m_nb, m.memcap, i);
+        if (orear_streq(m.mblob, aa, ab, s, na, nb) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn orear_find_sym(m: OreAr, s: str, na: int, nb: int) -> int {
+    var i = 0;
+    while (i < m.nsym) {
+        var aa = checked_read(m.s_na, m.symcap, i);
+        var ab = checked_read(m.s_nb, m.symcap, i);
+        if (orear_streq(m.sblob, aa, ab, s, na, nb) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Nibble value of a hex char; -1 when not hex.
+fn orear_hexval(c: int) -> int {
+    if (c >= 48) { if (c <= 57) { return c - 48; } }
+    if (c >= 97) { if (c <= 102) { return c - 97 + 10; } }
+    if (c >= 65) { if (c <= 70) { return c - 65 + 10; } }
+    return 0 - 1;
+}
+
+// 1 when the span is a legal non-empty name, else 0.
+fn orear_name_ok(s: str, na: int, nb: int) -> int {
+    if (na >= nb) { return 0; }
+    if (na < 0) { return 0; }
+    if (nb > len(s)) { return 0; }
+    var k = na;
+    while (k < nb) {
+        if (len(orear_chr(code(s, k))) == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// Add a member. hexdata holds the member bytes as hex (even length).
+// Returns the member index, or -1 after diagnosing.
+fn orear_add_member(m: OreAr, s: str, na: int, nb: int, hexdata: str) -> int {
+    if (orear_name_ok(s, na, nb) == 0) { orear_diag(m, "bad member name"); return 0 - 1; }
+    var hn = len(hexdata);
+    if (hn - (hn / 2) * 2 != 0) { orear_diag(m, "odd hex length"); return 0 - 1; }
+    if (orear_find_mem(m, s, na, nb) >= 0) { orear_diag(m, "duplicate member"); return 0 - 1; }
+    var n = hn / 2;
+    var raw = new Arr(n + 1);
+    var i = 0;
+    while (i < n) {
+        var hi = orear_hexval(code(hexdata, i * 2));
+        var lo = orear_hexval(code(hexdata, i * 2 + 1));
+        if (hi < 0) { orear_diag(m, "non-hex member byte"); return 0 - 1; }
+        if (lo < 0) { orear_diag(m, "non-hex member byte"); return 0 - 1; }
+        checked_write(raw, n + 1, i, hi * 16 + lo);
+        i = i + 1;
+    }
+    var digest = sha256_of_arr(raw, n);
+    if (m.nmem >= m.memcap) { orear_grow_mem(m); }
+    var base = len(m.mblob);
+    var k = na;
+    while (k < nb) {
+        m.mblob = cat(m.mblob, slice(s, k, k + 1));
+        k = k + 1;
+    }
+    checked_write(m.m_na, m.memcap, m.nmem, base);
+    checked_write(m.m_nb, m.memcap, m.nmem, base + (nb - na));
+    checked_write(m.m_size, m.memcap, m.nmem, n);
+    checked_write(m.x_off, m.memcap, m.nmem, len(m.xblob));
+    m.xblob = cat(m.xblob, hexdata);
+    m.hblob = cat(m.hblob, digest);
+    m.nmem = m.nmem + 1;
+    return m.nmem - 1;
+}
+
+// Add a symbol pointing at a member. Returns the symbol index, -1 on reject.
+// Duplicate policy (frozen T4.2a): the index keeps the FIRST member carrying
+// a name (deterministic first-wins); a redefinition inside the SAME member
+// is malformed and rejected. Link-time duplicate treatment (error vs
+// prelude-aware dedup) is owned by the T4.2b link model, which sees the full
+// ledger; the archive never silently drops bytes.
+fn orear_add_sym(m: OreAr, s: str, na: int, nb: int, mem: int) -> int {
+    if (orear_name_ok(s, na, nb) == 0) { orear_diag(m, "bad symbol name"); return 0 - 1; }
+    if (mem < 0) { orear_diag(m, "negative symbol member"); return 0 - 1; }
+    if (mem >= m.nmem) { orear_diag(m, "symbol member out of range"); return 0 - 1; }
+    var dup = orear_find_sym(m, s, na, nb);
+    if (dup >= 0) {
+        if (checked_read(m.s_mem, m.symcap, dup) == mem) { orear_diag(m, "duplicate symbol in member"); return 0 - 1; }
+        return dup;
+    }
+    if (m.nsym >= m.symcap) { orear_grow_sym(m); }
+    var base = len(m.sblob);
+    var k = na;
+    while (k < nb) {
+        m.sblob = cat(m.sblob, slice(s, k, k + 1));
+        k = k + 1;
+    }
+    checked_write(m.s_na, m.symcap, m.nsym, base);
+    checked_write(m.s_nb, m.symcap, m.nsym, base + (nb - na));
+    checked_write(m.s_mem, m.symcap, m.nsym, mem);
+    m.nsym = m.nsym + 1;
+    return m.nsym - 1;
+}
+
+// Member lookup: index of the member carrying this symbol, -1 when absent.
+fn orear_lookup(m: OreAr, s: str, na: int, nb: int) -> int {
+    var si = orear_find_sym(m, s, na, nb);
+    if (si < 0) { return 0 - 1; }
+    return checked_read(m.s_mem, m.symcap, si);
+}
+
+// Digest of a member (64-char hex).
+fn orear_member_hash(m: OreAr, idx: int) -> str {
+    return slice(m.hblob, idx * 64, idx * 64 + 64);
+}
+
+fn orear_hexdig(d: int) -> str {
+    return slice("0123456789abcdef", d, d + 1);
+}
+
+// Serialize the binary image as lowercase hex. "" after diagnosing.
+fn orear_serialize(m: OreAr) -> str {
+    var out = "";
+    var i = 0;
+    while (i < 7) {
+        var ch = code("OREAR1\n", i);
+        out = cat(out, cat(orear_hexdig(ch / 16), orear_hexdig(ch % 16)));
+        i = i + 1;
+    }
+    out = orear_u32(out, m.nmem);
+    i = 0;
+    while (i < m.nmem) {
+        var na = checked_read(m.m_na, m.memcap, i);
+        var nb = checked_read(m.m_nb, m.memcap, i);
+        out = orear_u32(out, nb - na);
+        var k = na;
+        while (k < nb) {
+            var ch = code(m.mblob, k);
+            out = cat(out, cat(orear_hexdig(ch / 16), orear_hexdig(ch % 16)));
+            k = k + 1;
+        }
+        out = orear_u64(out, checked_read(m.m_size, m.memcap, i));
+        // hblob already holds the hex encoding of the 32 raw hash bytes.
+        out = cat(out, slice(m.hblob, i * 64, i * 64 + 64));
+        i = i + 1;
+    }
+    out = orear_u32(out, m.nsym);
+    i = 0;
+    while (i < m.nsym) {
+        var sa = checked_read(m.s_na, m.symcap, i);
+        var sb = checked_read(m.s_nb, m.symcap, i);
+        out = orear_u32(out, sb - sa);
+        var k = sa;
+        while (k < sb) {
+            var ch = code(m.sblob, k);
+            out = cat(out, cat(orear_hexdig(ch / 16), orear_hexdig(ch % 16)));
+            k = k + 1;
+        }
+        out = orear_u32(out, checked_read(m.s_mem, m.symcap, i));
+        i = i + 1;
+    }
+    // Member bytes concatenated in member order (xblob is already hex).
+    out = cat(out, m.xblob);
+    return out;
+}
+
+fn orear_u32(out: str, v: int) -> str {
+    var b = 0;
+    while (b < 4) {
+        var x = (v >> (b * 8)) & 0xFF;
+        out = cat(out, cat(orear_hexdig(x / 16), orear_hexdig(x % 16)));
+        b = b + 1;
+    }
+    return out;
+}
+
+fn orear_u64(out: str, v: int) -> str {
+    var b = 0;
+    while (b < 8) {
+        var x = (v >> (b * 8)) & 0xFF;
+        out = cat(out, cat(orear_hexdig(x / 16), orear_hexdig(x % 16)));
+        b = b + 1;
+    }
+    return out;
+}
+
+// Byte offset of a member's data in the image (table-derived, exact).
+fn orear_member_off(m: OreAr, idx: int) -> int {
+    var off = 7 + 4;
+    var i = 0;
+    while (i < m.nmem) {
+        var na = checked_read(m.m_na, m.memcap, i);
+        var nb = checked_read(m.m_nb, m.memcap, i);
+        off = off + 4 + (nb - na) + 8 + 32;
+        i = i + 1;
+    }
+    off = off + 4;
+    i = 0;
+    while (i < m.nsym) {
+        var sa = checked_read(m.s_na, m.symcap, i);
+        var sb = checked_read(m.s_nb, m.symcap, i);
+        off = off + 4 + (sb - sa) + 4;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < idx) {
+        off = off + checked_read(m.m_size, m.memcap, i);
+        i = i + 1;
+    }
+    return off;
+}
+
+fn orear_image_size(m: OreAr) -> int {
+    var n = orear_member_off(m, m.nmem);
+    return n;
+}
+
+// Hex of a member's bytes (extract).
+fn orear_member_hex(m: OreAr, idx: int) -> str {
+    var xo = checked_read(m.x_off, m.memcap, idx);
+    var sz = checked_read(m.m_size, m.memcap, idx);
+    return slice(m.xblob, xo, xo + sz * 2);
+}
+
+fn orear_itoa(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    var buf = "00000000000000000000";
+    var i = 20;
+    while (x > 0) {
+        i = i - 1;
+        var d = x % 10;
+        buf = cat(slice(buf, 0, i), cat(slice("0123456789", d, d + 1), slice(buf, i + 1, 20)));
+        x = x / 10;
+    }
+    var out = slice(buf, i, 20);
+    if (neg == 1) { out = cat("-", out); }
+    return out;
+}
+
+// Emit the OREAR protocol (hex image + member/symbol ledger). Returns 0 on
+// success, 1 after diagnosing (no partial archive is printed).
+fn orear_emit(m: OreAr) -> int {
+    var hex = orear_serialize(m);
+    if (m.errs > 0) { return 1; }
+    if (len(hex) == 0) { return 1; }
+    print(cat("OREAR ", orear_itoa(len(hex) / 2)));
+    var i = 0;
+    var n = len(hex);
+    while (i < n) {
+        var e = i + 64;
+        if (e > n) { e = n; }
+        print(slice(hex, i, e));
+        i = e;
+    }
+    print(cat("OREAMEM ", orear_itoa(m.nmem)));
+    i = 0;
+    while (i < m.nmem) {
+        var na = checked_read(m.m_na, m.memcap, i);
+        var nb = checked_read(m.m_nb, m.memcap, i);
+        print(cat("member ", cat(slice(m.mblob, na, nb), cat(" ", cat(orear_itoa(orear_member_off(m, i)), cat(" ", cat(orear_itoa(checked_read(m.m_size, m.memcap, i)), cat(" ", orear_member_hash(m, i)))))))));
+        i = i + 1;
+    }
+    print(cat("OREASYM ", orear_itoa(m.nsym)));
+    i = 0;
+    while (i < m.nsym) {
+        var sa = checked_read(m.s_na, m.symcap, i);
+        var sb = checked_read(m.s_nb, m.symcap, i);
+        print(cat("symbol ", cat(slice(m.sblob, sa, sb), cat(" ", orear_itoa(checked_read(m.s_mem, m.symcap, i))))));
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+// ---- verifying parser ----
+
+fn orear_pu32(m: OreAr, raw: ptr, n: int, pos: int) -> int {
+    if (pos < 0) { orear_diag(m, "negative read"); return 0; }
+    if (pos + 4 > n) { orear_diag(m, "truncated u32"); return 0; }
+    var v = checked_read(raw, n + 1, pos) + checked_read(raw, n + 1, pos + 1) * 256 + checked_read(raw, n + 1, pos + 2) * 65536 + checked_read(raw, n + 1, pos + 3) * 16777216;
+    return v;
+}
+
+fn orear_pu64(m: OreAr, raw: ptr, n: int, pos: int) -> int {
+    if (pos < 0) { orear_diag(m, "negative read"); return 0; }
+    if (pos + 8 > n) { orear_diag(m, "truncated u64"); return 0; }
+    var lo = checked_read(raw, n + 1, pos) + checked_read(raw, n + 1, pos + 1) * 256 + checked_read(raw, n + 1, pos + 2) * 65536 + checked_read(raw, n + 1, pos + 3) * 16777216;
+    var hi = checked_read(raw, n + 1, pos + 4) + checked_read(raw, n + 1, pos + 5) * 256 + checked_read(raw, n + 1, pos + 6) * 65536 + checked_read(raw, n + 1, pos + 7) * 16777216;
+    return lo + hi * 4294967296;
+}
+
+fn orear_pname(m: OreAr, raw: ptr, n: int, pos: int, nl: int) -> str {
+    var out = "";
+    var k = 0;
+    while (k < nl) {
+        var ch = orear_chr(checked_read(raw, n + 1, pos + k));
+        if (len(ch) == 0) { orear_diag(m, "bad name byte"); return ""; }
+        out = cat(out, ch);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn orear_phash(m: OreAr, raw: ptr, n: int, pos: int) -> str {
+    var out = "";
+    var k = 0;
+    while (k < 32) {
+        var bv = checked_read(raw, n + 1, pos + k);
+        out = cat(out, cat(orear_hexdig(bv / 16), orear_hexdig(bv % 16)));
+        k = k + 1;
+    }
+    return out;
+}
+
+// Parse + verify an OREAR image (hex of the binary form). Returns a fresh
+// archive; check .errs (nonzero = rejected, archive unusable). Every
+// structural fact is re-derived and every hash recomputed; the stored
+// bytes are never trusted.
+fn orear_parse(hex: str) -> OreAr {
+    var m = orear_new();
+    var hn = len(hex);
+    if (hn - (hn / 2) * 2 != 0) { orear_diag(m, "odd image hex"); return m; }
+    var n = hn / 2;
+    var raw = new Arr(n + 1);
+    var i = 0;
+    while (i < n) {
+        var hi = orear_hexval(code(hex, i * 2));
+        var lo = orear_hexval(code(hex, i * 2 + 1));
+        if (hi < 0) { orear_diag(m, "non-hex image byte"); return m; }
+        if (lo < 0) { orear_diag(m, "non-hex image byte"); return m; }
+        checked_write(raw, n + 1, i, hi * 16 + lo);
+        i = i + 1;
+    }
+    // Magic.
+    if (n < 7) { orear_diag(m, "truncated magic"); return m; }
+    var mag = "OREAR1\n";
+    i = 0;
+    while (i < 7) {
+        if (checked_read(raw, n + 1, i) != code(mag, i)) { orear_diag(m, "bad magic"); return m; }
+        i = i + 1;
+    }
+    var pos = 7;
+    var nmem = orear_pu32(m, raw, n, pos);
+    if (m.errs > 0) { return m; }
+    pos = pos + 4;
+    if (nmem > n) { orear_diag(m, "member count exceeds image"); return m; }
+    // Phase 1: record the member/symbol tables (numeric facts only).
+    var t_np = new Arr(n + 1);
+    var t_nl = new Arr(n + 1);
+    var t_sz = new Arr(n + 1);
+    var t_hp = new Arr(n + 1);
+    var mi = 0;
+    while (mi < nmem) {
+        var nl = orear_pu32(m, raw, n, pos);
+        if (m.errs > 0) { return m; }
+        pos = pos + 4;
+        if (nl <= 0) { orear_diag(m, "empty member name"); return m; }
+        if (pos + nl > n) { orear_diag(m, "member name overrun"); return m; }
+        checked_write(t_np, n + 1, mi, pos);
+        checked_write(t_nl, n + 1, mi, nl);
+        pos = pos + nl;
+        var sz = orear_pu64(m, raw, n, pos);
+        if (m.errs > 0) { return m; }
+        pos = pos + 8;
+        if (sz < 0) { orear_diag(m, "negative member size"); return m; }
+        checked_write(t_sz, n + 1, mi, sz);
+        if (pos + 32 > n) { orear_diag(m, "member hash overrun"); return m; }
+        checked_write(t_hp, n + 1, mi, pos);
+        pos = pos + 32;
+        mi = mi + 1;
+    }
+    var nsym = orear_pu32(m, raw, n, pos);
+    if (m.errs > 0) { return m; }
+    pos = pos + 4;
+    if (nsym > n) { orear_diag(m, "symbol count exceeds image"); return m; }
+    var s_np = new Arr(n + 1);
+    var s_nl = new Arr(n + 1);
+    var s_mm = new Arr(n + 1);
+    var si = 0;
+    while (si < nsym) {
+        var snl = orear_pu32(m, raw, n, pos);
+        if (m.errs > 0) { return m; }
+        pos = pos + 4;
+        if (snl <= 0) { orear_diag(m, "empty symbol name"); return m; }
+        if (pos + snl > n) { orear_diag(m, "symbol name overrun"); return m; }
+        checked_write(s_np, n + 1, si, pos);
+        checked_write(s_nl, n + 1, si, snl);
+        pos = pos + snl;
+        var mm = orear_pu32(m, raw, n, pos);
+        if (m.errs > 0) { return m; }
+        pos = pos + 4;
+        if (mm < 0) { orear_diag(m, "negative symbol member"); return m; }
+        if (mm >= nmem) { orear_diag(m, "symbol member out of range"); return m; }
+        checked_write(s_mm, n + 1, si, mm);
+        si = si + 1;
+    }
+    // Bodies must tile [pos, n) exactly: no gaps, no overlap, no trailing.
+    var bend = pos;
+    mi = 0;
+    while (mi < nmem) {
+        bend = bend + checked_read(t_sz, n + 1, mi);
+        mi = mi + 1;
+    }
+    if (bend != n) { orear_diag(m, "body size mismatch"); return m; }
+    // Phase 2: replay through the add paths (dup checks, hash recompute).
+    var body = pos;
+    mi = 0;
+    while (mi < nmem) {
+        var np = checked_read(t_np, n + 1, mi);
+        var nl = checked_read(t_nl, n + 1, mi);
+        var sz = checked_read(t_sz, n + 1, mi);
+        var nm = orear_pname(m, raw, n, np, nl);
+        if (m.errs > 0) { return m; }
+        // Member bytes as hex sliced from the image encoding.
+        var mhex = slice(hex, body * 2, (body + sz) * 2);
+        var idx = orear_add_member(m, nm, 0, len(nm), mhex);
+        if (m.errs > 0) { return m; }
+        var want = slice(hex, checked_read(t_hp, n + 1, mi) * 2, checked_read(t_hp, n + 1, mi) * 2 + 64);
+        if (orear_streq(orear_member_hash(m, idx), 0, 64, want, 0, 64) == 0) { orear_diag(m, "member hash mismatch"); return m; }
+        body = body + sz;
+        mi = mi + 1;
+    }
+    si = 0;
+    while (si < nsym) {
+        var sp = checked_read(s_np, n + 1, si);
+        var sl = checked_read(s_nl, n + 1, si);
+        var sn = orear_pname(m, raw, n, sp, sl);
+        if (m.errs > 0) { return m; }
+        orear_add_sym(m, sn, 0, len(sn), checked_read(s_mm, n + 1, si));
+        if (m.errs > 0) { return m; }
+        si = si + 1;
+    }
+    return m;
+}
+
+// Bound-checked u32/u64 LE readers; diagnose + return 0 on overrun.
+
+
+// Decode a name byte range to str; "" + diag on bad bytes.
+
+// Hex of 32 raw hash bytes at pos.

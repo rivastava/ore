@@ -1,0 +1,9 @@
+struct Box { v: int }
+fn main() -> int {
+    var o = Box(0);
+    region arena {
+        let p = arena.alloc<int>(1);
+        o.v = p;
+    }
+    return o.v;
+}

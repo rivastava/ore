@@ -1,0 +1,25 @@
+struct A {
+    value: int,
+}
+struct B {
+    value: int,
+}
+
+impl A {
+    fn next(self: ptr<A>) -> int {
+        return self.value;
+    }
+}
+impl B {
+    fn next(self: ptr<B>) -> int {
+        return self.value;
+    }
+}
+
+fn main() -> int {
+    var a = A(11);
+    var b = B(22);
+    print(a.next());
+    print(b.next());
+    return 0;
+}

@@ -1,0 +1,15 @@
+// X3-0 N3: copying a consuming closure rejects (would duplicate the
+// one-time obligation across two values aliasing one env).
+#include "../../../stdlib/vec.ore"
+fn sink(v: Vec<int>) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var f = fn() -> int captures[move v] { sink(v); return 7; };
+    var g = f;
+    var h = f;
+    print(g() + h());
+    return 0;
+}

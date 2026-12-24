@@ -1,0 +1,17 @@
+fn main() -> int {
+  // force register pressure with many live narrow values to spill
+  var a0: u8 = 1 as u8; var a1: u8 = 2 as u8; var a2: u8 = 3 as u8; var a3: u8 = 4 as u8;
+  var a4: u8 = 5 as u8; var a5: u8 = 6 as u8; var a6: u8 = 7 as u8; var a7: u8 = 8 as u8;
+  var b0: u16 = 100 as u16; var b1: u16 = 200 as u16; var b2: u16 = 300 as u16; var b3: u16 = 400 as u16;
+  var b4: u16 = 500 as u16; var b5: u16 = 600 as u16; var b6: u16 = 700 as u16; var b7: u16 = 800 as u16;
+  var c0: u32 = 1000 as u32; var c1: u32 = 2000 as u32; var c2: u32 = 3000 as u32; var c3: u32 = 4000 as u32;
+  var sum: int = 0;
+  sum = sum + (a0 as int); sum = sum + (a1 as int); sum = sum + (a2 as int); sum = sum + (a3 as int);
+  sum = sum + (a4 as int); sum = sum + (a5 as int); sum = sum + (a6 as int); sum = sum + (a7 as int);
+  sum = sum + (b0 as int); sum = sum + (b1 as int); sum = sum + (b2 as int); sum = sum + (b3 as int);
+  sum = sum + (b4 as int); sum = sum + (b5 as int); sum = sum + (b6 as int); sum = sum + (b7 as int);
+  sum = sum + (c0 as int); sum = sum + (c1 as int); sum = sum + (c2 as int); sum = sum + (c3 as int);
+  print(sum);
+  if (sum == 14336) { print(1); } else { print(0); }
+  return 0;
+}

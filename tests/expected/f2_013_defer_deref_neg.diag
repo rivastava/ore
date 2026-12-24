@@ -1,0 +1,1 @@
+type error: raw deref in safe code: requires unsafe(Cap)

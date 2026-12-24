@@ -1,0 +1,5 @@
+fn foo() -> int { return 1; }
+fn main() -> int {
+    print(foo());
+    return 0;
+}

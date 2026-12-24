@@ -1,0 +1,13 @@
+struct FPBox { x: f64, y: f32, z: f64 }
+fn main() -> int {
+  var b = FPBox(1.5, 2.5 as f32, 3.5);
+  print(b.x);
+  print(b.y);
+  print(b.z);
+  b.y = 9.5 as f32;
+  print(b.y);
+  b.x = 7.5;
+  print(b.x);
+  if (b.y == 9.5 as f32) { print(1); } else { print(0); }
+  return 0;
+}

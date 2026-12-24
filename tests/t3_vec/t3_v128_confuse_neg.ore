@@ -1,0 +1,7 @@
+// negative: V128<i32> and V128<f32> are distinct identities.
+// Expected: RC=1 (type error, not silent reinterpretation).
+fn f(a: V128<i32>, b: V128<f32>) -> int {
+    a = b;
+    return 0;
+}
+fn main() -> int { return 0; }

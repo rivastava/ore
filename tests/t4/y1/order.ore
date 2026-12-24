@@ -1,0 +1,50 @@
+// Y1 §12 await-order: A runs before registration; B cannot run until
+// resume and runs exactly once. A second post-completion poll skips
+// (terminal-skip 103) without re-running B.
+#include "../../../stdlib/async.ore"
+struct St {
+    a: int,
+    b: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<St>(sid, St(0, 0));
+            match (ra) {
+                SyncOk(t) => {
+                    var ida = t.id;
+                    var st = t.state;
+                    print(showi(sched_poll(sid, ida)));
+                    st.a = 1;
+                    print(st.a);
+                    print(showi(async_sleep_register(ida, 600, 1)));
+                    print(st.b);
+                    print(showi(async_mock_advance(600)));
+                    print(showi(sched_poll(sid, ida)));
+                    st.b = st.a + 1;
+                    print(st.b);
+                    print(showi(task_note_done(ida, 0)));
+                    print(st.b - st.a);
+                    print(showi(sched_poll(sid, ida)));
+                    print(st.b);
+                    var rj = task_join<St>(&t);
+                    match (rj) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}

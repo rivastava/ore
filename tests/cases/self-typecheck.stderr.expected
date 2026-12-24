@@ -1,0 +1,36 @@
+Seq
+  Var x
+    Int 10
+  Seq
+    If
+      Bin11
+        Var x
+        Int 3
+      Seq
+        Assign x
+          Bin0
+            Var x
+            Int 2
+        Nop
+      Seq
+        Assign x
+          Bin1
+            Var x
+            Int 1
+        Nop
+    Seq
+      While
+        Bin10
+          Var x
+          Int 20
+        Seq
+          Assign x
+            Bin0
+              Var x
+              Int 1
+          Nop
+      Seq
+        Return
+          Var x
+        Nop
+type error: arithmetic on non-numeric or mismatched types

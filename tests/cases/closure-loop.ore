@@ -1,7 +1,7 @@
 fn main() -> int {
     var total = 0;
     for (var i = 0; i < 5; i = i + 1) {
-        var f = fn() -> int { return i * 2; };
+        var f = fn() -> int captures[&i] { return i * 2; };
         total = total + f();
     }
     print(total);

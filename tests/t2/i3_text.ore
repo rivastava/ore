@@ -1,0 +1,135 @@
+// i3_text.ore — the text boundary proof (BLK-T2-01). File data is bytes;
+// text is a validated boundary. A file with an embedded NUL is REJECTED
+// loudly (Err(NotText)) because every downstream str operation would stop
+// at that byte — the pre-migration silent-truncation hazard is now a loud
+// verdict. NUL-free text round-trips exactly, empty text is valid, and a
+// missing file stays NotFound. Hosted only (needs real files).
+#include "../../stdlib/vec.ore"
+#include "../../stdlib/textio.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+// Write n bytes from a byte range into a fresh file: create, completion
+// loop, exactly one close (a Handle is consumed exactly once, so the close
+// sits on the single exit path, never inside the loop), then the verdict.
+fn write_file(path: str, buf: Slice<u8>, n: int) -> int {
+    var c = vfs_create(path, cap_root(2));
+    match (c) {
+        Ok(h) => { return write_rest(h, buf, n); }
+        Err(e3) => { return 1; }
+    }
+    return 1;
+}
+fn write_rest(h: Handle, buf: Slice<u8>, n: int) -> int {
+    var done = 0;
+    var failed = 0;
+    while (done < n) {
+        var w = vfs_write_off(&h, buf, done, n - done);
+        match (w) {
+            Ok(k) => {
+                if (k == 0) { failed = 1; done = n; }
+                if (k > 0) { done = done + k; }
+            }
+            Err(e) => { failed = 1; done = n; }
+        }
+    }
+    var cf = vfs_close(h);
+    if (failed == 1) { return 1; }
+    match (cf) {
+        Ok(x) => { return 0; }
+        Err(e2) => { return 1; }
+    }
+    return 1;
+}
+
+fn main() -> int {
+    var np = 0;
+    // 1: NUL-free text round-trips exactly (empty file first).
+    var emptyb = bytebuf_zeroed(1);
+    if (write_file("build/t2/i3_text_empty.txt", bytebuf_as_slice(&emptyb), 0) == 0) { np = np + 1; } else { tdb_fail("FAIL emptyW"); }
+    var te = vfs_read_text("build/t2/i3_text_empty.txt", cap_root(2));
+    match (te) {
+        Ok(s) => {
+            if (len(s) == 0) { np = np + 1; } else { tdb_fail("FAIL emptyV"); }
+        }
+        Err(e0) => { tdb_fail("FAIL emptyE"); }
+    }
+    // 2: ordinary text (letters, newline, UTF-8 2-byte char) reads exactly.
+    var good = "hi there\n\\xC3\\xA9\n";
+    var gb = bytebuf_from_str(good);
+    var gn = bytebuf_len(&gb);
+    if (write_file("build/t2/i3_text_good.txt", bytebuf_as_slice(&gb), gn) == 0) { np = np + 1; } else { tdb_fail("FAIL goodW"); }
+    var tg = vfs_read_text("build/t2/i3_text_good.txt", cap_root(2));
+    match (tg) {
+        Ok(s2) => {
+            if (len(s2) == gn) { np = np + 1; } else { tdb_fail("FAIL goodLen"); }
+            if (strcmp(s2, good) == 0) { np = np + 1; } else { tdb_fail("FAIL goodEq"); }
+        }
+        Err(e1) => { tdb_fail("FAIL goodE"); }
+    }
+    // 3: a file with an embedded NUL is NotText, never silently truncated.
+    var badb = bytebuf_zeroed(8);
+    var bad = bytebuf_as_slice(&badb);
+    var w0 = bytebuf_set(&mut badb, 0, 65);
+    var w1 = bytebuf_set(&mut badb, 1, 66);
+    var w2 = bytebuf_set(&mut badb, 2, 0);
+    var w3 = bytebuf_set(&mut badb, 3, 67);
+    var w4 = bytebuf_set(&mut badb, 4, 68);
+    if (write_file("build/t2/i3_text_nul.txt", bytebuf_as_slice(&badb), 5) == 0) { np = np + 1; } else { tdb_fail("FAIL nulW"); }
+    var tn = vfs_read_text("build/t2/i3_text_nul.txt", cap_root(2));
+    match (tn) {
+        Ok(s3) => { tdb_fail("FAIL nulTrunc"); }
+        Err(e2) => {
+            match (e2) {
+                NotText => { np = np + 1; }
+                _ => { tdb_fail("FAIL nulE"); }
+            }
+        }
+    }
+    // 4: NUL at the very first byte is also NotText (not an empty read).
+    var zerb = bytebuf_zeroed(4);
+    var q0 = bytebuf_set(&mut zerb, 1, 90);
+    if (write_file("build/t2/i3_text_nul0.txt", bytebuf_as_slice(&zerb), 4) == 0) { np = np + 1; } else { tdb_fail("FAIL nul0W"); }
+    var tz = vfs_read_text("build/t2/i3_text_nul0.txt", cap_root(2));
+    match (tz) {
+        Ok(s4) => { tdb_fail("FAIL nul0Trunc"); }
+        Err(e3) => {
+            match (e3) {
+                NotText => { np = np + 1; }
+                _ => { tdb_fail("FAIL nul0E"); }
+            }
+        }
+    }
+    // 5: a missing file stays NotFound (the boundary adds no verdicts).
+    var tm = vfs_read_text("build/t2/i3_text_missing.txt", cap_root(2));
+    match (tm) {
+        Ok(s5) => { tdb_fail("FAIL missingOk"); }
+        Err(e4) => {
+            match (e4) {
+                NotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL missingE"); }
+            }
+        }
+    }
+    // 6: the boundary's own validator: NUL-free bytes are text, a single
+    // NUL is not (all positions of the domain are examined).
+    var okb = bytebuf_zeroed(16);
+    var ok = 1;
+    var i = 0;
+    while (i < 16) {
+        var r = bytebuf_set(&mut okb, i, ((i * 7 + 1) & 255));
+        i = i + 1;
+    }
+    var okv = bytebuf_as_slice(&okb);
+    // (i*7+1)&255 is never 0 for i in 0..15 (values 1,8,15,...), so this
+    // range is NUL-free by construction.
+    if (text_is_text(okv, 16) == 1) { np = np + 1; } else { tdb_fail("FAIL validText"); }
+    var nz = bytebuf_set(&mut okb, 9, 0);
+    if (text_is_text(bytebuf_as_slice(&okb), 16) == 0) { np = np + 1; } else { tdb_fail("FAIL nulText"); }
+    print("I3-TEXT-OK");
+    print(np);
+    return 0;
+}

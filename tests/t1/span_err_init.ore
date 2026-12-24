@@ -1,0 +1,8 @@
+fn broken2() -> int {
+    var q : int = true;
+    return q;
+}
+fn main() -> int {
+    print(broken2());
+    return 0;
+}

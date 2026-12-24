@@ -1,0 +1,21 @@
+// a1_malformed: every bad shape fails loudly with its owning code and
+// changes no state (final SELECT proves row 1 intact).
+#include "sql.ore"
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_mal.db", "build/t5/a1_mal.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 5, 6)"));
+    print(sql_exec(&mut db, &mut sess, "select a b FROM kv WHERE id = 1"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = "));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 2)"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO t2 VALUES (1, 2, 3)"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1000000, 1, 2)"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 1000000, 2)"));
+    print(sql_exec(&mut db, &mut sess, "DELETE FROM kv WHERE id = 1"));
+    print(sql_exec(&mut db, &mut sess, "DROP TABLE kv"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 1 AND a = 2"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 2, 3); DROP"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 1"));
+    return 0;
+}

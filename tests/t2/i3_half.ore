@@ -1,0 +1,30 @@
+// i3_half.ore — I3 half-present pair adjudication: a database file whose
+// WAL is missing (or a WAL whose database is missing) is Corrupt loudly.
+// Never half-initialized over, never silently formatted. The harness sets
+// up the two broken states (file surgery is scaffolding; the verdict is
+// the engine's).
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_file("build/t2/i3_half.db", "build/t2/i3_half.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a) => { tdb_fail("FAIL expected-corrupt"); }
+        StErr(e) => {
+            match (e) {
+                TdbCorrupt => { np = np + 1; }
+                TdbNotFound => { tdb_fail("FAIL formatted-over"); }
+                _ => { tdb_fail("FAIL wrong-reason"); }
+            }
+        }
+    }
+    print("I3-HALF-OK");
+    print(np);
+    return 0;
+}

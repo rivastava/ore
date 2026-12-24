@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "stdlib/sha256.ore"
+#include "pkg_graph.ore"
+extern fn ore_argc()->int;
+extern fn ore_arg(i:int)->str;
+fn pg_fail(s:str,rc:int)->int {var msg=cat("ore_pkg: ",cat(s,"\n"));write_bytes(msg,len(msg));return rc;}
+fn pg_graph_error(s:str)->int {return pg_fail(s,1);}
+fn pg_verify_record(tab:PgTable,s:str,r:int,stamp:str)->int {
+    var n=tab.size;if(checked_read(tab.tag,n,r)!=84){return 0;}
+    return pg_span_eq(s,checked_read(tab.d,n,r),checked_read(tab.e,n,r),stamp,0,len(stamp));
+}
+fn pg_run(cmd:str,s:str)->int {
+    var count=pg_count(s);if(count<1){return pg_fail("bad or unsupported package snapshot",2);}
+    var tab=pg_new(count);pg_load(tab,s);
+    var nr=ore_argc()-3;if(tab.roots!=nr){return pg_fail("root count differs from request",2);}
+    var i=0;var ri=0;
+    while(i<count){if(checked_read(tab.tag,count,i)==82){var req=ore_arg(3+ri);
+        if(pg_span_eq(s,checked_read(tab.a,count,i),checked_read(tab.b,count,i),req,0,len(req))==0){return pg_fail("root differs from request",2);}ri=ri+1;}i=i+1;}
+    if(pg_sort(tab,s)==0){return pg_fail("duplicate package member",2);}
+    if(dev_equal(cmd,"graph")==1){return pg_graph(tab,s);}
+    if(nr!=1){return pg_fail("exactly one package required",2);}
+    var d=pg_id(tab,s);var n=pg_count_members(tab,s);var nn=dev_number(n);
+    var stamp=cat("identity=",cat(d,cat("\nfiles=",cat(nn,"\n"))));
+    if(dev_equal(cmd,"id")==1){print(cat(d,cat("  files=",nn)));return 0;}
+    if(dev_equal(cmd,"record")==1){print(cat("identity=",d));print(cat("files=",nn));return 0;}
+    if(dev_equal(cmd,"verify")==1){
+        var r=pg_marker(tab,s);if(r<0){return pg_fail("no .orepkg_id (record first)",1);}
+        if(pg_verify_record(tab,s,r,stamp)==0){return pg_fail("MISMATCH: package bytes, names or record",1);}
+        print(cat("verify: OK ",cat(d,cat(" files=",nn))));return 0;
+    }
+    return pg_fail("unknown command",2);
+}
+fn main()->int {
+    if(ore_argc()<4){return pg_fail("usage: ore_pkg (id|record|verify|graph) root...",2);}
+    var cmd=ore_arg(1);
+    if(dev_equal(cmd,"id")==0 && dev_equal(cmd,"record")==0 && dev_equal(cmd,"verify")==0 && dev_equal(cmd,"graph")==0){return pg_fail("unknown command",2);}
+    var rd=vfs_read_text(ore_arg(2),cap_root(2));match(rd){
+        Ok(s)=>{return pg_run(cmd,s);}
+        Err(e)=>{return pg_fail("cannot read complete snapshot",2);}
+    }return 2;
+}

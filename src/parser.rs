@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::lexer::{lex, Span, TokKind, Token, token_name};
+// parser supports Handle as move-only via is_copyable (see ast.rs)
 
 pub struct Parser {
     toks: Vec<Token>,
@@ -49,6 +50,19 @@ impl Parser {
 
     fn at(&self, k: &TokKind) -> bool {
         std::mem::discriminant(self.cur().kind()) == std::mem::discriminant(k)
+    }
+
+    fn at_ident(&self, s: &str) -> bool {
+        matches!(&self.cur().kind, TokKind::Ident(n) if n == s)
+    }
+
+    fn eat_ident(&mut self, s: &str) -> bool {
+        if self.at_ident(s) {
+            self.bump();
+            true
+        } else {
+            false
+        }
     }
 
     fn eat(&mut self, k: &TokKind) -> bool {
@@ -103,6 +117,7 @@ impl Parser {
                 name,
                 variants: vec![],
                 span: self.cur().span,
+                decl_id: crate::ast::DeclId::new(0, prog.enums.len() as u32),
             });
             self.pos = save;
         }
@@ -136,15 +151,17 @@ impl Parser {
                 name,
                 fields: vec![],
                 span: self.cur().span,
+                decl_id: crate::ast::DeclId::new(0, prog.structs.len() as u32),
             });
             self.pos = save;
         }
         for i in struct_pos {
             let save = self.pos;
             self.pos = i;
-            let sd = self.parse_struct()?;
-            // replace the placeholder with the fully parsed decl
+            let mut sd = self.parse_struct()?;
+            // replace the placeholder with the fully parsed decl, preserving canonical DeclId
             let idx = self.struct_ids[&sd.name] as usize;
+            sd.decl_id = crate::ast::DeclId::new(0, idx as u32);
             prog.structs[idx] = sd;
             self.pos = save;
         }
@@ -162,13 +179,45 @@ impl Parser {
         for i in enum_pos {
             let save = self.pos;
             self.pos = i;
-            let ed = self.parse_enum()?;
+            let mut ed = self.parse_enum()?;
             let idx = self.enum_ids[&ed.name] as usize;
+            ed.decl_id = crate::ast::DeclId::new(0, idx as u32);
             prog.enums[idx] = ed;
             self.pos = save;
         }
-        // phase 2: functions
+        // phase 2: functions — also skip `static` decls (ignored at Rust layer; layout.ore handles them via layout)
         while !self.at(&TokKind::Eof) {
+            if self.at_ident("static") {
+                // static NAME: Ty [= init];
+                self.bump();
+                if let TokKind::Ident(_) = &self.cur().kind { self.bump(); }
+                if self.at(&TokKind::Colon) {
+                    self.bump();
+                    let _ = self.parse_type();
+                    if self.at(&TokKind::Eq) {
+                        self.bump();
+                        let _ = self.parse_expr();
+                    }
+                    let _ = self.eat(&TokKind::Semicolon);
+                }
+                continue;
+            }
+            if self.at_ident("extern") {
+                let nxt = self.toks.get(self.pos + 1).map(|t| t.kind.clone());
+                if matches!(nxt, Some(TokKind::Ident(ref n)) if n == "static") || matches!(nxt, Some(_)) && false {
+                    // extern static NAME: Ty;
+                    self.bump(); // extern
+                    if self.at_ident("static") { self.bump(); }
+                    if let TokKind::Ident(_) = &self.cur().kind { self.bump(); }
+                    if self.at(&TokKind::Colon) {
+                        self.bump();
+                        let _ = self.parse_type();
+                        let _ = self.eat(&TokKind::Semicolon);
+                    }
+                    continue;
+                }
+                // otherwise extern fn — let parse_fn handle extern
+            }
             if self.at(&TokKind::Struct) {
                 self.parse_struct()?; // skip, already collected
                 continue;
@@ -177,8 +226,47 @@ impl Parser {
                 self.parse_enum()?; // skip, already collected
                 continue;
             }
+            if self.at(&TokKind::Trait) {
+                // trait Eq<T> { fn eq(...); } — minimal witness, not chalk/SLG
+                self.bump();
+                if let TokKind::Ident(_) = &self.cur().kind { self.bump(); }
+                if self.at(&TokKind::Lt) {
+                    self.bump();
+                    while !self.at(&TokKind::Gt) && !self.at(&TokKind::Eof) { self.bump(); }
+                    self.eat(&TokKind::Gt);
+                }
+                if self.at(&TokKind::LBrace) {
+                    self.bump();
+                    let mut depth: i32 = 1;
+                    while depth > 0 && !self.at(&TokKind::Eof) {
+                        if self.at(&TokKind::LBrace) { depth += 1; }
+                        if self.at(&TokKind::RBrace) { depth -= 1; }
+                        self.bump();
+                    }
+                }
+                continue;
+            }
+            if self.at(&TokKind::Impl) {
+                self.bump();
+                while !self.at(&TokKind::LBrace) && !self.at(&TokKind::Eof) { self.bump(); }
+                if self.at(&TokKind::LBrace) {
+                    self.bump();
+                    let mut depth: i32 = 1;
+                    while depth > 0 && !self.at(&TokKind::Eof) {
+                        if self.at(&TokKind::LBrace) { depth += 1; }
+                        if self.at(&TokKind::RBrace) { depth -= 1; }
+                        self.bump();
+                    }
+                }
+                continue;
+            }
+
             match self.parse_fn() {
-                Ok(f) => prog.fns.push(f),
+                Ok(mut f) => {
+                    // S3-A canonical DeclId: dense index at parse time, not address
+                    f.decl_id = crate::ast::DeclId::new(0, prog.fns.len() as u32);
+                    prog.fns.push(f);
+                },
                 Err(e) => {
                     let sp = self.cur().span;
                     self.errors.push((e, sp));
@@ -222,7 +310,7 @@ impl Parser {
             }
         }
         self.expect(&TokKind::RBrace, "'}'")?;
-        Ok(crate::ast::StructDecl { name, fields, span })
+        Ok(crate::ast::StructDecl { name, fields, span, decl_id: crate::ast::DeclId::new(0, 0) })
     }
 
     fn parse_enum(&mut self) -> PResult<crate::ast::EnumDecl> {
@@ -283,7 +371,7 @@ impl Parser {
             }
         }
         self.expect(&TokKind::RBrace, "'}'")?;
-        Ok(crate::ast::EnumDecl { name, variants, span })
+        Ok(crate::ast::EnumDecl { name, variants, span, decl_id: crate::ast::DeclId::new(0, 0) })
     }
 
     // match (expr) { Variant(a, b) => { ... }, _ => { ... } }
@@ -382,6 +470,12 @@ impl Parser {
                     )),
                 };
                 self.bump();
+                // S3-D bound `T:Eq` – consume `:Trait` if present
+                if self.at(&TokKind::Colon) {
+                    self.bump();
+                    if let TokKind::Ident(_) = &self.cur().kind { self.bump(); }
+                    else if self.at(&TokKind::Trait) || self.at(&TokKind::Impl) { self.bump(); }
+                }
                 tparams.push(tp);
                 if !self.eat(&TokKind::Comma) {
                     break;
@@ -427,38 +521,121 @@ impl Parser {
                 body: Vec::new(),
                 span,
                 is_extern: true,
+                decl_id: crate::ast::DeclId::new(0, 0),
             });
         }
         self.expect(&TokKind::LBrace, "'{'")?;
         let body = self.parse_block_body()?;
         self.cur_tparams = save_tp;
-        Ok(FnDecl { name, tparams, params, ret, body, span, is_extern: false })
+        Ok(FnDecl { name, tparams, params, ret, body, span, is_extern: false, decl_id: crate::ast::DeclId::new(0, 0) })
     }
 
     fn parse_type(&mut self) -> PResult<Ty> {
+        // Borrow type: &T / &mut T
+        if self.at(&TokKind::Amp) {
+            self.bump(); // &
+            let is_mut = if self.at(&TokKind::Mut) {
+                self.bump();
+                true
+            } else if self.at_ident("mut") {
+                self.bump();
+                true
+            } else { false };
+            let inner = self.parse_type()?;
+            return Ok(if is_mut { crate::ast::ref_mut_intern(inner) } else { crate::ast::ref_intern(inner) });
+        }
+        // Fixed-size array type: [N]T  recursive, N in 1..1_048_576
+        if self.at(&TokKind::LBracket) {
+            self.bump(); // '['
+            let len = match &self.cur().kind {
+                TokKind::Int(v) => *v,
+                _ => return Err(format!("expected array length, found {}", token_name(&self.cur().kind))),
+            };
+            self.bump();
+            self.expect(&TokKind::RBracket, "']'")?;
+            if len < 1 || len > 1_048_576 {
+                return Err(format!("array size {} out of range (1..1048576)", len));
+            }
+            let elem = self.parse_type()?;
+            return Ok(crate::ast::array_intern(len, elem));
+        }
+        // Slice<T>  — fat {ptr,len} 16B, distinct Ty
+        if self.at_ident("Slice") {
+            if let Some(TokKind::Lt) = self.toks.get(self.pos + 1).map(|t| &t.kind) {
+                self.bump(); // Slice
+                self.bump(); // <
+                let inner = self.parse_type()?;
+                // optional Space param for wrong-space slice tests: Slice<T, Space>
+                if self.eat(&TokKind::Comma) {
+                    let space_name = match &self.cur().kind {
+                        TokKind::Ident(n) => n.clone(),
+                        _ => return Err(format!("expected Space name after ',' in Slice<>, found {}", token_name(&self.cur().kind))),
+                    };
+                    self.bump();
+                    let space = crate::ast::Space::from_str(&space_name).ok_or_else(|| format!("unknown Space '{}' in Slice<>, expected one of Heap,TaskImage,DYN,Device,PageTable,AllocArena,GuardPage", space_name))?;
+                    self.expect(&TokKind::Gt, "'>'")?;
+                    // Space for Slice is tracked via provenance, but type still Slice<T>
+                    // We could encode Space via Slice table extension, but for now keep elem-only
+                    let _ = space;
+                    return Ok(crate::ast::slice_intern(inner));
+                }
+                self.expect(&TokKind::Gt, "'>'")?;
+                return Ok(crate::ast::slice_intern(inner));
+            }
+        }
+        // Arena type
+        if self.at(&TokKind::Arena) {
+            self.bump();
+            return Ok(Ty::Arena);
+        }
+        // Cap type (S2.5: opaque move-only authority handle)
+        if self.at(&TokKind::Cap) {
+            self.bump();
+            return Ok(Ty::Cap);
+        }
+        // Atomic<T> type (S2.6)
+        if self.at_ident("Atomic") {
+            if let Some(TokKind::Lt) = self.toks.get(self.pos + 1).map(|t| &t.kind) {
+                self.bump(); // Atomic
+                self.bump(); // <
+                let inner = self.parse_type()?;
+                self.expect(&TokKind::Gt, "'>'")?;
+                return Ok(crate::ast::atomic_intern(inner));
+            }
+        }
         let t = match self.cur().kind {
             TokKind::IntTy => Ty::Int,
             TokKind::FloatTy => Ty::Float,
             TokKind::BoolTy => Ty::Bool,
             TokKind::StrTy => Ty::Str,
             TokKind::PtrTy => {
-                // ptr<TypeName> or ptr
+                // ptr<T> or ptr<T,Space>  (default Heap)
                 if let Some(TokKind::Lt) = self.toks.get(self.pos + 1).map(|t| &t.kind) {
-                    let n = match &self.toks.get(self.pos + 2).map(|t| t.kind.clone()) {
-                        Some(TokKind::Ident(n)) => n.clone(),
-                        _ => return Err("expected type name after 'ptr<'".to_string()),
-                    };
                     self.bump(); // ptr
                     self.bump(); // <
-                    self.bump(); // ident
+                    let inner = self.parse_type()?;
+                    if self.at(&TokKind::Comma) {
+                        self.bump(); // ,
+                        let space_name = match &self.cur().kind {
+                            TokKind::Ident(n) => n.clone(),
+                            _ => return Err(format!("expected Space name after ',' in ptr<>, found {}", token_name(&self.cur().kind))),
+                        };
+                        self.bump();
+                        let space = crate::ast::Space::from_str(&space_name).ok_or_else(|| format!("unknown Space '{}' in ptr<>, expected one of Heap,TaskImage,DYN,Device,PageTable,AllocArena,GuardPage", space_name))?;
+                        self.expect(&TokKind::Gt, "'>'")?;
+                        return Ok(crate::ast::ptr_space_intern(inner, space));
+                    }
                     self.expect(&TokKind::Gt, "'>'")?;
-                    if let Some(&id) = self.struct_ids.get(&n) {
-                        return Ok(Ty::PtrStruct(id));
+                    // legacy mapping for backward compat
+                    match inner {
+                        Ty::Struct(id) => return Ok(Ty::PtrStruct(id)),
+                        Ty::TypeParam(idx) => return Ok(Ty::PtrT(idx)),
+                        Ty::Float | Ty::F32 | Ty::F64 => return Ok(Ty::PtrF),
+                        _ => {
+                            // generic ptr<T> where T is primitive or Slice etc. -> encode as PtrSpace<T,Heap>
+                            return Ok(crate::ast::ptr_space_intern(inner, crate::ast::Space::Heap));
+                        }
                     }
-                    if let Some(pos) = self.cur_tparams.iter().position(|t| *t == n) {
-                        return Ok(Ty::PtrT(pos as u32));
-                    }
-                    return Err(format!("unknown type '{}' in ptr<>", n));
                 }
                 Ty::Ptr
             }
@@ -501,6 +678,64 @@ impl Parser {
                 return Ok(Ty::Closure(id));
             }
             _ => {
+                // primitive width types as Ident (i8..f64)
+                if let TokKind::Ident(n) = &self.cur().kind {
+                    match n.as_str() {
+                        "i8" => {
+                            self.bump();
+                            return Ok(Ty::I8);
+                        }
+                        "i16" => {
+                            self.bump();
+                            return Ok(Ty::I16);
+                        }
+                        "i32" => {
+                            self.bump();
+                            return Ok(Ty::I32);
+                        }
+                        "i64" => {
+                            self.bump();
+                            return Ok(Ty::I64);
+                        }
+                        "u8" => {
+                            self.bump();
+                            return Ok(Ty::U8);
+                        }
+                        "u16" => {
+                            self.bump();
+                            return Ok(Ty::U16);
+                        }
+                        "u32" => {
+                            self.bump();
+                            return Ok(Ty::U32);
+                        }
+                        "u64" => {
+                            self.bump();
+                            return Ok(Ty::U64);
+                        }
+                        "isize" => {
+                            self.bump();
+                            return Ok(Ty::Isize);
+                        }
+                        "usize" => {
+                            self.bump();
+                            return Ok(Ty::Usize);
+                        }
+                        "char" => {
+                            self.bump();
+                            return Ok(Ty::Char);
+                        }
+                        "f32" => {
+                            self.bump();
+                            return Ok(Ty::F32);
+                        }
+                        "f64" => {
+                            self.bump();
+                            return Ok(Ty::F64);
+                        }
+                        _ => {}
+                    }
+                }
                 // struct/enum type name or generic type parameter
                 if let TokKind::Ident(n) = &self.cur().kind {
                     if let Some(&id) = self.struct_ids.get(n) {
@@ -570,6 +805,53 @@ impl Parser {
     fn parse_stmt(&mut self) -> PResult<Stmt> {
         let span = self.cur().span;
         match &self.cur().kind {
+            TokKind::Unsafe => {
+                self.bump(); // unsafe
+                // unsafe(cap) { ... }  or  unsafe { ... } (missing cap -> error later in s2)
+                let cap = if self.eat(&TokKind::LParen) {
+                    let name = match &self.cur().kind {
+                        TokKind::Ident(n) => n.clone(),
+                        TokKind::Cap => "Cap".to_string(),
+                        _ => return Err(format!("expected cap variable in unsafe(), found {}", token_name(&self.cur().kind))),
+                    };
+                    self.bump();
+                    self.expect(&TokKind::RParen, "')'")?;
+                    name
+                } else if self.at(&TokKind::Cap) {
+                    self.bump();
+                    // unsafe Cap { ... } syntax - no named cap, use placeholder
+                    "".to_string()
+                } else {
+                    // bare unsafe { ... } - missing cap, will be flagged by s2
+                    "".to_string()
+                };
+                self.expect(&TokKind::LBrace, "'{'")?;
+                let body = self.parse_block_body()?;
+                return Ok(Stmt::Unsafe { cap, body, span });
+            }
+            TokKind::Region => {
+                self.bump();
+                let arena_name = match &self.cur().kind {
+                    TokKind::Ident(n) => n.clone(),
+                    _ => return Err(format!("expected arena name after 'region', found {}", token_name(&self.cur().kind))),
+                };
+                self.bump();
+                self.expect(&TokKind::LBrace, "'{'")?;
+                let body = self.parse_block_body()?;
+                return Ok(Stmt::Region { arena: arena_name, body, span });
+            }
+            TokKind::Destroy => {
+                self.bump();
+                self.expect(&TokKind::LParen, "'('")?;
+                let arena_name = match &self.cur().kind {
+                    TokKind::Ident(n) => n.clone(),
+                    _ => return Err(format!("expected arena variable in destroy(), found {}", token_name(&self.cur().kind))),
+                };
+                self.bump();
+                self.expect(&TokKind::RParen, "')'")?;
+                self.expect(&TokKind::Semicolon, "';'")?;
+                return Ok(Stmt::Destroy { arena: arena_name, span });
+            }
             TokKind::Let | TokKind::Var => {
                 let mutable = matches!(self.cur().kind, TokKind::Var);
                 self.bump();
@@ -583,6 +865,13 @@ impl Parser {
                 } else {
                     None
                 };
+                // `let a: [4]u8;` or `var s: S;` without initializer is allowed for stack-allocated types
+                // (front.ore handles via slot; Rust allocates heap of sizeof(ty) and ignores init)
+                if self.at(&TokKind::Semicolon) {
+                    self.bump();
+                    let dummy = Expr::Null(span);
+                    return Ok(Stmt::Let { name, ty, init: dummy, mutable, span });
+                }
                 self.expect(&TokKind::Eq, "'='")?;
                 let init = self.parse_expr()?;
                 self.expect(&TokKind::Semicolon, "';'")?;
@@ -783,27 +1072,43 @@ impl Parser {
         self.parse_expr()
     }
 
-    fn parse_unary(&mut self) -> PResult<Expr> {
+    fn parse_unary_no_as(&mut self) -> PResult<Expr> {
         let span = self.cur().span;
         match &self.cur().kind {
             TokKind::Minus => {
                 self.bump();
-                let e = self.parse_unary()?;
+                let e = self.parse_unary_no_as()?;
                 Ok(Expr::Un(UnOp::Neg, Box::new(e), span))
             }
             TokKind::Bang => {
                 self.bump();
-                let e = self.parse_unary()?;
+                let e = self.parse_unary_no_as()?;
                 Ok(Expr::Un(UnOp::Not, Box::new(e), span))
             }
             TokKind::Tilde => {
                 self.bump();
-                let e = self.parse_unary()?;
+                let e = self.parse_unary_no_as()?;
                 Ok(Expr::Un(UnOp::BitNot, Box::new(e), span))
+            }
+            TokKind::Amp => {
+                self.bump();
+                let is_mut = if self.at(&TokKind::Mut) {
+                    self.bump();
+                    true
+                } else if self.at_ident("mut") {
+                    self.bump();
+                    true
+                } else { false };
+                let inner = self.parse_unary_no_as()?;
+                Ok(Expr::Ref { mutable: is_mut, expr: Box::new(inner), span })
+            }
+            TokKind::Star => {
+                self.bump();
+                let inner = self.parse_unary_no_as()?;
+                Ok(Expr::Deref(Box::new(inner), span))
             }
             _ => {
                 let mut e = self.parse_primary()?;
-                // postfix indexing: base[index], field access base.name, call base(args)
                 loop {
                     if self.at(&TokKind::LBracket) {
                         self.bump();
@@ -820,8 +1125,26 @@ impl Parser {
                         self.bump();
                         let s = e.span();
                         e = Expr::Field(Box::new(e), fname, s);
+                    } else if self.at(&TokKind::Lt) && matches!(&e, Expr::Field(_, fname, _) if fname == "alloc") && self.looks_like_type_arg(self.pos + 1) {
+                        // arena.alloc<T>(val)
+                        self.bump(); // <
+                        let ty = self.parse_type()?;
+                        self.expect(&TokKind::Gt, "'>'")?;
+                        self.expect(&TokKind::LParen, "'('")?;
+                        let val = self.parse_expr()?;
+                        self.expect(&TokKind::RParen, "')'")?;
+                        let arena_name = if let Expr::Field(base, _, _) = &e {
+                            if let Expr::Var(n, _) = &**base {
+                                n.clone()
+                            } else {
+                                return Err("arena alloc base must be variable".to_string());
+                            }
+                        } else {
+                            return Err("invalid arena alloc".to_string());
+                        };
+                        let sp = e.span();
+                        e = Expr::ArenaAlloc { arena: arena_name, ty, val: Box::new(val), span: sp };
                     } else if self.at(&TokKind::LParen) {
-                        // call on an expression (closure stored in a var/field)
                         let base = e;
                         self.bump();
                         let mut args = Vec::new();
@@ -836,13 +1159,77 @@ impl Parser {
                         self.expect(&TokKind::RParen, "')'")?;
                         let s = base.span();
                         e = Expr::CallExpr(Box::new(base), args, s);
-                    } else {
-                        break;
-                    }
+                    } else { break; }
                 }
                 Ok(e)
             }
         }
+    }
+
+    fn parse_unary(&mut self) -> PResult<Expr> {
+        let mut e = self.parse_unary_no_as()?;
+        loop {
+            if self.at_ident("as") {
+                self.bump();
+                let ty = self.parse_type()?;
+                let s = e.span();
+                e = Expr::Cast(ty, Box::new(e), s);
+            } else { break; }
+        }
+        // also handle postfix Index/Field/Call that may follow a cast? e.g., (x as ptr)[0]
+        // The inner parse_unary_no_as already handled Index/Field/Call for primary, but after a Cast we may have further Index
+        loop {
+            if self.at(&TokKind::LBracket) {
+                self.bump();
+                let idx = self.parse_expr()?;
+                self.expect(&TokKind::RBracket, "']'")?;
+                let s = e.span();
+                e = Expr::Index(Box::new(e), Box::new(idx), s);
+            } else if self.at(&TokKind::Dot) {
+                self.bump();
+                let fname = match &self.cur().kind {
+                    TokKind::Ident(n) => n.clone(),
+                    _ => return Err(format!("expected field name, found {}", token_name(&self.cur().kind))),
+                };
+                self.bump();
+                let s = e.span();
+                e = Expr::Field(Box::new(e), fname, s);
+            } else if self.at(&TokKind::Lt) && matches!(&e, Expr::Field(_, fname, _) if fname == "alloc") && self.looks_like_type_arg(self.pos + 1) {
+                self.bump(); // <
+                let ty = self.parse_type()?;
+                self.expect(&TokKind::Gt, "'>'")?;
+                self.expect(&TokKind::LParen, "'('")?;
+                let val = self.parse_expr()?;
+                self.expect(&TokKind::RParen, "')'")?;
+                let arena_name = if let Expr::Field(base, _, _) = &e {
+                    if let Expr::Var(n, _) = &**base {
+                        n.clone()
+                    } else {
+                        return Err("arena alloc base must be variable".to_string());
+                    }
+                } else {
+                    return Err("invalid arena alloc".to_string());
+                };
+                let sp = e.span();
+                e = Expr::ArenaAlloc { arena: arena_name, ty, val: Box::new(val), span: sp };
+            } else if self.at(&TokKind::LParen) {
+                let base = e;
+                self.bump();
+                let mut args = Vec::new();
+                if !self.at(&TokKind::RParen) {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        if !self.eat(&TokKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokKind::RParen, "')'")?;
+                let s = base.span();
+                e = Expr::CallExpr(Box::new(base), args, s);
+            } else { break; }
+        }
+        Ok(e)
     }
 
     fn parse_primary(&mut self) -> PResult<Expr> {
@@ -855,6 +1242,14 @@ impl Parser {
             }
             TokKind::Float(v) => {
                 self.bump();
+                // float suffix f32/f64 as part of literal: 1.0f32 -> Cast to that type
+                if let TokKind::Ident(n) = &self.cur().kind {
+                    if n == "f32" || n == "f64" {
+                        let ty = if n == "f32" { Ty::F32 } else { Ty::F64 };
+                        self.bump();
+                        return Ok(Expr::Cast(ty, Box::new(Expr::Float(v, span)), span));
+                    }
+                }
                 Ok(Expr::Float(v, span))
             }
             TokKind::True => {
@@ -903,6 +1298,19 @@ impl Parser {
                 } else {
                     Ty::Void
                 };
+                // optional explicit captures list: captures[cap1, cap2] — S3-C explicit, ignored for inference
+                if self.at_ident("captures") {
+                    self.bump(); // captures
+                    self.expect(&TokKind::LBracket, "'['")?;
+                    while !self.at(&TokKind::RBracket) && !self.at(&TokKind::Eof) {
+                        match &self.cur().kind {
+                            TokKind::Ident(_) => { self.bump(); }
+                            _ => return Err(format!("expected capture name, found {}", token_name(&self.cur().kind))),
+                        }
+                        if !self.eat(&TokKind::Comma) { break; }
+                    }
+                    self.expect(&TokKind::RBracket, "']'")?;
+                }
                 self.expect(&TokKind::LBrace, "'{'")?;
                 let body = self.parse_block_body()?;
                 Ok(Expr::Closure { params, ret, body, span })
@@ -958,6 +1366,17 @@ impl Parser {
                         tname
                     ))
                 }
+            }
+            TokKind::Destroy => {
+                self.bump();
+                self.expect(&TokKind::LParen, "'('")?;
+                let arena_name = match &self.cur().kind {
+                    TokKind::Ident(n) => n.clone(),
+                    _ => return Err(format!("expected arena variable in destroy(), found {}", token_name(&self.cur().kind))),
+                };
+                self.bump();
+                self.expect(&TokKind::RParen, "')'")?;
+                Ok(Expr::Destroy(arena_name, span))
             }
             TokKind::Ident(name) => {
                 self.bump();

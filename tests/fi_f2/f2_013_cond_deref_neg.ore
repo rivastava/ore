@@ -1,0 +1,18 @@
+// FI-REQ-013 negative (gate-coverage): a raw deref inside an if-condition
+// and inside a while-condition, with no other S2 opener in the program,
+// must still FAIL. The s2_shape gate inspects SIf/SWhile conditions, so
+// the deref authority check runs and rejects the safe raw deref.
+// Pointers arrive via parameters (param types do not open the gate), and
+// allocation is avoided: only the condition deref may open the gate, so
+// the probes isolate exactly the condition path.
+fn f(p: ptr<int>) -> int {
+    if (*p == 0) { return 1; }
+    return 0;
+}
+fn g(p: ptr<int>) -> int {
+    while (*p == 0) { return 1; }
+    return 0;
+}
+fn main() -> int {
+    return 0;
+}

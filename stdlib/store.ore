@@ -1,0 +1,2737 @@
+// store.ore — T2 I3 durable transactional storage engine (redo-WAL).
+//
+// ONE engine, two backends. This file is policy + mechanism-neutral logic:
+// page images, lanes, checksums, the page cache, WAL framing, the
+// transaction state machine, checkpoint, recovery, integrity, and the
+// B-tree consumer. It is shared verbatim by hosted and freestanding
+// binaries. Backends differ ONLY at the small be_* primitive set:
+//   file backend (hosted, durable): real files over the vfs.ore policy
+//     (open/read/write/sync/truncate/seek/close) + real fsync.
+//   ram backend (both worlds, volatile): owning byte images behind the
+//     same engine; sync reports Volatile loudly, never durable.
+//
+// Binary representation: every persistent byte the engine works on lives
+// in one owning ByteBuf per database instance (db.mem): the 16 page-cache
+// slot images, the split scratch image, the WAL record image, and the
+// volatile RAM home/WAL images. Page and record images are ephemeral
+// Slice<u8> views over that arena, formed at operation boundaries; the
+// valid page domain is exactly [0, 4096) and there is no semantic byte at
+// 4096. Byte access is the byte abstraction's own (slice element access);
+// no payload flows through str, len(), code(), cat(), slice(), UTF-8
+// validation, or a NUL terminator. Embedded NUL, 0xff, and invalid UTF-8
+// bytes are ordinary page bytes. Views never outlive the engine call that
+// formed them and the arena never moves or grows, so a view address is
+// stable for its lifetime.
+//
+// Persistent format (all integers little-endian 8-byte lanes):
+//   home file: page 0 (offset 0) is the header page; data pages are ids
+//     1..page_count at offset id*4096. Page size 4096 is a falsifiable
+//     candidate (matches the VFS 4 KiB transfer quantum), not constitution.
+//   header lanes: magic_lo magic_hi version page_size root next_txid
+//     ckpt_txid page_count hdr_crc (FNV-1a over bytes [0,64)).
+//   node page: nodemagic page_id txid count leaf page_crc entries...
+//   WAL file: frames (fmagic txid page_id len frame_crc + 4096B image)
+//     and commit records (cmagic txid 0 commit_crc).
+//
+// Transaction state machine:
+//   Clean -> Begin(txid) -> Dirty* -> Prepare(frames) -> Persist(append +
+//   commit record + sync) -> Acked -> Checkpointed -> Clean; abort drops
+//   uncommitted cache state; recovery redoes committed frames.
+// ACK is returned iff WAL frames + commit record are completion-looped AND
+// the real sync succeeds. No ACK on buffered-but-unsynced data.
+//
+// Freestanding truthfulness (D13-A): the ram backend executes the same
+// page/transaction/recovery engine, but its sync step reports Volatile and
+// commit_volatile returns CommittedVolatile — never AckedDurable. A RAM
+// flush can never masquerade as durability.
+//
+// Name discipline: ORE variant names resolve globally, so every variant
+// here carries a Tdb/St prefix (FileError's Io/NotFound/..., string.ore's
+// SOk/SErr, and generic Result's Ok/Err are all taken). This file includes
+// vec.ore (the byte abstraction: ByteBuf, ByteOwn/Heap, bytes_slice) and
+// vfs.ore (the file policy); it never mixes with string.ore, which
+// redefines generic Result.
+
+#include "vec.ore"
+#include "vfs.ore"
+
+// Engine error lane. The file-sourced cases mirror FileError one-to-one
+// (sto_of_file preserves the classification); the rest are storage truth:
+// corruption/version/magic rejection, cache/txn bounds, durability facts.
+enum StoreError {
+    TdbIo,
+    TdbNotFound,
+    TdbStale,
+    TdbDenied,
+    TdbNoSlot,
+    TdbBadRange,
+    TdbEof,
+    TdbReadOnly,
+    TdbCorrupt,
+    TdbBadVersion,
+    TdbBadMagic,
+    TdbCacheFull,
+    TdbBusy,
+    TdbBadTx,
+    TdbNoCommit,
+    TdbTooBig,
+    TdbVolatile
+}
+
+// Single-lane engine outcome: StOk(value) or StErr(error). Unit functions
+// ignore the value; value functions (find, size, scan) carry it.
+enum StoResult {
+    StOk(v: int),
+    StErr(e: StoreError)
+}
+
+// Mechanism-failure seams (test/diagnostic only): a write error and a
+// journal-retirement (truncate) error. Both are injected BEFORE the leaf
+// call and report the same wire failure the leaf would, so the engine's
+// "no error becomes success" mapping is exercised without a capacity or
+// medium trick. Declared before first use: sto_write_all runs early in the
+// file-backend section.
+static sto_inject_writefail: int = 0;
+static sto_inject_truncfail: int = 0;
+
+fn sto_ok(v: int) -> StoResult {
+    return StOk(v);
+}
+fn sto_err(e: StoreError) -> StoResult {
+    return StErr(e);
+}
+// FileError -> StoreError preserves the exact classification: every file
+// failure crossing into the engine keeps its meaning (a missing database
+// is NotFound, never synthesized; exhaustion is NoSlot, never Io).
+fn sto_of_file(e: FileError) -> StoreError {
+    match (e) {
+        NotFound => { return TdbNotFound; }
+        Denied => { return TdbDenied; }
+        Stale => { return TdbStale; }
+        Io => { return TdbIo; }
+        NoSlot => { return TdbNoSlot; }
+        BadRange => { return TdbBadRange; }
+        Eof => { return TdbEof; }
+        ReadOnly => { return TdbReadOnly; }
+        // The engine never reads text (bytes only); a text-boundary verdict
+        // reaching the engine would mean the wrong API was used, so it is a
+        // loud structural rejection rather than a new engine outcome.
+        NotText => { return TdbCorrupt; }
+    }
+    return TdbIo;
+}
+
+// ---- engine working memory ----
+//
+// Arena byte layout (db.mem), all offsets static and page-aligned:
+//   [0, 65536)       16 page-cache slot images, slot s at s*4096
+//   [65536, 69632)   split scratch image (4096)
+//   [69632, 81920)   WAL record image (4136 used; the region is 8192 so
+//                    the RAM home region below stays 4096-aligned)
+//   [77824, ...)     RAM backend home images (ram_home_pages * 4096),
+//                    then RAM WAL bytes (ram_wal_cap)
+fn sto_mem_fixed() -> int { return 77824; }
+fn sto_cache_off(s: int) -> int { return s * 4096; }
+fn sto_scratch_off() -> int { return 65536; }
+fn sto_frame_off() -> int { return 69632; }
+fn sto_frame_n() -> int { return 4136; }
+fn sto_ram_home_off() -> int { return 77824; }
+
+// Byte view over an arena range. Ephemeral by construction: the arena
+// (db.mem) owns the bytes, the view is a parameter/return value only, and
+// the arena never moves or grows, so the view stays valid for the engine
+// call that formed it.
+fn sto_mem_slice(db: &mut StoDb, off: int, n: int) -> Slice<u8> {
+    var all = bytes_slice(db.mem.buf, db.mem.len);
+    return slice_sub(all, off, off + n);
+}
+// Slot image view (slot 0..15; the cache only ever passes validated slots).
+fn sto_img(db: &mut StoDb, s: int) -> Slice<u8> {
+    return sto_mem_slice(db, sto_cache_off(s), 4096);
+}
+// Split scratch image view (single-task owner; callers use it sequentially).
+fn sto_scratch(db: &mut StoDb) -> Slice<u8> {
+    return sto_mem_slice(db, sto_scratch_off(), 4096);
+}
+// WAL record image view (40-byte header + 4096-byte payload).
+fn sto_frame_image(db: &mut StoDb) -> Slice<u8> {
+    return sto_mem_slice(db, sto_frame_off(), sto_frame_n());
+}
+// First 40 bytes of the record image: a frame or commit header.
+fn sto_frame_head(db: &mut StoDb) -> Slice<u8> {
+    return sto_mem_slice(db, sto_frame_off(), 40);
+}
+// RAM backend home page view (pid 0 is the header page).
+fn sto_ram_home_img(db: &mut StoDb, pid: int) -> Slice<u8> {
+    return sto_mem_slice(db, sto_ram_home_off() + pid * 4096, 4096);
+}
+// RAM backend WAL view (dynamic length, bounded by ram_wal_cap).
+fn sto_ram_wal_slice(db: &mut StoDb) -> Slice<u8> {
+    return sto_mem_slice(db, sto_ram_home_off() + db.ram_home_pages * 4096, db.ram_wal_cap);
+}
+
+// ---- store identity ----
+
+// StoDb names one database: backend selector, file paths (file backend),
+// the in-memory header metadata (root/next/ckpt/count), and the owning
+// working arena. Paths are plain strs (copyable); the struct travels by
+// borrow. Authority at every open is the storage root token (cap_root(2)),
+// exactly as every tool opens files; Handle validation stays per-operation
+// inside vfs.ore.
+struct StoDb {
+    be: int,
+    dbpath: str,
+    walpath: str,
+    root: int,
+    next_txid: int,
+    ckpt_txid: int,
+    page_count: int,
+    mem: ByteBuf,
+    ram_home_pages: int,
+    ram_wal_cap: int,
+    ram_wal_len: int
+}
+
+// Hosted durable backend: the arena is the fixed working region only.
+fn sto_db_file(dbpath: str, walpath: str) -> StoDb {
+    var mem = bytebuf_zeroed(sto_mem_fixed() + 8192);
+    return StoDb(0, dbpath, walpath, 0, 0, 0, 0, mem, 0, 0, 0);
+}
+// Volatile backend bounds policy: a database needs at least one home page
+// (the header page) and at least one WAL record. Bad bounds are not
+// clamped into a usable database — the constructed instance reports
+// ram_home_pages 0, and every ram operation then refuses with BadTx.
+fn sto_ram_bounds_ok(home_pages: int, wal_bytes: int) -> int {
+    if (home_pages < 1) { return 0; }
+    if (wal_bytes < 40) { return 0; }
+    return 1;
+}
+// Volatile backend (both worlds): the arena additionally carries the RAM
+// home images and WAL bytes. Sizes are bounds, not claims: a too-small
+// home reports BadRange and a too-small WAL reports TooBig, loudly.
+fn sto_db_ram(home_pages: int, wal_bytes: int) -> StoDb {
+    var hp = home_pages;
+    var wb = wal_bytes;
+    if (sto_ram_bounds_ok(home_pages, wal_bytes) == 0) {
+        hp = 0;
+        wb = 0;
+    }
+    var total = sto_mem_fixed() + hp * 4096 + wb;
+    var mem = bytebuf_zeroed(total);
+    return StoDb(1, "", "", 0, 0, 0, 0, mem, hp, wb, 0);
+}
+
+// ---- page bytes, lanes, checksums (byte abstraction only) ----
+
+// Checked single-byte store/load over an image. Out-of-domain indices are
+// rejected loudly (-1); they never wrap or touch neighbor memory.
+fn sto_set8(img: Slice<u8>, i: int, v: int) -> int {
+    if (i < 0) { return -1; }
+    if (i >= 4096) { return -1; }
+    if (v < 0) { return -1; }
+    if (v > 255) { return -1; }
+    img[i] = v as u8;
+    return 0;
+}
+fn sto_get8(img: Slice<u8>, i: int) -> int {
+    if (i < 0) { return -1; }
+    if (i >= 4096) { return -1; }
+    return img[i] as int;
+}
+// Little-endian 8-byte lane store/load. Two's complement throughout: the
+// low 64 bits round-trip exactly for every int, negative or not.
+fn sto_set_lane(img: Slice<u8>, off: int, v: int) -> int {
+    if (off < 0) { return -1; }
+    if (off + 8 > 4096) { return -1; }
+    var i = 0;
+    while (i < 8) {
+        img[off + i] = ((v >> (i * 8)) & 255) as u8;
+        i = i + 1;
+    }
+    return 0;
+}
+fn sto_get_lane(img: Slice<u8>, off: int) -> int {
+    if (off < 0) { return 0; }
+    if (off + 8 > 4096) { return 0; }
+    var v = 0;
+    var i = 7;
+    while (i >= 0) {
+        v = (v << 8) + (img[off + i] as int);
+        i = i - 1;
+    }
+    return v;
+}
+fn sto_copy_image(dst: Slice<u8>, src: Slice<u8>) -> int {
+    var i = 0;
+    while (i < 4096) {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+    return 0;
+}
+// FNV-1a-shaped 64-bit checksum over bytes [0,n), skipping
+// [skip_off, skip_off+skip_len) (the crc lane itself). Same hash family as
+// map.ore (reduced offset basis fits the signed domain; the invariant is
+// determinism plus torn/corrupt discrimination, not a standard constant).
+fn sto_fnv(img: Slice<u8>, n: int, skip_off: int, skip_len: int) -> int {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < n) {
+        if (i < skip_off) {
+            h = h ^ (img[i] as int);
+            h = h * 1099511628211;
+        }
+        if (i >= skip_off + skip_len) {
+            h = h ^ (img[i] as int);
+            h = h * 1099511628211;
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+// ---- file backend primitives (hosted-durable; freestanding denies) ----
+
+// Exact positional write with short-write completion (P18): loops the
+// offset leaf until all n bytes from img[off..] persist in the file, or
+// reports Io. A zero-progress transfer is Io, never a silent spin.
+fn sto_write_all(h: &Handle, img: Slice<u8>, off: int, n: int) -> StoResult {
+    if (sto_inject_writefail == 1) { return sto_err(TdbIo); }
+    if (off < 0) { return sto_err(TdbBadRange); }
+    if (n < 0) { return sto_err(TdbBadRange); }
+    var got = 0;
+    while (got < n) {
+        var r = vfs_write_off(h, img, off + got, n - got);
+        match (r) {
+            Ok(k) => {
+                if (k == 0) { return sto_err(TdbIo); }
+                got = got + k;
+            }
+            Err(e) => { return sto_err(sto_of_file(e)); }
+        }
+    }
+    return sto_ok(got);
+}
+// Exact read of n bytes into img[0..] (the caller seeks first):
+// read_exact completes or reports Eof/Io truthfully.
+fn sto_read_all(h: &Handle, img: Slice<u8>, n: int) -> StoResult {
+    if (n < 0) { return sto_err(TdbBadRange); }
+    var r = vfs_read_exact(h, img, n);
+    match (r) {
+        Ok(k) => { return sto_ok(k); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+// Write one full page image at its checked file offset (pid*4096).
+// Checked arithmetic: negative pids and offset-wrapping pids are BadRange.
+// File growth is the caller's ascending-order discipline; a short file on
+// read reports Eof (the caller decides Eof-vs-Corrupt structurally).
+fn sto_page_off(pid: int) -> int {
+    if (pid < 0) { return -1; }
+    if (pid > 9223372036854775807 / 4096) { return -1; }
+    return pid * 4096;
+}
+fn sto_write_page_at(h: &Handle, pid: int, img: Slice<u8>) -> StoResult {
+    var off = sto_page_off(pid);
+    if (off < 0) { return sto_err(TdbBadRange); }
+    var p = vfs_seek(h, off, 0);
+    match (p) {
+        Ok(x) => { return sto_write_all(h, img, 0, 4096); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_read_page_at(h: &Handle, pid: int, img: Slice<u8>) -> StoResult {
+    var off = sto_page_off(pid);
+    if (off < 0) { return sto_err(TdbBadRange); }
+    var p = vfs_seek(h, off, 0);
+    match (p) {
+        Ok(x) => { return sto_read_all(h, img, 4096); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+
+// ---- small record headers (40-byte frame/commit lanes) ----
+
+// Lane store/load over a record header image (<= 64 bytes, the region the
+// callers provide; frame headers are the first 40 bytes of the record
+// image, commit headers the whole 40-byte record).
+fn sto_hset(h: Slice<u8>, off: int, v: int) -> int {
+    if (off < 0) { return -1; }
+    if (off + 8 > 64) { return -1; }
+    var i = 0;
+    while (i < 8) {
+        h[off + i] = ((v >> (i * 8)) & 255) as u8;
+        i = i + 1;
+    }
+    return 0;
+}
+fn sto_hget(h: Slice<u8>, off: int) -> int {
+    if (off < 0) { return 0; }
+    if (off + 8 > 64) { return 0; }
+    var v = 0;
+    var i = 7;
+    while (i >= 0) {
+        v = (v << 8) + (h[off + i] as int);
+        i = i - 1;
+    }
+    return v;
+}
+
+// ---- page cache ----
+
+// 16 direct-mapped slots (slot = pid & 15): deterministic replacement,
+// no hidden policy. Slot states: empty (pid -1), clean, dirty-uncommitted
+// (dirty=1, comm=0, tx=owner), dirty-committed (dirty=1, comm=1).
+// Pin discipline (single writer): a dirty-uncommitted slot is pinned —
+// filling its slot reports CacheFull loudly instead of spilling
+// uncommitted bytes to home storage. A dirty-committed slot may spill to
+// home (write-through: committed bytes are safe anywhere). Clean slots
+// evict freely. The cache is never a hidden transaction engine: commit,
+// abort, and checkpoint below are the only owners of dirty state.
+static sto_c_init: int = 0;
+static sto_c_pid0: int = -1;
+static sto_c_pid1: int = -1;
+static sto_c_pid2: int = -1;
+static sto_c_pid3: int = -1;
+static sto_c_pid4: int = -1;
+static sto_c_pid5: int = -1;
+static sto_c_pid6: int = -1;
+static sto_c_pid7: int = -1;
+static sto_c_pid8: int = -1;
+static sto_c_pid9: int = -1;
+static sto_c_pid10: int = -1;
+static sto_c_pid11: int = -1;
+static sto_c_pid12: int = -1;
+static sto_c_pid13: int = -1;
+static sto_c_pid14: int = -1;
+static sto_c_pid15: int = -1;
+static sto_c_dirty0: int = 0;
+static sto_c_dirty1: int = 0;
+static sto_c_dirty2: int = 0;
+static sto_c_dirty3: int = 0;
+static sto_c_dirty4: int = 0;
+static sto_c_dirty5: int = 0;
+static sto_c_dirty6: int = 0;
+static sto_c_dirty7: int = 0;
+static sto_c_dirty8: int = 0;
+static sto_c_dirty9: int = 0;
+static sto_c_dirty10: int = 0;
+static sto_c_dirty11: int = 0;
+static sto_c_dirty12: int = 0;
+static sto_c_dirty13: int = 0;
+static sto_c_dirty14: int = 0;
+static sto_c_dirty15: int = 0;
+static sto_c_comm0: int = 0;
+static sto_c_comm1: int = 0;
+static sto_c_comm2: int = 0;
+static sto_c_comm3: int = 0;
+static sto_c_comm4: int = 0;
+static sto_c_comm5: int = 0;
+static sto_c_comm6: int = 0;
+static sto_c_comm7: int = 0;
+static sto_c_comm8: int = 0;
+static sto_c_comm9: int = 0;
+static sto_c_comm10: int = 0;
+static sto_c_comm11: int = 0;
+static sto_c_comm12: int = 0;
+static sto_c_comm13: int = 0;
+static sto_c_comm14: int = 0;
+static sto_c_comm15: int = 0;
+static sto_c_tx0: int = 0;
+static sto_c_tx1: int = 0;
+static sto_c_tx2: int = 0;
+static sto_c_tx3: int = 0;
+static sto_c_tx4: int = 0;
+static sto_c_tx5: int = 0;
+static sto_c_tx6: int = 0;
+static sto_c_tx7: int = 0;
+static sto_c_tx8: int = 0;
+static sto_c_tx9: int = 0;
+static sto_c_tx10: int = 0;
+static sto_c_tx11: int = 0;
+static sto_c_tx12: int = 0;
+static sto_c_tx13: int = 0;
+static sto_c_tx14: int = 0;
+static sto_c_tx15: int = 0;
+// (slot images live in db.mem; see the arena section above)
+
+
+fn sto_c_pid_get(s: int) -> int {
+    if (s == 0) { return sto_c_pid0; }
+    if (s == 1) { return sto_c_pid1; }
+    if (s == 2) { return sto_c_pid2; }
+    if (s == 3) { return sto_c_pid3; }
+    if (s == 4) { return sto_c_pid4; }
+    if (s == 5) { return sto_c_pid5; }
+    if (s == 6) { return sto_c_pid6; }
+    if (s == 7) { return sto_c_pid7; }
+    if (s == 8) { return sto_c_pid8; }
+    if (s == 9) { return sto_c_pid9; }
+    if (s == 10) { return sto_c_pid10; }
+    if (s == 11) { return sto_c_pid11; }
+    if (s == 12) { return sto_c_pid12; }
+    if (s == 13) { return sto_c_pid13; }
+    if (s == 14) { return sto_c_pid14; }
+    return sto_c_pid15;
+}
+fn sto_c_pid_set(s: int, v: int) {
+    if (s == 0) { sto_c_pid0 = v; return; }
+    if (s == 1) { sto_c_pid1 = v; return; }
+    if (s == 2) { sto_c_pid2 = v; return; }
+    if (s == 3) { sto_c_pid3 = v; return; }
+    if (s == 4) { sto_c_pid4 = v; return; }
+    if (s == 5) { sto_c_pid5 = v; return; }
+    if (s == 6) { sto_c_pid6 = v; return; }
+    if (s == 7) { sto_c_pid7 = v; return; }
+    if (s == 8) { sto_c_pid8 = v; return; }
+    if (s == 9) { sto_c_pid9 = v; return; }
+    if (s == 10) { sto_c_pid10 = v; return; }
+    if (s == 11) { sto_c_pid11 = v; return; }
+    if (s == 12) { sto_c_pid12 = v; return; }
+    if (s == 13) { sto_c_pid13 = v; return; }
+    if (s == 14) { sto_c_pid14 = v; return; }
+    sto_c_pid15 = v;
+}
+fn sto_c_dirty_get(s: int) -> int {
+    if (s == 0) { return sto_c_dirty0; }
+    if (s == 1) { return sto_c_dirty1; }
+    if (s == 2) { return sto_c_dirty2; }
+    if (s == 3) { return sto_c_dirty3; }
+    if (s == 4) { return sto_c_dirty4; }
+    if (s == 5) { return sto_c_dirty5; }
+    if (s == 6) { return sto_c_dirty6; }
+    if (s == 7) { return sto_c_dirty7; }
+    if (s == 8) { return sto_c_dirty8; }
+    if (s == 9) { return sto_c_dirty9; }
+    if (s == 10) { return sto_c_dirty10; }
+    if (s == 11) { return sto_c_dirty11; }
+    if (s == 12) { return sto_c_dirty12; }
+    if (s == 13) { return sto_c_dirty13; }
+    if (s == 14) { return sto_c_dirty14; }
+    return sto_c_dirty15;
+}
+fn sto_c_dirty_set(s: int, v: int) {
+    if (s == 0) { sto_c_dirty0 = v; return; }
+    if (s == 1) { sto_c_dirty1 = v; return; }
+    if (s == 2) { sto_c_dirty2 = v; return; }
+    if (s == 3) { sto_c_dirty3 = v; return; }
+    if (s == 4) { sto_c_dirty4 = v; return; }
+    if (s == 5) { sto_c_dirty5 = v; return; }
+    if (s == 6) { sto_c_dirty6 = v; return; }
+    if (s == 7) { sto_c_dirty7 = v; return; }
+    if (s == 8) { sto_c_dirty8 = v; return; }
+    if (s == 9) { sto_c_dirty9 = v; return; }
+    if (s == 10) { sto_c_dirty10 = v; return; }
+    if (s == 11) { sto_c_dirty11 = v; return; }
+    if (s == 12) { sto_c_dirty12 = v; return; }
+    if (s == 13) { sto_c_dirty13 = v; return; }
+    if (s == 14) { sto_c_dirty14 = v; return; }
+    sto_c_dirty15 = v;
+}
+fn sto_c_comm_get(s: int) -> int {
+    if (s == 0) { return sto_c_comm0; }
+    if (s == 1) { return sto_c_comm1; }
+    if (s == 2) { return sto_c_comm2; }
+    if (s == 3) { return sto_c_comm3; }
+    if (s == 4) { return sto_c_comm4; }
+    if (s == 5) { return sto_c_comm5; }
+    if (s == 6) { return sto_c_comm6; }
+    if (s == 7) { return sto_c_comm7; }
+    if (s == 8) { return sto_c_comm8; }
+    if (s == 9) { return sto_c_comm9; }
+    if (s == 10) { return sto_c_comm10; }
+    if (s == 11) { return sto_c_comm11; }
+    if (s == 12) { return sto_c_comm12; }
+    if (s == 13) { return sto_c_comm13; }
+    if (s == 14) { return sto_c_comm14; }
+    return sto_c_comm15;
+}
+fn sto_c_comm_set(s: int, v: int) {
+    if (s == 0) { sto_c_comm0 = v; return; }
+    if (s == 1) { sto_c_comm1 = v; return; }
+    if (s == 2) { sto_c_comm2 = v; return; }
+    if (s == 3) { sto_c_comm3 = v; return; }
+    if (s == 4) { sto_c_comm4 = v; return; }
+    if (s == 5) { sto_c_comm5 = v; return; }
+    if (s == 6) { sto_c_comm6 = v; return; }
+    if (s == 7) { sto_c_comm7 = v; return; }
+    if (s == 8) { sto_c_comm8 = v; return; }
+    if (s == 9) { sto_c_comm9 = v; return; }
+    if (s == 10) { sto_c_comm10 = v; return; }
+    if (s == 11) { sto_c_comm11 = v; return; }
+    if (s == 12) { sto_c_comm12 = v; return; }
+    if (s == 13) { sto_c_comm13 = v; return; }
+    if (s == 14) { sto_c_comm14 = v; return; }
+    sto_c_comm15 = v;
+}
+fn sto_c_tx_get(s: int) -> int {
+    if (s == 0) { return sto_c_tx0; }
+    if (s == 1) { return sto_c_tx1; }
+    if (s == 2) { return sto_c_tx2; }
+    if (s == 3) { return sto_c_tx3; }
+    if (s == 4) { return sto_c_tx4; }
+    if (s == 5) { return sto_c_tx5; }
+    if (s == 6) { return sto_c_tx6; }
+    if (s == 7) { return sto_c_tx7; }
+    if (s == 8) { return sto_c_tx8; }
+    if (s == 9) { return sto_c_tx9; }
+    if (s == 10) { return sto_c_tx10; }
+    if (s == 11) { return sto_c_tx11; }
+    if (s == 12) { return sto_c_tx12; }
+    if (s == 13) { return sto_c_tx13; }
+    if (s == 14) { return sto_c_tx14; }
+    return sto_c_tx15;
+}
+fn sto_c_tx_set(s: int, v: int) {
+    if (s == 0) { sto_c_tx0 = v; return; }
+    if (s == 1) { sto_c_tx1 = v; return; }
+    if (s == 2) { sto_c_tx2 = v; return; }
+    if (s == 3) { sto_c_tx3 = v; return; }
+    if (s == 4) { sto_c_tx4 = v; return; }
+    if (s == 5) { sto_c_tx5 = v; return; }
+    if (s == 6) { sto_c_tx6 = v; return; }
+    if (s == 7) { sto_c_tx7 = v; return; }
+    if (s == 8) { sto_c_tx8 = v; return; }
+    if (s == 9) { sto_c_tx9 = v; return; }
+    if (s == 10) { sto_c_tx10 = v; return; }
+    if (s == 11) { sto_c_tx11 = v; return; }
+    if (s == 12) { sto_c_tx12 = v; return; }
+    if (s == 13) { sto_c_tx13 = v; return; }
+    if (s == 14) { sto_c_tx14 = v; return; }
+    sto_c_tx15 = v;
+}
+// Slot lookup by page id: the cache is a 16-slot associative table with
+// deterministic placement (see sto_cache_victim), so a page's resident
+// slot is whatever lookup returns, not a hash. A missing page is -1.
+fn sto_cache_lookup(pid: int) -> int {
+    var s = 0;
+    while (s < 16) {
+        if (sto_c_pid_get(s) == pid) { return s; }
+        s = s + 1;
+    }
+    return -1;
+}
+// Deterministic victim selection for a requested pid: scan from the pid's
+// hash slot, wrapping. Priority: first empty slot, else first clean slot,
+// else first committed-dirty slot (spilling it home write-through is safe
+// because the WAL still protects every committed byte). Dirty-uncommitted
+// slots are pinned and never evicted; no victim at all is CacheFull, a
+// loud answer instead of spilling uncommitted bytes. Placement is a pure
+// function of cache state and request order, so replacement is
+// reproducible.
+fn sto_cache_victim(pid: int) -> int {
+    var start = pid & 15;
+    var i = 0;
+    while (i < 16) {
+        var s = (start + i) & 15;
+        if (sto_c_pid_get(s) == -1) { return s; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 16) {
+        var s2 = (start + i) & 15;
+        if (sto_c_dirty_get(s2) == 0) { return s2; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 16) {
+        var s3 = (start + i) & 15;
+        if (sto_c_comm_get(s3) == 1) { return s3; }
+        i = i + 1;
+    }
+    return -1;
+}
+// Spill one committed slot home (write-through; no sync — the durability
+// boundary stays inside commit/checkpoint/format), then clear it.
+fn sto_cache_spill(db: &mut StoDb, s: int) -> StoResult {
+    var img = sto_img(&mut *db, s);
+    var w = sto_be_write_page(&mut *db, sto_c_pid_get(s), img);
+    match (w) {
+        StOk(k) => {
+            sto_c_pid_set(s, -1);
+            sto_c_dirty_set(s, 0);
+            sto_c_comm_set(s, 0);
+            sto_c_tx_set(s, 0);
+            return sto_ok(0);
+        }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_cache_image(db: &mut StoDb, s: int) -> Slice<u8> {
+    return sto_img(&mut *db, s);
+}
+// Drop every slot (clean test/process boundary; the next fill reloads).
+fn sto_cache_reset() -> int {
+    var s = 0;
+    while (s < 16) {
+        sto_c_pid_set(s, -1);
+        sto_c_dirty_set(s, 0);
+        sto_c_comm_set(s, 0);
+        sto_c_tx_set(s, 0);
+        s = s + 1;
+    }
+    return 0;
+}
+
+// ---- header page ----
+
+// Header lanes (page 0, offsets): 0 magic_lo 8 magic_hi 16 version
+// 24 page_size 32 root 40 next_txid 48 ckpt_txid 56 page_count
+// 64 hdr_crc = fnv(img, 72, skip 64, 8).
+fn sto_header_make(img: Slice<u8>, root: int, next_txid: int, ckpt: int, count: int) -> int {
+    sto_set_lane(img, 0, 0x4445524F);
+    sto_set_lane(img, 8, 0x334B5349);
+    sto_set_lane(img, 16, 1);
+    sto_set_lane(img, 24, 4096);
+    sto_set_lane(img, 32, root);
+    sto_set_lane(img, 40, next_txid);
+    sto_set_lane(img, 48, ckpt);
+    sto_set_lane(img, 56, count);
+    var c = sto_fnv(img, 72, 64, 8);
+    sto_set_lane(img, 64, c);
+    return 0;
+}
+// Validate a header image: magic, version, geometry, checksum — each a
+// distinct loud rejection. Format violations never become defaults.
+fn sto_header_check(img: Slice<u8>) -> StoResult {
+    if (sto_get_lane(img, 0) != 0x4445524F) { return sto_err(TdbBadMagic); }
+    if (sto_get_lane(img, 8) != 0x334B5349) { return sto_err(TdbBadMagic); }
+    if (sto_get_lane(img, 16) != 1) { return sto_err(TdbBadVersion); }
+    if (sto_get_lane(img, 24) != 4096) { return sto_err(TdbBadVersion); }
+    var c = sto_fnv(img, 72, 64, 8);
+    if (c != sto_get_lane(img, 64)) { return sto_err(TdbCorrupt); }
+    if (sto_get_lane(img, 32) < 1) { return sto_err(TdbCorrupt); }
+    if (sto_get_lane(img, 56) < 1) { return sto_err(TdbCorrupt); }
+    if (sto_get_lane(img, 40) < 1) { return sto_err(TdbCorrupt); }
+    return sto_ok(0);
+}
+
+// ---- btree node pages ----
+
+// Node lanes: 0 nodemagic 8 page_id 16 txid 24 count 32 leaf
+// 40 page_crc = fnv(img, 4096, skip 40, 8).
+// Entries (BT_MAX 10 live keys; splits stage 11 through scratch):
+// keys at 48+k*8 (k = 0..10), values at 136+k*8 (k = 0..10),
+// children at 224+k*8 (k = 0..11; internal nodes use count+1 children).
+// The 11-wide key/val and 12-wide kid room exists so a splitting node
+// can merge the carry entry in scratch space; live nodes never hold more
+// than 10 keys (node_check enforces it) and internal live nodes use kids
+// 0..count.
+fn sto_node_make(img: Slice<u8>, pid: int, txid: int, leaf: int) -> int {
+    var i = 0;
+    while (i < 4096) {
+        img[i] = 0 as u8;
+        i = i + 1;
+    }
+    sto_set_lane(img, 0, 0x45444F4E);
+    sto_set_lane(img, 8, pid);
+    sto_set_lane(img, 16, txid);
+    sto_set_lane(img, 24, 0);
+    sto_set_lane(img, 32, leaf);
+    sto_set_lane(img, 40, sto_fnv(img, 4096, 40, 8));
+    return 0;
+}
+fn sto_node_seal(img: Slice<u8>) -> int {
+    sto_set_lane(img, 40, sto_fnv(img, 4096, 40, 8));
+    return 0;
+}
+fn sto_node_check(img: Slice<u8>, pid: int) -> StoResult {
+    if (sto_get_lane(img, 0) != 0x45444F4E) { return sto_err(TdbCorrupt); }
+    if (sto_get_lane(img, 8) != pid) { return sto_err(TdbCorrupt); }
+    var n = sto_get_lane(img, 24);
+    if (n < 0) { return sto_err(TdbCorrupt); }
+    if (n > 10) { return sto_err(TdbCorrupt); }
+    var lf = sto_get_lane(img, 32);
+    if (lf != 0) {
+        if (lf != 1) { return sto_err(TdbCorrupt); }
+    }
+    var c = sto_fnv(img, 4096, 40, 8);
+    if (c != sto_get_lane(img, 40)) { return sto_err(TdbCorrupt); }
+    return sto_ok(0);
+}
+fn sto_node_key(img: Slice<u8>, k: int) -> int {
+    return sto_get_lane(img, 48 + k * 8);
+}
+fn sto_node_val(img: Slice<u8>, k: int) -> int {
+    return sto_get_lane(img, 136 + k * 8);
+}
+fn sto_node_kid(img: Slice<u8>, k: int) -> int {
+    return sto_get_lane(img, 224 + k * 8);
+}
+fn sto_node_set_key(img: Slice<u8>, k: int, v: int) -> int {
+    return sto_set_lane(img, 48 + k * 8, v);
+}
+fn sto_node_set_val(img: Slice<u8>, k: int, v: int) -> int {
+    return sto_set_lane(img, 136 + k * 8, v);
+}
+fn sto_node_set_kid(img: Slice<u8>, k: int, v: int) -> int {
+    return sto_set_lane(img, 224 + k * 8, v);
+}
+
+// ---- WAL framing ----
+
+// Frame/commit 40-byte headers. Lanes: 0 magic 8 txid 16 pid/0
+// 24 len/0 32 crc = fnv(header[0,32)) + fnv(payload) folded.
+// fmagic 0x57414C46 frames; cmagic 0x434D4954 commit records.
+fn sto_frame_crc(fh: Slice<u8>, payload: Slice<u8>) -> int {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < 32) {
+        h = h ^ (fh[i] as int);
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < 4096) {
+        h = h ^ (payload[j] as int);
+        h = h * 1099511628211;
+        j = j + 1;
+    }
+    return h;
+}
+fn sto_commit_crc(fh: Slice<u8>) -> int {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < 32) {
+        h = h ^ (fh[i] as int);
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+fn sto_frame_make(fh: Slice<u8>, txid: int, pid: int, payload: Slice<u8>) -> int {
+    sto_hset(fh, 0, 0x57414C46);
+    sto_hset(fh, 8, txid);
+    sto_hset(fh, 16, pid);
+    sto_hset(fh, 24, 4096);
+    sto_hset(fh, 32, sto_frame_crc(fh, payload));
+    return 0;
+}
+fn sto_commit_make(fh: Slice<u8>, txid: int) -> int {
+    sto_hset(fh, 0, 0x434D4954);
+    sto_hset(fh, 8, txid);
+    sto_hset(fh, 16, 0);
+    sto_hset(fh, 24, 0);
+    sto_hset(fh, 32, sto_commit_crc(fh));
+    return 0;
+}
+
+// ---- ram backend (volatile; both worlds, no durability claim) ----
+
+// The volatile backend's home and WAL images live in db.mem (see the
+// arena layout). ram_sync reports Volatile loudly; commit_volatile is the
+// only ram commit path. Sizes are bounds: overflow is TooBig/BadRange,
+// never a silent reallocation that would move an image under a view.
+fn sto_ram_read_page(db: &mut StoDb, pid: int, img: Slice<u8>) -> StoResult {
+    if (db.ram_home_pages < 1) { return sto_err(TdbBadTx); }
+    if (pid < 0) { return sto_err(TdbBadRange); }
+    if (pid >= db.ram_home_pages) { return sto_err(TdbBadRange); }
+    var src = sto_ram_home_img(&mut *db, pid);
+    var i = 0;
+    while (i < 4096) {
+        img[i] = src[i];
+        i = i + 1;
+    }
+    return sto_ok(0);
+}
+fn sto_ram_write_page(db: &mut StoDb, pid: int, img: Slice<u8>) -> StoResult {
+    if (db.ram_home_pages < 1) { return sto_err(TdbBadTx); }
+    if (pid < 0) { return sto_err(TdbBadRange); }
+    if (pid >= db.ram_home_pages) { return sto_err(TdbBadRange); }
+    var dst = sto_ram_home_img(&mut *db, pid);
+    var i = 0;
+    while (i < 4096) {
+        dst[i] = img[i];
+        i = i + 1;
+    }
+    return sto_ok(0);
+}
+fn sto_ram_wal_append(db: &mut StoDb, fh: Slice<u8>, payload: Slice<u8>, is_commit: int) -> StoResult {
+    if (db.ram_home_pages < 1) { return sto_err(TdbBadTx); }
+    var need = 40;
+    if (is_commit == 0) { need = 4136; }
+    if (db.ram_wal_len + need > db.ram_wal_cap) { return sto_err(TdbTooBig); }
+    var dst = sto_ram_wal_slice(&mut *db);
+    var i = 0;
+    while (i < 40) {
+        dst[db.ram_wal_len + i] = fh[i];
+        i = i + 1;
+    }
+    if (is_commit == 0) {
+        var j = 0;
+        while (j < 4096) {
+            dst[db.ram_wal_len + 40 + j] = payload[j];
+            j = j + 1;
+        }
+    }
+    db.ram_wal_len = db.ram_wal_len + need;
+    return sto_ok(0);
+}
+fn sto_ram_wal_trunc(db: &mut StoDb) -> StoResult {
+    if (db.ram_home_pages < 1) { return sto_err(TdbBadTx); }
+    db.ram_wal_len = 0;
+    return sto_ok(0);
+}
+
+// ---- transaction globals: single writer, sync accounting, injection ----
+
+// Single-writer guard: at most one live txn; begin while active is Busy.
+// Sync counter: incremented at every successful driver sync — the
+// load-bearing proof that ACK is downstream of real persistence (the gate
+// asserts exact deltas; ablation A removes the leaf call and the counter
+// stays 0 while ACK is claimed). Injection seam: when set, the driver
+// reports Io without calling the leaf (simulated persistence failure;
+// the engine must not ACK). Crash hook: deterministic failpoints for the
+// crash matrix (event-based, never timing).
+static sto_tx_active: int = 0;
+static sto_tx_id: int = 0;
+// Transaction-scoped metadata watermark: the committed root/count at
+// begin. Allocation bumps db.page_count immediately (the split needs the
+// id), so an abort or a failed txn must restore the watermark — otherwise
+// aborted page ids stay below the count with no owner, which integrity
+// correctly rejects as leaked free pages.
+static sto_tx_mark_root: int = 0;
+static sto_tx_mark_count: int = 0;
+static sto_sync_n: int = 0;
+static sto_inject_syncfail: int = 0;
+static sto_crash_at: int = 0;
+
+fn sto_sync_count() -> int {
+    return sto_sync_n;
+}
+fn sto_set_syncfail(v: int) -> int {
+    sto_inject_syncfail = v;
+    return 0;
+}
+fn sto_set_writefail(v: int) -> int {
+    sto_inject_writefail = v;
+    return 0;
+}
+fn sto_set_truncfail(v: int) -> int {
+    sto_inject_truncfail = v;
+    return 0;
+}
+fn sto_set_crash(v: int) -> int {
+    sto_crash_at = v;
+    return 0;
+}
+fn sto_maybe_crash(point: int) -> int {
+    if (sto_crash_at == point) { exit(77); }
+    return 0;
+}
+// The single driver sync choke: every commit/checkpoint/format sync routes
+// here. A failed sync never becomes success and never increments.
+fn sto_driver_sync(h: &Handle) -> StoResult {
+    if (sto_inject_syncfail == 1) { return sto_err(TdbIo); }
+    var r = vfs_sync(h);
+    match (r) {
+        Ok(x) => {
+            sto_sync_n = sto_sync_n + 1;
+            return sto_ok(0);
+        }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+
+// ---- file backend object primitives (one open per call, sequential) ----
+
+fn sto_f_read_page(path: str, pid: int, img: Slice<u8>) -> StoResult {
+    var ro = vfs_open(path, cap_root(2));
+    match (ro) {
+        Ok(h) => { return sto_f_read_open(h, pid, img); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_read_open(h: Handle, pid: int, img: Slice<u8>) -> StoResult {
+    var r = sto_read_page_at(&h, pid, img);
+    match (r) {
+        StOk(k) => { return sto_f_close_ok(h, k); }
+        StErr(e) => {
+            var c = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_close_ok(h: Handle, v: int) -> StoResult {
+    var c = vfs_close(h);
+    match (c) {
+        Ok(x) => { return sto_ok(v); }
+        Err(e) => { return sto_err(TdbIo); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_write_page(path: str, pid: int, img: Slice<u8>) -> StoResult {
+    var need = sto_page_off(pid);
+    if (need < 0) { return sto_err(TdbBadRange); }
+    if (need > 9223372036854775807 - 4096) { return sto_err(TdbBadRange); }
+    var g = sto_f_ensure(path, need + 4096);
+    match (g) {
+        StOk(k) => {}
+        StErr(e) => { return sto_err(e); }
+    }
+    var wo = vfs_open_write(path, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_f_write_open(h, pid, img); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+// Ensure the home file is at least `need` bytes before writing a page at an
+// arbitrary offset. The VFS seek contract keeps positions inside [0,size],
+// so growth must be explicit: ftruncate extends with zeros. Zero-filled
+// holes are safe because every page about to be written there is protected
+// by its WAL frame until the checkpoint that materializes it — a crash
+// between the extension and the write recovers by redo.
+fn sto_f_ensure(path: str, need: int) -> StoResult {
+    var wo = vfs_open_write(path, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_f_ensure_open(h, need); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_ensure_open(h: Handle, need: int) -> StoResult {
+    var e = vfs_seek(&h, 0, 2);
+    match (e) {
+        Ok(sz) => {
+            if (sz >= need) { return sto_f_close_ok(h, 0); }
+            var t = vfs_truncate(&h, need);
+            match (t) {
+                Ok(x) => { return sto_f_close_ok(h, 0); }
+                Err(e2) => {
+                    var c = vfs_close(h);
+                    return sto_err(sto_of_file(e2));
+                }
+            }
+        }
+        Err(e3) => {
+            var c2 = vfs_close(h);
+            return sto_err(sto_of_file(e3));
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_write_open(h: Handle, pid: int, img: Slice<u8>) -> StoResult {
+    var r = sto_write_page_at(&h, pid, img);
+    match (r) {
+        StOk(k) => { return sto_f_close_ok(h, k); }
+        StErr(e) => {
+            var c = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_size(path: str) -> StoResult {
+    var ro = vfs_open(path, cap_root(2));
+    match (ro) {
+        Ok(h) => { return sto_f_size_open(h); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_size_open(h: Handle) -> StoResult {
+    var r = vfs_seek(&h, 0, 2);
+    match (r) {
+        Ok(sz) => { return sto_f_close_ok(h, sz); }
+        Err(e) => {
+            var c = vfs_close(h);
+            return sto_err(sto_of_file(e));
+        }
+    }
+    return sto_err(TdbIo);
+}
+// Whole-file read into a fresh exact-size image (WAL load path).
+fn sto_f_read_all(path: str) -> StoWal {
+    var so = vfs_open(path, cap_root(2));
+    match (so) {
+        Ok(h) => {
+            var e = vfs_seek(&h, 0, 2);
+            match (e) {
+                Ok(sz) => {
+                    if (sz < 0) {
+                        var c0 = vfs_close(h);
+                        return sto_wal_missing();
+                    }
+                    if (sz > 8388608) {
+                        var c1 = vfs_close(h);
+                        return sto_wal_missing();
+                    }
+                    var back = vfs_seek(&h, 0, 0);
+                    match (back) {
+                        Ok(p0) => {
+                            var blob = bytebuf_zeroed(sz);
+                            var bv = bytebuf_as_slice(&blob);
+                            var rr = vfs_read_exact(&h, bv, sz);
+                            match (rr) {
+                                Ok(k) => {
+                                    var c2 = vfs_close(h);
+                                    match (c2) {
+                                        Ok(x) => { return StoWal(blob, sz); }
+                                        Err(e2) => { return sto_wal_missing(); }
+                                    }
+                                }
+                                Err(e3) => {
+                                    var c3 = vfs_close(h);
+                                    return sto_wal_missing();
+                                }
+                            }
+                        }
+                        Err(e4) => {
+                            var c4 = vfs_close(h);
+                            return sto_wal_missing();
+                        }
+                    }
+                }
+                Err(e5) => {
+                    var c5 = vfs_close(h);
+                    return sto_wal_missing();
+                }
+            }
+        }
+        Err(e6) => { return sto_wal_missing(); }
+    }
+    return sto_wal_missing();
+}
+
+// WAL descriptor for the shared scan core: an owning ByteBuf plus its
+// logical length (the buffer may be larger than the live WAL bytes).
+struct StoWal {
+    buf: ByteBuf,
+    len: int
+}
+// Failure sentinel: len -1 (no bytes read). A fresh empty owner, so the
+// caller can still bind and drop it safely.
+fn sto_wal_missing() -> StoWal {
+    var b = bytebuf_new();
+    return StoWal(b, -1);
+}
+// Byte view over the live WAL region.
+fn sto_wal_view(w: &StoWal) -> Slice<u8> {
+    return bytes_slice(w.buf.buf, w.len);
+}
+// RAM WAL loaded into the same owning shape (uniform scan core).
+fn sto_ram_wal_load(db: &mut StoDb) -> StoWal {
+    var n = db.ram_wal_len;
+    var b = bytebuf_zeroed(n);
+    var v = bytebuf_as_slice(&b);
+    var src = sto_ram_wal_slice(&mut *db);
+    var i = 0;
+    while (i < n) {
+        v[i] = src[i];
+        i = i + 1;
+    }
+    return StoWal(b, n);
+}
+fn sto_be_wal_load(db: &mut StoDb) -> StoWal {
+    if (db.be == 1) { return sto_ram_wal_load(&mut *db); }
+    return sto_f_read_all(db.walpath);
+}
+
+// ---- backend dispatch: file vs ram ----
+
+fn sto_be_read_page(db: &mut StoDb, pid: int, img: Slice<u8>) -> StoResult {
+    if (db.be == 1) { return sto_ram_read_page(&mut *db, pid, img); }
+    return sto_f_read_page(db.dbpath, pid, img);
+}
+fn sto_be_write_page(db: &mut StoDb, pid: int, img: Slice<u8>) -> StoResult {
+    if (db.be == 1) { return sto_ram_write_page(&mut *db, pid, img); }
+    return sto_f_write_page(db.dbpath, pid, img);
+}
+fn sto_be_wal_append(db: &mut StoDb, fh: Slice<u8>, payload: Slice<u8>, is_commit: int) -> StoResult {
+    if (db.be == 1) { return sto_ram_wal_append(&mut *db, fh, payload, is_commit); }
+    return sto_f_wal_append(&mut *db, fh, payload, is_commit);
+}
+fn sto_be_wal_trunc(db: &mut StoDb) -> StoResult {
+    if (db.be == 1) { return sto_ram_wal_trunc(&mut *db); }
+    return sto_f_wal_trunc(db.walpath);
+}
+// Append one record to the file WAL at END: a data frame (40-byte header +
+// 4096-byte image, one 4136-byte record) or a commit record (40-byte
+// header). The record goes out as ONE exact transfer through the
+// completion loop; because the mechanism transfers at most 4 KiB per call
+// (the I1 quantum), a data frame is a genuine short write (4096 of 4136)
+// and the loop's second call is load-bearing. No sync here: the caller
+// syncs once after all appends, so one persistence boundary orders the
+// whole commit.
+fn sto_f_wal_append(db: &mut StoDb, fh: Slice<u8>, payload: Slice<u8>, is_commit: int) -> StoResult {
+    var wo = vfs_open_write(db.walpath, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_f_wal_app_open(&mut *db, h, fh, payload, is_commit); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_wal_app_open(db: &mut StoDb, h: Handle, fh: Slice<u8>, payload: Slice<u8>, is_commit: int) -> StoResult {
+    var e = vfs_seek(&h, 0, 2);
+    match (e) {
+        Ok(sz) => { return sto_f_wal_app_at(&mut *db, h, fh, payload, is_commit); }
+        Err(e2) => {
+            var c = vfs_close(h);
+            return sto_err(sto_of_file(e2));
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_wal_app_at(db: &mut StoDb, h: Handle, fh: Slice<u8>, payload: Slice<u8>, is_commit: int) -> StoResult {
+    if (is_commit == 1) { return sto_f_wal_app_commit(&mut *db, h, fh); }
+    var rec = sto_frame_image(&mut *db);
+    var i = 0;
+    while (i < 40) {
+        rec[i] = fh[i];
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < 4096) {
+        rec[40 + j] = payload[j];
+        j = j + 1;
+    }
+    var r = sto_write_all(&h, rec, 0, 4136);
+    match (r) {
+        StOk(k) => { return sto_f_close_ok(h, 4136); }
+        StErr(e) => {
+            var c = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_wal_app_commit(db: &mut StoDb, h: Handle, fh: Slice<u8>) -> StoResult {
+    var rec = sto_frame_head(&mut *db);
+    var i = 0;
+    while (i < 40) {
+        rec[i] = fh[i];
+        i = i + 1;
+    }
+    var r = sto_write_all(&h, rec, 0, 40);
+    match (r) {
+        StOk(k) => { return sto_f_close_ok(h, 40); }
+        StErr(e) => {
+            var c = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_wal_trunc(path: str) -> StoResult {
+    var wo = vfs_open_write(path, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_f_wal_trunc_open(h); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_f_wal_trunc_open(h: Handle) -> StoResult {
+    var r = vfs_truncate(&h, 0);
+    match (r) {
+        Ok(x) => { return sto_f_close_ok(h, 0); }
+        Err(e) => {
+            var c = vfs_close(h);
+            return sto_err(sto_of_file(e));
+        }
+    }
+    return sto_err(TdbIo);
+}
+
+// ---- cache fill/flush over the backend ----
+//
+// Pin discipline: a dirty-uncommitted slot may not be evicted (its bytes
+// belong to the live txn and exist nowhere else), so the operation paths
+// mark a node dirty-uncommitted BEFORE any allocation can run. Clean and
+// committed-dirty slots evict deterministically (sto_cache_victim);
+// committed-dirty victims are spilled home write-through first (the WAL
+// still protects them, so this is pure housekeeping, never a sync).
+
+// Fill the requested page into the cache. Returns StOk(slot).
+fn sto_cache_fill(db: &mut StoDb, pid: int) -> StoResult {
+    if (pid < 0) { return sto_err(TdbBadRange); }
+    var hit = sto_cache_lookup(pid);
+    if (hit >= 0) { return sto_ok(hit); }
+    var s = sto_cache_victim(pid);
+    if (s < 0) { return sto_err(TdbCacheFull); }
+    if (sto_c_pid_get(s) != -1) {
+        if (sto_c_dirty_get(s) == 1) {
+            var sp = sto_cache_spill(&mut *db, s);
+            match (sp) {
+                StOk(k) => {}
+                StErr(e) => { return sto_err(e); }
+            }
+        }
+    }
+    var img = sto_cache_image(&mut *db, s);
+    var r = sto_be_read_page(&mut *db, pid, img);
+    match (r) {
+        StOk(k2) => {
+            sto_c_pid_set(s, pid);
+            sto_c_dirty_set(s, 0);
+            sto_c_comm_set(s, 0);
+            sto_c_tx_set(s, 0);
+            return sto_ok(s);
+        }
+        StErr(e2) => { return sto_err(e2); }
+    }
+    return sto_err(TdbIo);
+}
+// Prime a slot for a brand-new page (allocation path): same eviction
+// discipline, but the image is zeroed instead of backend-loaded (the page
+// has no home bytes yet; reading would be Eof). Never steals a slot that
+// already holds the same pid (that would be an allocator bug, Corrupt).
+fn sto_cache_new(db: &mut StoDb, pid: int, txid: int) -> StoResult {
+    if (pid < 1) { return sto_err(TdbBadRange); }
+    if (sto_cache_lookup(pid) >= 0) { return sto_err(TdbCorrupt); }
+    var s = sto_cache_victim(pid);
+    if (s < 0) { return sto_err(TdbCacheFull); }
+    if (sto_c_pid_get(s) != -1) {
+        if (sto_c_dirty_get(s) == 1) {
+            var sp = sto_cache_spill(&mut *db, s);
+            match (sp) {
+                StOk(k) => {}
+                StErr(e) => { return sto_err(e); }
+            }
+        }
+    }
+    var img = sto_cache_image(&mut *db, s);
+    var i = 0;
+    while (i < 4096) {
+        img[i] = 0 as u8;
+        i = i + 1;
+    }
+    sto_c_pid_set(s, pid);
+    sto_c_dirty_set(s, 1);
+    sto_c_comm_set(s, 0);
+    sto_c_tx_set(s, txid);
+    return sto_ok(s);
+}
+fn sto_cache_mark(s: int, txid: int) -> StoResult {
+    sto_c_dirty_set(s, 1);
+    sto_c_comm_set(s, 0);
+    sto_c_tx_set(s, txid);
+    return sto_ok(s);
+}
+// Drop uncommitted slots of a dead txn (abort path): their images never
+// reached home storage, so invalidation is exact.
+fn sto_cache_drop_tx(txid: int) -> int {
+    var s = 0;
+    while (s < 16) {
+        if (sto_c_dirty_get(s) == 1) {
+            if (sto_c_comm_get(s) == 0) {
+                if (sto_c_tx_get(s) == txid) {
+                    sto_c_pid_set(s, -1);
+                    sto_c_dirty_set(s, 0);
+                    sto_c_tx_set(s, 0);
+                }
+            }
+        }
+        s = s + 1;
+    }
+    return 0;
+}
+
+// ---- transactions ----
+
+fn sto_begin(db: &mut StoDb) -> StoResult {
+    if (sto_tx_active == 1) { return sto_err(TdbBusy); }
+    if (db.root < 1) { return sto_err(TdbBadTx); }
+    if (db.page_count < 1) { return sto_err(TdbBadTx); }
+    var t = db.next_txid;
+    if (t < 1) { return sto_err(TdbCorrupt); }
+    db.next_txid = t + 1;
+    sto_tx_active = 1;
+    sto_tx_id = t;
+    sto_tx_mark_root = db.root;
+    sto_tx_mark_count = db.page_count;
+    return sto_ok(t);
+}
+fn sto_abort(db: &mut StoDb, txid: int) -> StoResult {
+    if (sto_tx_active == 0) { return sto_err(TdbBadTx); }
+    if (txid != sto_tx_id) { return sto_err(TdbBadTx); }
+    sto_cache_drop_tx(txid);
+    // Restore the committed watermark: aborted allocations (and an
+    // aborted root split) must not survive as owned-by-nobody page ids.
+    db.root = sto_tx_mark_root;
+    db.page_count = sto_tx_mark_count;
+    sto_tx_active = 0;
+    sto_tx_id = 0;
+    return sto_ok(0);
+}
+// Stage page pid for txid: guard + fill, returns StOk(slot). The caller
+// mutates the image, seals it, then marks dirty via sto_cache_mark.
+fn sto_stage(db: &mut StoDb, txid: int, pid: int) -> StoResult {
+    if (sto_tx_active == 0) { return sto_err(TdbBadTx); }
+    if (txid != sto_tx_id) { return sto_err(TdbBadTx); }
+    if (pid < 1) { return sto_err(TdbBadRange); }
+    if (pid > db.page_count) { return sto_err(TdbBadRange); }
+    return sto_cache_fill(&mut *db, pid);
+}
+// Allocate a fresh page for txid: page_count bumps in memory (persisted
+// via the commit's header frame), slot primed dirty. Returns StOk(pid).
+fn sto_alloc_page(db: &mut StoDb, txid: int) -> StoResult {
+    if (sto_tx_active == 0) { return sto_err(TdbBadTx); }
+    if (txid != sto_tx_id) { return sto_err(TdbBadTx); }
+    var pid = db.page_count + 1;
+    if (pid < 1) { return sto_err(TdbCorrupt); }
+    var r = sto_cache_new(&mut *db, pid, txid);
+    match (r) {
+        StOk(s) => {
+            db.page_count = pid;
+            return sto_ok(pid);
+        }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+
+// ---- commit (durable) ----
+
+// Durable commit: append txid's dirty slots (slot order, deterministic) +
+// header frame + commit record, then ONE sync, then ACK. Returns
+// StOk(txid) = ACK iff every byte completion-looped and the real sync
+// succeeded. Any failure leaves the txn ACTIVE with an uncommitted WAL
+// prefix (recovery discards it); the caller aborts. Commit failure never
+// retries over the same txid (a retry would append duplicate commits;
+// stale/duplicate commit txids are Corrupt at scan, N8).
+fn sto_commit(db: &mut StoDb, txid: int) -> StoResult {
+    if (sto_tx_active == 0) { return sto_err(TdbBadTx); }
+    if (txid != sto_tx_id) { return sto_err(TdbBadTx); }
+    var r = sto_commit_append(&mut *db, txid);
+    match (r) {
+        StOk(k) => { return sto_commit_sync(&mut *db, txid); }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_commit_append(db: &mut StoDb, txid: int) -> StoResult {
+    var fh = sto_frame_head(&mut *db);
+    var s = 0;
+    while (s < 16) {
+        if (sto_c_dirty_get(s) == 1) {
+            if (sto_c_comm_get(s) == 0) {
+                if (sto_c_tx_get(s) == txid) {
+                    var pay = sto_cache_image(&mut *db, s);
+                    sto_frame_make(fh, txid, sto_c_pid_get(s), pay);
+                    var a = sto_be_wal_append(&mut *db, fh, pay, 0);
+                    match (a) {
+                        StOk(k) => {}
+                        StErr(e) => { return sto_err(e); }
+                    }
+                }
+            }
+        }
+        s = s + 1;
+    }
+    var hs = sto_scratch(&mut *db);
+    sto_header_make(hs, db.root, db.next_txid, db.ckpt_txid, db.page_count);
+    sto_frame_make(fh, txid, 0, hs);
+    var ha = sto_be_wal_append(&mut *db, fh, hs, 0);
+    match (ha) {
+        StOk(k2) => {}
+        StErr(e2) => { return sto_err(e2); }
+    }
+    sto_commit_make(fh, txid);
+    var ca = sto_be_wal_append(&mut *db, fh, hs, 1);
+    match (ca) {
+        StOk(k3) => { return sto_ok(0); }
+        StErr(e3) => { return sto_err(e3); }
+    }
+    return sto_err(TdbIo);
+}
+// The persistence boundary: crash point 1 sits between append and sync
+// (unacked bytes may or may not reach the platter; without a commit-sync
+// there is no ACK either way). Sync failure (including the injection
+// seam) reports Io with no ACK and no counter increment.
+fn sto_commit_sync(db: &mut StoDb, txid: int) -> StoResult {
+    sto_maybe_crash(1);
+    if (db.be == 1) { return sto_err(TdbBadTx); }
+    var wo = vfs_open_write(db.walpath, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_commit_sync_open(&mut *db, h, txid); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_commit_sync_open(db: &mut StoDb, h: Handle, txid: int) -> StoResult {
+    var r = sto_driver_sync(&h);
+    match (r) {
+        StOk(k) => { return sto_commit_mark(&mut *db, h, txid); }
+        StErr(e) => {
+            var c = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+// ACK point: sync and close both Ok precede the acknowledgement, the slot
+// marking, and the release of the single-writer guard — in that order.
+fn sto_commit_mark(db: &mut StoDb, h: Handle, txid: int) -> StoResult {
+    var c = vfs_close(h);
+    match (c) {
+        Ok(x) => {
+            var s = 0;
+            while (s < 16) {
+                if (sto_c_dirty_get(s) == 1) {
+                    if (sto_c_comm_get(s) == 0) {
+                        if (sto_c_tx_get(s) == txid) {
+                            sto_c_comm_set(s, 1);
+                        }
+                    }
+                }
+                s = s + 1;
+            }
+            sto_tx_active = 0;
+            sto_tx_id = 0;
+            return sto_ok(txid);
+        }
+        Err(e) => { return sto_err(TdbIo); }
+    }
+    return sto_err(TdbIo);
+}
+// Volatile commit (ram backend only): same staging and RAM WAL work, but
+// the result is StErr(TdbVolatile) BY CONSTRUCTION — a volatile commit
+// can never produce an Ok, so no caller can mistake it for a durable ACK.
+// Reads and ram recovery observe the work; durability is never claimed.
+fn sto_commit_volatile(db: &mut StoDb, txid: int) -> StoResult {
+    if (sto_tx_active == 0) { return sto_err(TdbBadTx); }
+    if (txid != sto_tx_id) { return sto_err(TdbBadTx); }
+    if (db.be == 0) { return sto_err(TdbBadTx); }
+    var r = sto_commit_append(&mut *db, txid);
+    match (r) {
+        StOk(k) => {
+            var s = 0;
+            while (s < 16) {
+                if (sto_c_dirty_get(s) == 1) {
+                    if (sto_c_comm_get(s) == 0) {
+                        if (sto_c_tx_get(s) == txid) {
+                            sto_c_comm_set(s, 1);
+                        }
+                    }
+                }
+                s = s + 1;
+            }
+            sto_tx_active = 0;
+            sto_tx_id = 0;
+            return sto_err(TdbVolatile);
+        }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+
+// ---- checkpoint / journal retirement ----
+
+// Checkpoint applies committed cache state to home storage and retires the
+// WAL, in the frozen order: data pages ascending, header page, home sync,
+// WAL truncate, WAL sync. A crash at any boundary re-resolves through WAL
+// redo (recovery), which is idempotent. Requires no live txn (Busy).
+// Fast path: empty WAL and no committed slots retires nothing (StOk(0),
+// no syncs, counter untouched).
+fn sto_checkpoint(db: &mut StoDb) -> StoResult {
+    if (sto_tx_active == 1) { return sto_err(TdbBusy); }
+    if (db.root < 1) { return sto_err(TdbBadTx); }
+    if (db.page_count < 1) { return sto_err(TdbBadTx); }
+    if (db.next_txid < 1) { return sto_err(TdbBadTx); }
+    var w = sto_be_wal_load(&mut *db);
+    if (w.len < 0) { return sto_err(TdbIo); }
+    var n = sto_committed_count();
+    if (w.len == 0) {
+        if (n == 0) { return sto_ok(0); }
+    }
+    var f = sto_checkpoint_pages(&mut *db);
+    match (f) {
+        StOk(k) => { return sto_checkpoint_home(&mut *db); }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_committed_count() -> int {
+    var n = 0;
+    var s = 0;
+    while (s < 16) {
+        if (sto_c_dirty_get(s) == 1) {
+            if (sto_c_comm_get(s) == 1) { n = n + 1; }
+        }
+        s = s + 1;
+    }
+    return n;
+}
+// Flush committed slots home in ascending pid order (the file-growth
+// discipline: every written pid extends or overwrites within [0,size]).
+// Crash point 2 fires after the first home-page write.
+fn sto_checkpoint_pages(db: &mut StoDb) -> StoResult {
+    var done = 0;
+    var pid = 1;
+    while (pid <= db.page_count) {
+        var s = sto_cache_lookup(pid);
+        if (sto_c_pid_get(s) == pid) {
+            if (sto_c_dirty_get(s) == 1) {
+                if (sto_c_comm_get(s) == 1) {
+                    var pimg = sto_cache_image(&mut *db, s);
+                    var wr = sto_be_write_page(&mut *db, pid, pimg);
+                    match (wr) {
+                        StOk(k) => {
+                            done = done + 1;
+                            if (done == 1) { sto_maybe_crash(2); }
+                        }
+                        StErr(e) => { return sto_err(e); }
+                    }
+                }
+            }
+        }
+        pid = pid + 1;
+    }
+    return sto_ok(done);
+}
+// Header page (from live db meta, the newest truth), home sync, WAL
+// truncate, WAL sync. Crash point 3 sits post-home-sync pre-truncate;
+// point 4 sits post-truncate pre-wal-sync (file backend; ram has no wal
+// sync step, so 4 is file-meaningful only).
+fn sto_checkpoint_home(db: &mut StoDb) -> StoResult {
+    var hs = sto_scratch(&mut *db);
+    sto_header_make(hs, db.root, db.next_txid, db.ckpt_txid, db.page_count);
+    var hw = sto_be_write_page(&mut *db, 0, hs);
+    match (hw) {
+        StOk(k) => { return sto_checkpoint_sync(&mut *db); }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_checkpoint_sync(db: &mut StoDb) -> StoResult {
+    if (db.be == 1) { return sto_checkpoint_trunc(&mut *db); }
+    var wo = vfs_open_write(db.dbpath, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_checkpoint_sync_open(&mut *db, h); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_checkpoint_sync_open(db: &mut StoDb, h: Handle) -> StoResult {
+    var r = sto_driver_sync(&h);
+    match (r) {
+        StOk(k) => {
+            var c = vfs_close(h);
+            match (c) {
+                Ok(x) => {
+                    sto_maybe_crash(3);
+                    return sto_checkpoint_trunc(&mut *db);
+                }
+                Err(e2) => { return sto_err(TdbIo); }
+            }
+        }
+        StErr(e) => {
+            var c2 = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_checkpoint_trunc(db: &mut StoDb) -> StoResult {
+    if (sto_inject_truncfail == 1) { return sto_err(TdbIo); }
+    var t = sto_be_wal_trunc(&mut *db);
+    match (t) {
+        StOk(k) => { return sto_checkpoint_wsync(&mut *db); }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_checkpoint_wsync(db: &mut StoDb) -> StoResult {
+    if (db.be == 1) { return sto_checkpoint_done(&mut *db); }
+    sto_maybe_crash(4);
+    var wo = vfs_open_write(db.walpath, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_checkpoint_wsync_open(&mut *db, h); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_checkpoint_wsync_open(db: &mut StoDb, h: Handle) -> StoResult {
+    var r = sto_driver_sync(&h);
+    match (r) {
+        StOk(k) => {
+            var c = vfs_close(h);
+            match (c) {
+                Ok(x) => { return sto_checkpoint_done(&mut *db); }
+                Err(e2) => { return sto_err(TdbIo); }
+            }
+        }
+        StErr(e) => {
+            var c2 = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+// Done: slots clean, ckpt advances past every flushed commit.
+fn sto_checkpoint_done(db: &mut StoDb) -> StoResult {
+    var mx = db.ckpt_txid;
+    var s = 0;
+    while (s < 16) {
+        if (sto_c_dirty_get(s) == 1) {
+            if (sto_c_comm_get(s) == 1) {
+                if (sto_c_tx_get(s) > mx) { mx = sto_c_tx_get(s); }
+                sto_c_dirty_set(s, 0);
+                sto_c_comm_set(s, 0);
+                sto_c_tx_set(s, 0);
+            }
+        }
+        s = s + 1;
+    }
+    db.ckpt_txid = mx;
+    return sto_ok(0);
+}
+
+// ---- format / open / recovery ----
+
+// Format: fresh header (root 1, next 1, ckpt 0, count 1) + empty leaf
+// root node, both backends via be_write; file backend syncs both files.
+// Format is explicit (first open of a missing pair, or a test asking for
+// a clean slate) — never silent initialization over unknown bytes.
+fn sto_format(db: &mut StoDb) -> StoResult {
+    if (db.be == 0) {
+        var cd = vfs_create(db.dbpath, cap_root(2));
+        match (cd) {
+            Ok(hd) => {
+                var cd2 = vfs_close(hd);
+            }
+            Err(e) => { return sto_err(sto_of_file(e)); }
+        }
+        var cw = vfs_create(db.walpath, cap_root(2));
+        match (cw) {
+            Ok(hw) => {
+                var cw2 = vfs_close(hw);
+            }
+            Err(e2) => { return sto_err(sto_of_file(e2)); }
+        }
+    }
+    var hs = sto_scratch(&mut *db);
+    sto_header_make(hs, 1, 1, 0, 1);
+    var w0 = sto_be_write_page(&mut *db, 0, hs);
+    match (w0) {
+        StOk(k) => {}
+        StErr(e3) => { return sto_err(e3); }
+    }
+    var nd = sto_scratch(&mut *db);
+    sto_node_make(nd, 1, 0, 1);
+    var w1 = sto_be_write_page(&mut *db, 1, nd);
+    match (w1) {
+        StOk(k2) => {}
+        StErr(e4) => { return sto_err(e4); }
+    }
+    db.root = 1;
+    db.next_txid = 1;
+    db.ckpt_txid = 0;
+    db.page_count = 1;
+    db.ram_wal_len = 0;
+    sto_cache_reset();
+    if (db.be == 1) { return sto_ok(0); }
+    return sto_format_sync(&mut *db);
+}
+fn sto_format_sync(db: &mut StoDb) -> StoResult {
+    var wo = vfs_open_write(db.dbpath, cap_root(2));
+    match (wo) {
+        Ok(h) => { return sto_format_sync_wal(&mut *db, h); }
+        Err(e) => { return sto_err(sto_of_file(e)); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_format_sync_wal(db: &mut StoDb, h: Handle) -> StoResult {
+    var r = sto_driver_sync(&h);
+    match (r) {
+        StOk(k) => {
+            var c = vfs_close(h);
+            match (c) {
+                Ok(x) => {
+                    var wo2 = vfs_open_write(db.walpath, cap_root(2));
+                    match (wo2) {
+                        Ok(h2) => {
+                            var r2 = sto_driver_sync(&h2);
+                            match (r2) {
+                                StOk(k2) => { return sto_f_close_ok(h2, 0); }
+                                StErr(e2) => {
+                                    var c2 = vfs_close(h2);
+                                    return sto_err(e2);
+                                }
+                            }
+                        }
+                        Err(e3) => { return sto_err(sto_of_file(e3)); }
+                    }
+                }
+                Err(e4) => { return sto_err(TdbIo); }
+            }
+        }
+        StErr(e) => {
+            var c3 = vfs_close(h);
+            return sto_err(e);
+        }
+    }
+    return sto_err(TdbIo);
+}
+// Open: fresh cache view, existence adjudication, header validation,
+// WAL redo, checkpoint. Returns StOk(applied) with applied = 0 for a
+// clean open. Missing pair formats; a half-present pair (db without wal
+// or wal without db) is Corrupt loudly — never half-initialized.
+// A FAILED open zeroes the db metadata: the value is dead (like a moved
+// Handle) and must be re-opened — every mutating entry below refuses
+// zeroed meta with BadTx instead of persisting stale truth over live
+// WAL bytes (checkpoint after a failed open must never truncate).
+fn sto_open(db: &mut StoDb) -> StoResult {
+    // The WAL is the recovery source and belongs to the MEDIUM: for the
+    // ram backend its live length is part of the volatile image (the
+    // analogue of a file WAL's size) and must survive a reopen; only
+    // format empties it. The cache and txn scalars are open state and do
+    // reset here.
+    sto_cache_reset();
+    sto_tx_active = 0;
+    sto_tx_id = 0;
+    db.root = 0;
+    db.next_txid = 0;
+    db.ckpt_txid = 0;
+    db.page_count = 0;
+    if (db.be == 1) { return sto_open_ram(&mut *db); }
+    var sd = sto_f_size(db.dbpath);
+    var dd = -2;
+    match (sd) {
+        StOk(sz) => { dd = 0; }
+        StErr(e) => {
+            match (e) {
+                TdbNotFound => { dd = -2; }
+                _ => { return sto_err(e); }
+            }
+        }
+    }
+    var sw = sto_f_size(db.walpath);
+    var dw = -2;
+    match (sw) {
+        StOk(sz2) => { dw = 0; }
+        StErr(e2) => {
+            match (e2) {
+                TdbNotFound => { dw = -2; }
+                _ => { return sto_err(e2); }
+            }
+        }
+    }
+    if (dd == -2) {
+        if (dw == -2) { return sto_format(&mut *db); }
+        return sto_err(TdbCorrupt);
+    }
+    if (dw == -2) { return sto_err(TdbCorrupt); }
+    return sto_open_files(&mut *db);
+}
+fn sto_open_ram(db: &mut StoDb) -> StoResult {
+    if (db.ram_home_pages < 1) { return sto_err(TdbBadTx); }
+    var hs = sto_scratch(&mut *db);
+    var r = sto_ram_read_page(&mut *db, 0, hs);
+    match (r) {
+        StOk(k) => {}
+        StErr(e) => { return sto_err(e); }
+    }
+    var allz = 1;
+    var i = 0;
+    while (i < 72) {
+        if ((hs[i] as int) != 0) { allz = 0; }
+        i = i + 1;
+    }
+    if (allz == 1) { return sto_format(&mut *db); }
+    return sto_open_meta(&mut *db, hs);
+}
+fn sto_open_files(db: &mut StoDb) -> StoResult {
+    var hs = sto_scratch(&mut *db);
+    var r = sto_f_read_page(db.dbpath, 0, hs);
+    match (r) {
+        StOk(k) => { return sto_open_meta(&mut *db, hs); }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+fn sto_open_meta(db: &mut StoDb, hs: Slice<u8>) -> StoResult {
+    var c = sto_header_check(hs);
+    match (c) {
+        StOk(k) => {}
+        StErr(e) => { return sto_err(e); }
+    }
+    var rt = sto_get_lane(hs, 32);
+    var nx = sto_get_lane(hs, 40);
+    var ck = sto_get_lane(hs, 48);
+    var ct = sto_get_lane(hs, 56);
+    if (rt < 1) { return sto_err(TdbCorrupt); }
+    if (rt > ct) { return sto_err(TdbCorrupt); }
+    if (ct < 1) { return sto_err(TdbCorrupt); }
+    if (nx < 1) { return sto_err(TdbCorrupt); }
+    if (ck < 0) { return sto_err(TdbCorrupt); }
+    if (ck >= nx) { return sto_err(TdbCorrupt); }
+    db.root = rt;
+    db.next_txid = nx;
+    db.ckpt_txid = ck;
+    db.page_count = ct;
+    return sto_recover(&mut *db);
+}
+// Recovery: scan the WAL, redo committed frames newer than ckpt through
+// the cache, checkpoint. Torn tails (short file) are discarded as
+// uncommitted; full-length bad-crc records are Corrupt loudly (a torn
+// commit record cannot be distinguished from a flipped one by content,
+// but it is distinguished by LENGTH: torn is short). Stale or duplicate
+// commit txids are Corrupt (N8). Idempotent: rerun redoes the same
+// images; the WAL truncates only after home is synced.
+fn sto_recover(db: &mut StoDb) -> StoResult {
+    var w = sto_be_wal_load(&mut *db);
+    if (w.len < 0) { return sto_err(TdbIo); }
+    if (w.len == 0) { return sto_ok(0); }
+    var wb = sto_wal_view(&w);
+    var cap = w.len / 40 + 1;
+    var arrb = bytebuf_zeroed(cap * 8 + 8);
+    var arr = bytebuf_as_slice(&arrb);
+    var p1 = sto_recover_collect(&mut *db, wb, w.len, arr);
+    match (p1) {
+        StOk(ncommit) => { return sto_recover_apply(&mut *db, wb, w.len, arr, ncommit); }
+        StErr(e) => { return sto_err(e); }
+    }
+    return sto_err(TdbIo);
+}
+// Pass 1: strict sequential parse. Collects commit txids (ascending,
+// each above ckpt already enforced at apply) into a lane array; validates
+// framing, crcs, header presence per txn, and pid bounds. Stops cleanly
+// at a torn tail (StOk with commits so far); full-length corruption is
+// loud. Returns StOk(ncommit).
+fn sto_recover_collect(db: &mut StoDb, w: Slice<u8>, wlen: int, arr: Slice<u8>) -> StoResult {
+    var cap = wlen / 40 + 1;
+    var narr = 0;
+    var off = 0;
+    var last_commit = 0;
+    var cur_tx = 0;
+    var cur_maxpid = 0;
+    var cur_hcount = -1;
+    while (off < wlen) {
+        if (off + 40 > wlen) {
+            off = wlen;
+        }
+        if (off < wlen) {
+            var mg = sto_wget(w, off);
+            if (mg == 0x57414C46) {
+                var tx0 = sto_wget(w, off + 8);
+                if (cur_tx == 0) {
+                    if (tx0 < 1) { return sto_err(TdbCorrupt); }
+                    if (tx0 <= last_commit) { return sto_err(TdbCorrupt); }
+                    cur_tx = tx0;
+                    cur_maxpid = 0;
+                    cur_hcount = -1;
+                }
+                if (tx0 != cur_tx) { return sto_err(TdbCorrupt); }
+                var fr = sto_collect_frame(&mut *db, w, wlen, off);
+                match (fr) {
+                    StOk(v) => {
+                        if (v == 0) {
+                            cur_hcount = sto_wget(w, off + 40 + 56);
+                        }
+                        if (v > cur_maxpid) { cur_maxpid = v; }
+                        off = off + 4136;
+                    }
+                    StErr(e) => {
+                        match (e) {
+                            TdbEof => { off = wlen; }
+                            _ => { return sto_err(e); }
+                        }
+                    }
+                }
+            }
+            if (mg == 0x434D4954) {
+                var cr = sto_collect_commit(&mut *db, w, off, cur_tx, cur_maxpid, cur_hcount, last_commit);
+                match (cr) {
+                    StOk(t) => {
+                        if (narr >= cap) { return sto_err(TdbTooBig); }
+                        sto_blob_set(arr, narr, t);
+                        narr = narr + 1;
+                        last_commit = t;
+                        cur_tx = 0;
+                        cur_maxpid = 0;
+                        cur_hcount = -1;
+                        off = off + 40;
+                    }
+                    StErr(e2) => { return sto_err(e2); }
+                }
+            }
+            if (mg != 0x57414C46) {
+                if (mg != 0x434D4954) {
+                    off = wlen;
+                }
+            }
+        }
+    }
+    return sto_ok(narr);
+}
+// Lane read over the WAL byte view at absolute offset.
+fn sto_wget(w: Slice<u8>, off: int) -> int {
+    var v = 0;
+    var i = 7;
+    while (i >= 0) {
+        v = (v << 8) + (w[off + i] as int);
+        i = i - 1;
+    }
+    return v;
+}
+// Lane array store/load over the collected-commit buffer (bounds are the
+// caller's: caps derived from the WAL length above).
+fn sto_blob_set(b: Slice<u8>, idx: int, v: int) -> int {
+    var i = 0;
+    while (i < 8) {
+        b[idx * 8 + i] = ((v >> (i * 8)) & 255) as u8;
+        i = i + 1;
+    }
+    return 0;
+}
+fn sto_blob_get(b: Slice<u8>, idx: int) -> int {
+    var v = 0;
+    var i = 7;
+    while (i >= 0) {
+        v = (v << 8) + (b[idx * 8 + i] as int);
+        i = i - 1;
+    }
+    return v;
+}
+// Is txid among the collected committed transactions?
+fn sto_collect_has(arr: Slice<u8>, n: int, txid: int) -> int {
+    var i = 0;
+    while (i < n) {
+        if (sto_blob_get(arr, i) == txid) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+// Validate one frame at off: full length present (else Eof = torn tail),
+// pid in domain, crc exact. Returns StOk(pid), StOk(0) for the header
+// frame. Txn contiguity is the caller's (single-writer order).
+fn sto_collect_frame(db: &mut StoDb, w: Slice<u8>, wlen: int, off: int) -> StoResult {
+    if (off + 4136 > wlen) { return sto_err(TdbEof); }
+    var tx = sto_wget(w, off + 8);
+    var pid = sto_wget(w, off + 16);
+    if (tx < 1) { return sto_err(TdbCorrupt); }
+    if (pid < 0) { return sto_err(TdbCorrupt); }
+    var fc = sto_frame_crc_at(w, off);
+    if (fc != sto_wget(w, off + 32)) { return sto_err(TdbCorrupt); }
+    if (pid == 0) { return sto_ok(0); }
+    return sto_ok(pid);
+}
+// FNV over header[off,off+32) + payload[off+40,off+4136).
+fn sto_frame_crc_at(w: Slice<u8>, off: int) -> int {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < 32) {
+        h = h ^ (w[off + i] as int);
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < 4096) {
+        h = h ^ (w[off + 40 + j] as int);
+        h = h * 1099511628211;
+        j = j + 1;
+    }
+    return h;
+}
+fn sto_commit_crc_at(w: Slice<u8>, off: int) -> int {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < 32) {
+        h = h ^ (w[off + i] as int);
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+// Validate one commit record: closes cur_tx, requires ascending txid and
+// a header frame carrying a count that covers the txn's max pid.
+fn sto_collect_commit(db: &mut StoDb, w: Slice<u8>, off: int, cur_tx: int, cur_maxpid: int, cur_hcount: int, last_commit: int) -> StoResult {
+    var tx = sto_wget(w, off + 8);
+    if (tx < 1) { return sto_err(TdbCorrupt); }
+    if (tx <= last_commit) { return sto_err(TdbCorrupt); }
+    if (cur_tx == 0) { return sto_err(TdbCorrupt); }
+    if (tx != cur_tx) { return sto_err(TdbCorrupt); }
+    var cc = sto_commit_crc_at(w, off);
+    if (cc != sto_wget(w, off + 32)) { return sto_err(TdbCorrupt); }
+    if (cur_hcount < 0) { return sto_err(TdbCorrupt); }
+    if (cur_hcount < db.page_count) { return sto_err(TdbCorrupt); }
+    if (cur_maxpid > cur_hcount) { return sto_err(TdbCorrupt); }
+    return sto_ok(tx);
+}
+
+// Container bound for page counts: a count exceeding the bytes that
+// could hold it is corrupt (never an unbounded walk or a hang). File:
+// home file pages + one per WAL frame + header slack. Ram: blob cap.
+fn sto_be_maxcount(db: &mut StoDb, wlen: int) -> int {
+    if (db.be == 1) { return db.ram_home_pages; }
+    var sz = sto_f_size(db.dbpath);
+    match (sz) {
+        StOk(n) => {
+            if (n < 0) { return -1; }
+            return n / 4096 + wlen / 4136 + 2;
+        }
+        StErr(e) => { return -1; }
+    }
+    return -1;
+}
+// Pass 2: redo committed frames newer than ckpt through the cache in WAL
+// order, adopting the last committed header frame's metadata. Crash point
+// 5 fires after the first redo write (rerun redoes idempotently: the WAL
+// truncates only at the closing checkpoint). Returns StOk(applied).
+fn sto_recover_apply(db: &mut StoDb, w: Slice<u8>, wlen: int, arr: Slice<u8>, ncommit: int) -> StoResult {
+    var off = 0;
+    var applied = 0;
+    var hroot = 0;
+    var hnext = 0;
+    var hcount = 0;
+    var htx = 0;
+    while (off < wlen) {
+        if (off + 40 > wlen) {
+            off = wlen;
+        }
+        if (off < wlen) {
+            var mg = sto_wget(w, off);
+            if (mg == 0x57414C46) {
+                var tx = sto_wget(w, off + 8);
+                var pid = sto_wget(w, off + 16);
+                if (sto_collect_has(arr, ncommit, tx) == 1) {
+                    if (tx > db.ckpt_txid) {
+                        var ap = sto_recover_frame(&mut *db, w, off, pid, tx);
+                        match (ap) {
+                            StOk(k) => {
+                                applied = applied + 1;
+                                if (applied == 1) { sto_maybe_crash(5); }
+                            }
+                            StErr(e) => { return sto_err(e); }
+                        }
+                        if (pid == 0) {
+                            hroot = sto_wget(w, off + 40 + 32);
+                            hnext = sto_wget(w, off + 40 + 40);
+                            hcount = sto_wget(w, off + 40 + 56);
+                            htx = tx;
+                        }
+                    }
+                }
+                off = off + 4136;
+            }
+            if (mg == 0x434D4954) {
+                off = off + 40;
+            }
+            if (mg != 0x57414C46) {
+                if (mg != 0x434D4954) {
+                    off = wlen;
+                }
+            }
+        }
+    }
+    if (htx > 0) {
+        if (hroot < 1) { return sto_err(TdbCorrupt); }
+        if (hcount < db.page_count) { return sto_err(TdbCorrupt); }
+        if (hnext < db.next_txid) { return sto_err(TdbCorrupt); }
+        if (hroot > hcount) { return sto_err(TdbCorrupt); }
+        var mc = sto_be_maxcount(&mut *db, wlen);
+        if (mc < 0) { return sto_err(TdbIo); }
+        if (hcount > mc) { return sto_err(TdbCorrupt); }
+        db.root = hroot;
+        db.next_txid = hnext;
+        db.page_count = hcount;
+    }
+    var ck = sto_checkpoint(&mut *db);
+    match (ck) {
+        StOk(k2) => { return sto_ok(applied); }
+        StErr(e2) => { return sto_err(e2); }
+    }
+    return sto_err(TdbIo);
+}
+// Stage one redo frame: reserve a slot for the pid (recovery starts with a
+// reset cache, so a resident dirty-uncommitted page would be a bug) and
+// overwrite its image from the logged payload. The frame carries the full
+// 4096-byte image, so no backend read is needed — an entirely new page
+// redoes correctly without touching home bytes.
+fn sto_recover_frame(db: &mut StoDb, w: Slice<u8>, off: int, pid: int, txid: int) -> StoResult {
+    var s = sto_cache_lookup(pid);
+    if (s >= 0) {
+        if (sto_c_dirty_get(s) == 1) {
+            if (sto_c_comm_get(s) == 0) { return sto_err(TdbCorrupt); }
+        }
+    }
+    if (s < 0) {
+        var v = sto_cache_victim(pid);
+        if (v < 0) { return sto_err(TdbCacheFull); }
+        if (sto_c_pid_get(v) != -1) {
+            if (sto_c_dirty_get(v) == 1) {
+                if (sto_c_comm_get(v) == 0) { return sto_err(TdbCacheFull); }
+                var sp = sto_cache_spill(&mut *db, v);
+                match (sp) {
+                    StOk(k) => {}
+                    StErr(e) => { return sto_err(e); }
+                }
+            }
+        }
+        s = v;
+    }
+    var img = sto_cache_image(&mut *db, s);
+    var i = 0;
+    while (i < 4096) {
+        img[i] = w[off + 40 + i];
+        i = i + 1;
+    }
+    sto_c_pid_set(s, pid);
+    sto_c_dirty_set(s, 1);
+    sto_c_comm_set(s, 1);
+    sto_c_tx_set(s, txid);
+    return sto_ok(0);
+}
+
+// ---- integrity_check (production functionality, not a test oracle) ----
+// Validates the structural invariants from persisted bytes: header,
+// WAL framing, every page checksum, root validity, child bounds, tree
+// ordering, page-ownership uniqueness (visited bitmap), free-vs-live
+// disjointness (reachable == [1,count], no orphans), and journal state.
+// Returns StOk(0) clean, StOk(1) valid-pending-checkpoint (committed WAL
+// work not yet applied — home is consistent at ckpt), StErr distinctly.
+// Never mutates, never repairs: recovery (sto_open) is the separate
+// concept that resolves pending/torn state.
+fn sto_integrity(db: &mut StoDb) -> StoResult {
+    var hs = sto_scratch(&mut *db);
+    var rh = sto_be_read_page(&mut *db, 0, hs);
+    match (rh) {
+        StOk(k) => {}
+        StErr(e) => { return sto_err(e); }
+    }
+    var hc = sto_header_check(hs);
+    match (hc) {
+        StOk(k2) => {}
+        StErr(e2) => { return sto_err(e2); }
+    }
+    var rt = sto_get_lane(hs, 32);
+    var nx = sto_get_lane(hs, 40);
+    var ck = sto_get_lane(hs, 48);
+    var ct = sto_get_lane(hs, 56);
+    if (rt < 1) { return sto_err(TdbCorrupt); }
+    if (rt > ct) { return sto_err(TdbCorrupt); }
+    var mc = sto_be_maxcount(&mut *db, 0);
+    if (mc < 0) { return sto_err(TdbIo); }
+    if (ct > mc) { return sto_err(TdbCorrupt); }
+    var w = sto_be_wal_load(&mut *db);
+    if (w.len < 0) { return sto_err(TdbIo); }
+    var pend = 0;
+    if (w.len > 0) {
+        var wb = sto_wal_view(&w);
+        var pv = sto_integrity_wal(&mut *db, wb, w.len, ck, ct);
+        match (pv) {
+            StOk(p) => { pend = p; }
+            StErr(e3) => { return sto_err(e3); }
+        }
+    }
+    var pg = sto_integrity_pages(&mut *db, ct);
+    match (pg) {
+        StOk(k3) => {}
+        StErr(e4) => { return sto_err(e4); }
+    }
+    var wk = sto_integrity_walk(&mut *db, rt, ct);
+    match (wk) {
+        StOk(k4) => {}
+        StErr(e5) => { return sto_err(e5); }
+    }
+    return sto_ok(pend);
+}
+// WAL validation for integrity: strict parse (same framing rules as
+// recovery, no apply). Any torn tail or corruption is Corrupt — run
+// recovery first. Sets pending = 1 if committed work newer than ckpt
+// exists (valid, needs checkpoint).
+fn sto_integrity_wal(db: &mut StoDb, w: Slice<u8>, wlen: int, ck: int, ct: int) -> StoResult {
+    var off = 0;
+    var last_commit = 0;
+    var cur_tx = 0;
+    var cur_maxpid = 0;
+    var cur_hcount = -1;
+    var pend = 0;
+    while (off < wlen) {
+        if (off + 40 > wlen) { return sto_err(TdbCorrupt); }
+        var mg = sto_wget(w, off);
+        if (mg == 0x57414C46) {
+            var tx0 = sto_wget(w, off + 8);
+            if (cur_tx == 0) {
+                if (tx0 < 1) { return sto_err(TdbCorrupt); }
+                if (tx0 <= last_commit) { return sto_err(TdbCorrupt); }
+                cur_tx = tx0;
+                cur_maxpid = 0;
+                cur_hcount = -1;
+            }
+            if (tx0 != cur_tx) { return sto_err(TdbCorrupt); }
+            var fr = sto_collect_frame(&mut *db, w, wlen, off);
+            match (fr) {
+                StOk(v) => {
+                    if (v == 0) { cur_hcount = sto_wget(w, off + 40 + 56); }
+                    if (v > cur_maxpid) { cur_maxpid = v; }
+                    if (v > ct) {
+                        if (cur_hcount >= 0) {
+                            if (v > cur_hcount) { return sto_err(TdbCorrupt); }
+                        }
+                    }
+                    off = off + 4136;
+                }
+                StErr(e) => { return sto_err(TdbCorrupt); }
+            }
+        }
+        if (mg == 0x434D4954) {
+            var cr = sto_collect_commit(&mut *db, w, off, cur_tx, cur_maxpid, cur_hcount, last_commit);
+            match (cr) {
+                StOk(t) => {
+                    last_commit = t;
+                    if (t > ck) { pend = 1; }
+                    cur_tx = 0;
+                    cur_maxpid = 0;
+                    cur_hcount = -1;
+                    off = off + 40;
+                }
+                StErr(e2) => { return sto_err(e2); }
+            }
+        }
+        if (mg != 0x57414C46) {
+            if (mg != 0x434D4954) { return sto_err(TdbCorrupt); }
+        }
+    }
+    if (cur_tx != 0) { pend = 1; }
+    return sto_ok(pend);
+}
+// Every page 1..count must be a well-formed node for its id.
+fn sto_integrity_pages(db: &mut StoDb, ct: int) -> StoResult {
+    var scr = sto_scratch(&mut *db);
+    var pid = 1;
+    while (pid <= ct) {
+        var r = sto_be_read_page(&mut *db, pid, scr);
+        match (r) {
+            StOk(k) => {}
+            StErr(e) => { return sto_err(e); }
+        }
+        var c = sto_node_check(scr, pid);
+        match (c) {
+            StOk(k2) => {}
+            StErr(e2) => { return sto_err(e2); }
+        }
+        pid = pid + 1;
+    }
+    return sto_ok(0);
+}
+// Iterative btree walk with (lo,hi) bounds, a visited bitmap (dup/cycle
+// detection), and an explicit stack (depth cap 64). After the walk every
+// pid in [1,count] must be visited (no orphans: free pages are exactly
+// ids above count — the implicit free set).
+fn sto_integrity_walk(db: &mut StoDb, rt: int, ct: int) -> StoResult {
+    var seenb = bytebuf_zeroed(ct + 1);
+    var seen = bytebuf_as_slice(&seenb);
+    var i = 0;
+    while (i <= ct) {
+        seen[i] = 0 as u8;
+        i = i + 1;
+    }
+    var stackb = bytebuf_zeroed(64 * 32);
+    var stack = bytebuf_as_slice(&stackb);
+    var depth = 0;
+    sto_istack_set(stack, 0, rt);
+    sto_istack_set(stack, 1, -9223372036854775807 - 1);
+    sto_istack_set(stack, 2, 9223372036854775807);
+    sto_istack_set(stack, 3, 0);
+    depth = 1;
+    var visited = 0;
+    while (depth > 0) {
+        depth = depth - 1;
+        var pid = sto_istack_get(stack, depth * 4);
+        var lo = sto_istack_get(stack, depth * 4 + 1);
+        var hi = sto_istack_get(stack, depth * 4 + 2);
+        var kid = sto_istack_get(stack, depth * 4 + 3);
+        if (pid < 1) { return sto_err(TdbCorrupt); }
+        if (pid > ct) { return sto_err(TdbCorrupt); }
+        if (kid == 0) {
+            if ((seen[pid] as int) != 0) { return sto_err(TdbCorrupt); }
+            seen[pid] = 1 as u8;
+            visited = visited + 1;
+        }
+        var scr = sto_scratch(&mut *db);
+        var r = sto_be_read_page(&mut *db, pid, scr);
+        match (r) {
+            StOk(k) => {}
+            StErr(e) => { return sto_err(e); }
+        }
+        var c = sto_node_check(scr, pid);
+        match (c) {
+            StOk(k2) => {}
+            StErr(e2) => { return sto_err(e2); }
+        }
+        var wk = sto_walk_node(&mut *db, scr, stack, depth, lo, hi, kid, ct);
+        match (wk) {
+            StOk(nd) => { depth = nd; }
+            StErr(e3) => { return sto_err(e3); }
+        }
+    }
+    if (visited != ct) { return sto_err(TdbCorrupt); }
+    return sto_ok(0);
+}
+fn sto_istack_set(st: Slice<u8>, idx: int, v: int) -> int {
+    var i = 0;
+    while (i < 8) {
+        st[idx * 8 + i] = ((v >> (i * 8)) & 255) as u8;
+        i = i + 1;
+    }
+    return 0;
+}
+fn sto_istack_get(st: Slice<u8>, idx: int) -> int {
+    var v = 0;
+    var i = 7;
+    while (i >= 0) {
+        v = (v << 8) + (st[idx * 8 + i] as int);
+        i = i - 1;
+    }
+    return v;
+}
+// Validate one node's keys/kids against (lo,hi) and push child frames.
+// kid = next child index to descend (0 on entry; the walker revisits via
+// re-push with kid+1 — with depth cap 64).
+fn sto_walk_node(db: &mut StoDb, scr: Slice<u8>, stack: Slice<u8>, depth: int, lo: int, hi: int, kid: int, ct: int) -> StoResult {
+    var n = sto_get_lane(scr, 24);
+    var lf = sto_get_lane(scr, 32);
+    var k = 0;
+    while (k < n) {
+        var key = sto_node_key(scr, k);
+        if (key <= lo) { return sto_err(TdbCorrupt); }
+        if (key >= hi) { return sto_err(TdbCorrupt); }
+        if (k > 0) {
+            if (key <= sto_node_key(scr, k - 1)) { return sto_err(TdbCorrupt); }
+        }
+        k = k + 1;
+    }
+    if (lf == 1) {
+        var z = 0;
+        while (z <= n) {
+            if (sto_node_kid(scr, z) != 0) { return sto_err(TdbCorrupt); }
+            z = z + 1;
+        }
+        return sto_ok(depth);
+    }
+    if (n == 0) { return sto_err(TdbCorrupt); }
+    if (kid > n) { return sto_err(TdbCorrupt); }
+    if (depth + 2 > 64) { return sto_err(TdbTooBig); }
+    var cpid = sto_node_kid(scr, kid);
+    if (cpid < 1) { return sto_err(TdbCorrupt); }
+    if (cpid > ct) { return sto_err(TdbCorrupt); }
+    var clo = lo;
+    var chi = hi;
+    if (kid == 0) { chi = sto_node_key(scr, 0); }
+    if (kid == n) { clo = sto_node_key(scr, n - 1); }
+    if (kid > 0) {
+        if (kid < n) {
+            clo = sto_node_key(scr, kid - 1);
+            chi = sto_node_key(scr, kid);
+        }
+    }
+    if (kid < n) {
+        sto_istack_set(stack, depth * 4, pid_of(scr));
+        sto_istack_set(stack, depth * 4 + 1, lo);
+        sto_istack_set(stack, depth * 4 + 2, hi);
+        sto_istack_set(stack, depth * 4 + 3, kid + 1);
+        sto_istack_set(stack, (depth + 1) * 4, cpid);
+        sto_istack_set(stack, (depth + 1) * 4 + 1, clo);
+        sto_istack_set(stack, (depth + 1) * 4 + 2, chi);
+        sto_istack_set(stack, (depth + 1) * 4 + 3, 0);
+        return sto_ok(depth + 2);
+    }
+    sto_istack_set(stack, depth * 4, cpid);
+    sto_istack_set(stack, depth * 4 + 1, clo);
+    sto_istack_set(stack, depth * 4 + 2, chi);
+    sto_istack_set(stack, depth * 4 + 3, 0);
+    return sto_ok(depth + 1);
+}
+fn pid_of(scr: Slice<u8>) -> int {
+    return sto_get_lane(scr, 8);
+}
+
+// ---- ordered index consumer (small transactional btree) ----
+
+// A single-writer B-tree over the page cache: BT_MAX 10 keys per node,
+// upsert semantics (insert of a present key replaces its value), splits
+// with median promotion, root split growing depth. Keys and values are
+// whole ints (two's-complement lanes); ordering is signed. Internal
+// discipline: kid[i] holds keys in (keys[i-1], keys[i]) with kid[0] below
+// keys[0] and kid[count] at/above keys[count-1] — the same rule
+// integrity_check enforces, so the consumer cannot drift from the proof.
+// No delete in I3 (free pages are exactly ids above page_count).
+fn sto_btn_pos(img: Slice<u8>, n: int, key: int) -> int {
+    var p = 0;
+    while (p < n) {
+        if (key <= sto_node_key(img, p)) { return p; }
+        p = p + 1;
+    }
+    return n;
+}
+// Read-only descent: fills may evict clean or spill committed pages, but
+// never uncommitted ones; inside a txn, staged pages hit and read-your-
+// writes holds. No txn required.
+fn sto_btree_find(db: &mut StoDb, key: int) -> StoResult {
+    var pid = db.root;
+    var guard = 0;
+    while (guard < 64) {
+        var f = sto_cache_fill(&mut *db, pid);
+        match (f) {
+            StOk(s) => {
+                var img = sto_cache_image(&mut *db, s);
+                var c = sto_node_check(img, pid);
+                match (c) {
+                    StOk(k) => {}
+                    StErr(e) => { return sto_err(e); }
+                }
+                var n = sto_get_lane(img, 24);
+                var p = sto_btn_pos(img, n, key);
+                if (p < n) {
+                    if (sto_node_key(img, p) == key) {
+                        return sto_ok(sto_node_val(img, p));
+                    }
+                }
+                if (sto_get_lane(img, 32) == 1) { return sto_err(TdbNotFound); }
+                pid = sto_node_kid(img, p);
+                if (pid < 1) { return sto_err(TdbCorrupt); }
+                guard = guard + 1;
+            }
+            StErr(e2) => { return sto_err(e2); }
+        }
+    }
+    return sto_err(TdbTooBig);
+}
+// Insert (or upsert) under an active txn. Descent records the path;
+// mutations run bottom-up with splits; the root split updates db.root
+// (persisted via the commit's header frame).
+fn sto_btree_insert(db: &mut StoDb, txid: int, key: int, val: int) -> StoResult {
+    var stackb = bytebuf_zeroed(65 * 8 + 8);
+    var stack = bytebuf_as_slice(&stackb);
+    var depth = 0;
+    var pid = db.root;
+    var slot = -1;
+    var pos = 0;
+    var dg = 0;
+    while (dg < 64) {
+        var st = sto_stage(&mut *db, txid, pid);
+        match (st) {
+            StOk(s) => { slot = s; }
+            StErr(e) => { return sto_err(e); }
+        }
+        var img = sto_cache_image(&mut *db, slot);
+        var c = sto_node_check(img, pid);
+        match (c) {
+            StOk(k) => {}
+            StErr(e2) => { return sto_err(e2); }
+        }
+        var n = sto_get_lane(img, 24);
+        pos = sto_btn_pos(img, n, key);
+        if (pos < n) {
+            if (sto_node_key(img, pos) == key) {
+                sto_node_set_val(img, pos, val);
+                sto_node_seal(img);
+                sto_cache_mark(slot, txid);
+                return sto_ok(0);
+            }
+        }
+        if (sto_get_lane(img, 32) == 1) { dg = 64; }
+        if (dg < 64) {
+            if (depth >= 64) { return sto_err(TdbTooBig); }
+            sto_blob_set(stack, depth, pid);
+            depth = depth + 1;
+            pid = sto_node_kid(img, pos);
+            if (pid < 1) { return sto_err(TdbCorrupt); }
+            dg = dg + 1;
+        }
+    }
+    return sto_bt_insert_at(&mut *db, txid, stack, depth, StoCarry(slot, pid, pos, key, val, 0));
+}
+// Carry bundle for the bottom-up insert loop (the 9-arg ABI ceiling
+// forbids threading six carry ints as separate parameters).
+struct StoCarry {
+    slot: int,
+    pid: int,
+    pos: int,
+    key: int,
+    val: int,
+    rkid: int
+}
+// Bottom-up insert loop: carry (key/val/right-kid) into slot@pos; splits
+// promote upward through the recorded path; the root split grows depth.
+fn sto_bt_insert_at(db: &mut StoDb, txid: int, stack: Slice<u8>, depth: int, cy: StoCarry) -> StoResult {
+    var ck = cy.key;
+    var cv = cy.val;
+    var cr = cy.rkid;
+    var cs = cy.slot;
+    var cp = cy.pos;
+    var cpid = cy.pid;
+    var dp = depth;
+    var guard = 0;
+    while (guard < 64) {
+        var img = sto_cache_image(&mut *db, cs);
+        var n = sto_get_lane(img, 24);
+        if (n < 10) {
+            sto_bt_splice(img, n, cp, ck, cv, cr);
+            sto_node_seal(img);
+            sto_cache_mark(cs, txid);
+            return sto_ok(0);
+        }
+        // Pin the splitting node before any allocation runs: its bytes are
+        // uncommitted the moment the split rewrites it, so the allocator
+        // must not be able to evict the slot.
+        sto_cache_mark(cs, txid);
+        var sp = sto_bt_split(&mut *db, txid, cs, cpid, cp, ck, cv, cr);
+        match (sp) {
+            StOk(newpid) => {
+                var tmp = sto_scratch(&mut *db);
+                var mk = sto_node_key(tmp, 0);
+                var mv = sto_node_val(tmp, 0);
+                if (dp == 0) {
+                    var nr = sto_bt_newroot(&mut *db, txid, cpid, newpid, mk, mv);
+                    match (nr) {
+                        StOk(rp) => {
+                            db.root = rp;
+                            return sto_ok(0);
+                        }
+                        StErr(e) => { return sto_err(e); }
+                    }
+                }
+                dp = dp - 1;
+                var ppid = sto_blob_get(stack, dp);
+                var ps = sto_stage(&mut *db, txid, ppid);
+                match (ps) {
+                    StOk(s2) => {
+                        var pimg = sto_cache_image(&mut *db, s2);
+                        var pn = sto_get_lane(pimg, 24);
+                        cs = s2;
+                        cpid = ppid;
+                        cp = sto_btn_pos(pimg, pn, mk);
+                        ck = mk;
+                        cv = mv;
+                        cr = newpid;
+                        guard = guard + 1;
+                    }
+                    StErr(e2) => { return sto_err(e2); }
+                }
+            }
+            StErr(e3) => { return sto_err(e3); }
+        }
+    }
+    return sto_err(TdbTooBig);
+}
+// Splice one entry into a non-full node image at pos (count n).
+fn sto_bt_splice(img: Slice<u8>, n: int, pos: int, key: int, val: int, rkid: int) -> int {
+    var k = n;
+    while (k > pos) {
+        sto_node_set_key(img, k, sto_node_key(img, k - 1));
+        sto_node_set_val(img, k, sto_node_val(img, k - 1));
+        sto_node_set_kid(img, k + 1, sto_node_kid(img, k));
+        k = k - 1;
+    }
+    sto_node_set_key(img, pos, key);
+    sto_node_set_val(img, pos, val);
+    sto_node_set_kid(img, pos + 1, rkid);
+    var lf = sto_get_lane(img, 32);
+    if (lf == 1) {
+        sto_node_set_kid(img, pos, 0);
+        sto_node_set_kid(img, pos + 1, 0);
+    }
+    sto_set_lane(img, 24, n + 1);
+    return 0;
+}
+// Split the full node in slot cs (pid cpid, count == 10) around the carry
+// entry at pos: merge 11 entries through the scratch temp, allocate the
+// right page, write halves (5/5 + median promoted through scratch lane 0).
+// The caller pinned cs (marked uncommitted) before allocating, so the slot
+// image stays valid across the allocation. Returns StOk(newpid).
+fn sto_bt_split(db: &mut StoDb, txid: int, cs: int, cpid: int, pos: int, key: int, val: int, rkid: int) -> StoResult {
+    var img = sto_cache_image(&mut *db, cs);
+    var n = sto_get_lane(img, 24);
+    if (n != 10) { return sto_err(TdbCorrupt); }
+    var tmp = sto_scratch(&mut *db);
+    var ti = 0;
+    while (ti < 11) {
+        if (ti < pos) {
+            sto_node_set_key(tmp, ti, sto_node_key(img, ti));
+            sto_node_set_val(tmp, ti, sto_node_val(img, ti));
+            sto_node_set_kid(tmp, ti, sto_node_kid(img, ti));
+        }
+        if (ti == pos) {
+            sto_node_set_key(tmp, ti, key);
+            sto_node_set_val(tmp, ti, val);
+            sto_node_set_kid(tmp, ti, sto_node_kid(img, ti));
+        }
+        if (ti > pos) {
+            sto_node_set_key(tmp, ti, sto_node_key(img, ti - 1));
+            sto_node_set_val(tmp, ti, sto_node_val(img, ti - 1));
+            sto_node_set_kid(tmp, ti, sto_node_kid(img, ti - 1));
+        }
+        ti = ti + 1;
+    }
+    var tk = 0;
+    while (tk < 12) {
+        if (tk < pos + 1) {
+            sto_node_set_kid(tmp, tk, sto_node_kid(img, tk));
+        }
+        if (tk == pos + 1) {
+            sto_node_set_kid(tmp, tk, rkid);
+        }
+        if (tk > pos + 1) {
+            sto_node_set_kid(tmp, tk, sto_node_kid(img, tk - 1));
+        }
+        tk = tk + 1;
+    }
+    var lf = sto_get_lane(img, 32);
+    var al = sto_alloc_page(&mut *db, txid);
+    var newpid = 0;
+    match (al) {
+        StOk(p) => { newpid = p; }
+        StErr(e) => { return sto_err(e); }
+    }
+    sto_node_make(img, cpid, txid, lf);
+    var a = 0;
+    while (a < 5) {
+        sto_node_set_key(img, a, sto_node_key(tmp, a));
+        sto_node_set_val(img, a, sto_node_val(tmp, a));
+        sto_node_set_kid(img, a, sto_node_kid(tmp, a));
+        a = a + 1;
+    }
+    sto_node_set_kid(img, 5, sto_node_kid(tmp, 5));
+    sto_set_lane(img, 24, 5);
+    sto_node_seal(img);
+    sto_cache_mark(cs, txid);
+    var ns = sto_cache_lookup(newpid);
+    if (ns < 0) { return sto_err(TdbCorrupt); }
+    var nimg = sto_cache_image(&mut *db, ns);
+    sto_node_make(nimg, newpid, txid, lf);
+    var b = 0;
+    while (b < 5) {
+        sto_node_set_key(nimg, b, sto_node_key(tmp, b + 6));
+        sto_node_set_val(nimg, b, sto_node_val(tmp, b + 6));
+        sto_node_set_kid(nimg, b, sto_node_kid(tmp, b + 6));
+        b = b + 1;
+    }
+    sto_node_set_kid(nimg, 5, sto_node_kid(tmp, 11));
+    sto_set_lane(nimg, 24, 5);
+    sto_node_seal(nimg);
+    sto_node_set_key(tmp, 0, sto_node_key(tmp, 5));
+    sto_node_set_val(tmp, 0, sto_node_val(tmp, 5));
+    return sto_ok(newpid);
+}
+// Root split: fresh internal root carrying the median over (old, new).
+fn sto_bt_newroot(db: &mut StoDb, txid: int, oldpid: int, newpid: int, mk: int, mv: int) -> StoResult {
+    var al = sto_alloc_page(&mut *db, txid);
+    var rp = 0;
+    match (al) {
+        StOk(p) => { rp = p; }
+        StErr(e) => { return sto_err(e); }
+    }
+    var rs = sto_cache_lookup(rp);
+    if (rs < 0) { return sto_err(TdbCorrupt); }
+    var rimg = sto_cache_image(&mut *db, rs);
+    sto_node_make(rimg, rp, txid, 0);
+    sto_node_set_key(rimg, 0, mk);
+    sto_node_set_val(rimg, 0, mv);
+    sto_node_set_kid(rimg, 0, oldpid);
+    sto_node_set_kid(rimg, 1, newpid);
+    sto_set_lane(rimg, 24, 1);
+    sto_node_seal(rimg);
+    sto_cache_mark(rs, txid);
+    return sto_ok(rp);
+}

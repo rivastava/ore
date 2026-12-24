@@ -1,0 +1,162 @@
+// r1_func.ore — T1 R1 functional allocator contract, BOTH WORLDS.
+//
+// Same source runs hosted (ore.sh --run, libSystem adapter) and
+// freestanding (boot_kernel_ore EL0 task, rt.ore). Only portable behavior
+// is asserted here: sizes, alignment, content preservation through live
+// pointers, null/invalid-input rejection, nfail monotonicity. Provenance
+// after free, invalid-nonnull probes, OOM, and census live in r1_prov.ore
+// (freestanding-only: hosted malloc_size on foreign pointers is undefined).
+extern fn malloc(n: int) -> int;
+extern fn free_raw(p: int);
+extern fn heap_realloc(p: int, n: int) -> int;
+extern fn heap_memalign(align: int, n: int) -> int;
+extern fn heap_usable_size(p: int) -> int;
+extern fn heap_nfail() -> int;
+
+fn fill(s: Slice<int>, n: int) {
+    var i = 0;
+    while (i < n) {
+        s[i] = i * 3 + 1;
+        i = i + 1;
+    }
+}
+
+fn check(s: Slice<int>, n: int) -> int {
+    var i = 0;
+    while (i < n) {
+        if (s[i] != i * 3 + 1) { return i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var pass = 0;
+    // negative sizes fail cleanly
+    if (malloc(-1) != 0) { print("FAIL neg1"); return 1; }
+    pass = pass + 1;
+    if (malloc(-16) != 0) { print("FAIL neg16"); return 1; }
+    pass = pass + 1;
+    // zero canonicalizes to a live allocation
+    var z = malloc(0);
+    if (z == 0) { print("FAIL zero"); return 1; }
+    if (heap_usable_size(z) < 1) { print("FAIL zero-usable"); return 1; }
+    pass = pass + 1;
+    free_raw(z);
+    // null/usability basics
+    if (heap_usable_size(0) != 0) { print("FAIL null-usable"); return 1; }
+    pass = pass + 1;
+    // plain block with content
+    var p = malloc(64);
+    if (p == 0) { print("FAIL m64"); return 1; }
+    if (heap_usable_size(p) < 64) { print("FAIL m64-usable"); return 1; }
+    pass = pass + 1;
+    var s = slice_from_ptr(p, 8);
+    fill(s, 8);
+    if (check(s, 8) != 0) { print("FAIL m64-content"); return 1; }
+    pass = pass + 1;
+    // realloc grow preserves prefix
+    var q = heap_realloc(p, 200);
+    if (q == 0) { print("FAIL grow"); return 1; }
+    if (heap_usable_size(q) < 200) { print("FAIL grow-usable"); return 1; }
+    pass = pass + 1;
+    var s2 = slice_from_ptr(q, 25);
+    if (check(s2, 8) != 0) { print("FAIL grow-content"); return 1; }
+    pass = pass + 1;
+    // realloc shrink preserves prefix
+    var r = heap_realloc(q, 16);
+    if (r == 0) { print("FAIL shrink"); return 1; }
+    var s3 = slice_from_ptr(r, 2);
+    if (check(s3, 2) != 0) { print("FAIL shrink-content"); return 1; }
+    pass = pass + 1;
+    // realloc(null, n) is malloc(n)
+    var rn = heap_realloc(0, 32);
+    if (rn == 0) { print("FAIL realloc-null"); return 1; }
+    if (heap_usable_size(rn) < 32) { print("FAIL realloc-null-usable"); return 1; }
+    pass = pass + 1;
+    // realloc negative fails, old stays live
+    var f0 = heap_nfail();
+    if (heap_realloc(rn, -5) != 0) { print("FAIL realloc-neg"); return 1; }
+    if (heap_usable_size(rn) < 32) { print("FAIL realloc-neg-live"); return 1; }
+    if (heap_nfail() <= f0) { print("FAIL realloc-neg-count"); return 1; }
+    pass = pass + 1;
+    // realloc impossible fails, old bytes intact
+    var sr = slice_from_ptr(rn, 4);
+    fill(sr, 4);
+    var huge = 9223372036854775807;
+    var f1 = heap_nfail();
+    if (heap_realloc(rn, huge) != 0) { print("FAIL realloc-huge"); return 1; }
+    if (check(sr, 4) != 0) { print("FAIL realloc-huge-intact"); return 1; }
+    if (heap_nfail() <= f1) { print("FAIL realloc-huge-count"); return 1; }
+    pass = pass + 1;
+    free_raw(r);
+    free_raw(rn);
+    // memalign rejects nonsense
+    if (heap_memalign(0, 16) != 0) { print("FAIL al0"); return 1; }
+    if (heap_memalign(3, 16) != 0) { print("FAIL al3"); return 1; }
+    if (heap_memalign(-8, 16) != 0) { print("FAIL alneg"); return 1; }
+    if (heap_memalign(32, -1) != 0) { print("FAIL alnegn"); return 1; }
+    pass = pass + 1;
+    // memalign 32/64/4096: aligned, usable, content
+    var a32 = heap_memalign(32, 40);
+    if (a32 == 0) { print("FAIL a32"); return 1; }
+    if ((a32 & 31) != 0) { print("FAIL a32-align"); return 1; }
+    if (heap_usable_size(a32) < 40) { print("FAIL a32-usable"); return 1; }
+    var sa = slice_from_ptr(a32, 5);
+    fill(sa, 5);
+    if (check(sa, 5) != 0) { print("FAIL a32-content"); return 1; }
+    pass = pass + 1;
+    var a64 = heap_memalign(64, 100);
+    if (a64 == 0) { print("FAIL a64"); return 1; }
+    if ((a64 & 63) != 0) { print("FAIL a64-align"); return 1; }
+    if (heap_usable_size(a64) < 100) { print("FAIL a64-usable"); return 1; }
+    pass = pass + 1;
+    var a4k = heap_memalign(4096, 100);
+    if (a4k == 0) { print("FAIL a4k"); return 1; }
+    if ((a4k & 4095) != 0) { print("FAIL a4k-align"); return 1; }
+    if (heap_usable_size(a4k) < 100) { print("FAIL a4k-usable"); return 1; }
+    pass = pass + 1;
+    // memalign overflow fails
+    var f2 = heap_nfail();
+    if (heap_memalign(4096, huge) != 0) { print("FAIL al-huge"); return 1; }
+    if (heap_nfail() <= f2) { print("FAIL al-huge-count"); return 1; }
+    pass = pass + 1;
+    free_raw(a32);
+    free_raw(a64);
+    free_raw(a4k);
+    // fragmentation then useful allocation
+    var A = malloc(1000);
+    var B = malloc(1000);
+    var C = malloc(1000);
+    if (A == 0 || B == 0 || C == 0) { print("FAIL frag-alloc"); return 1; }
+    var sA = slice_from_ptr(A, 8);
+    var sC = slice_from_ptr(C, 8);
+    fill(sA, 8);
+    fill(sC, 8);
+    free_raw(B);
+    var D = malloc(900);
+    if (D == 0) { print("FAIL frag-reuse"); return 1; }
+    if (check(sA, 8) != 0 || check(sC, 8) != 0) { print("FAIL frag-intact"); return 1; }
+    pass = pass + 1;
+    free_raw(A);
+    free_raw(C);
+    free_raw(D);
+    // repeated allocate/free stays bounded (no nfail growth, no crash)
+    var f3 = heap_nfail();
+    var i = 0;
+    while (i < 1000) {
+        var t = malloc(24);
+        if (t == 0) { print("FAIL loop"); return 1; }
+        free_raw(t);
+        i = i + 1;
+    }
+    if (heap_nfail() != f3) { print("FAIL loop-nfail"); return 1; }
+    pass = pass + 1;
+    free_raw(0);
+    // Current R1 manifest count: deleting a block without updating this
+    // constant and the gate's expectation trips RED (proof-chain custody).
+    if (pass != 19) { print("FAIL count"); return 1; }
+    print("R1-FUNC-OK passes=");
+    print(pass);
+    return 0;
+}

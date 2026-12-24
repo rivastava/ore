@@ -1,0 +1,2 @@
+struct Big { a: int, b: int, c: int }
+fn main() -> int { let a: Atomic<Big> = atomic_new(Big(0, 0, 0)); return 0; }

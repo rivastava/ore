@@ -1,0 +1,43 @@
+// X2 N4: stale Guard after destroy rejects. Destroy retires the slot
+// terminally (-2); a token naming the old epoch finds state != owner.
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var s = lock_slot(&l);
+            var rg = lock_try_acquire(&l, t1);
+            match (rg) {
+                SyncOk(g) => {
+                    match (lock_release(&l, g, t1)) {
+                        SyncOk(v) => { print(100); }
+                        SyncErr(e) => { print(103); return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            match (lock_destroy(l)) {
+                SyncOk(v) => { print(104); }
+                SyncErr(e) => { print(105); return 1; }
+            }
+            var fl = Lock(s, SyncSeal(atomic_new(0)));
+            var fg = Guard(s, t1.id, 1, SyncSeal(atomic_new(0)));
+            match (lock_release(&fl, fg, t1)) {
+                SyncOk(v) => { print(101); }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

@@ -1,0 +1,19 @@
+// F-451 regression: explicit intmap_drop followed by the implicit
+// scope-end Drop must not double-free (used to SIGTRAP). Drop clears
+// cap/len/buffers, so the second drop is a no-op and len reads 0.
+#include "stdlib/result.ore"
+#include "stdlib/map.ore"
+fn main() -> int {
+    var bad = 0;
+    var m = intmap_new();
+    let pm = &m;
+    intmap_put(&mut *pm, 10, 100);
+    intmap_put(&mut *pm, 20, 200);
+    if (intmap_len(&m) != 2) { bad = bad + 1; }
+    intmap_drop(&mut *pm);
+    if (intmap_len(&m) != 0) { bad = bad + 1; }
+    intmap_drop(&mut *pm);
+    if (intmap_len(&m) != 0) { bad = bad + 1; }
+    if (bad == 0) { print(782); }
+    return bad;
+}

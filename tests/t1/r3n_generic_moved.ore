@@ -1,0 +1,21 @@
+// r3n_generic_moved.ore — generic consume transfers; use-after rejects.
+enum GTok {
+    GA(v: Arena),
+    GN
+}
+struct GOwn {
+    t: GTok,
+    x: int
+}
+fn gtake<T>(x: T) -> int {
+    return 1;
+}
+fn main() -> int {
+    region arena {
+        var h = GOwn(GN, 77);
+        gtake<GOwn>(h);
+        print(h.x);
+        return 0;
+    }
+    return 0;
+}

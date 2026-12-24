@@ -1,0 +1,31 @@
+struct Pair {
+    left: int,
+}
+
+fn count_items<T>(values: Slice<T>) -> int {
+    return slice_len(values);
+}
+
+fn sum_pairs(values: Slice<Pair>) -> int {
+    var i = 0;
+    var total = 0;
+    while (i < slice_len(values)) {
+        total = total + values[i].left;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() -> int {
+    var p0 = Pair(3);
+    var p1 = Pair(8);
+    // Slice-backed construction (022-B: raw thin indexing is rejected in
+    // safe code; the tail view replaces `raw + 1` pointer arithmetic).
+    var raw: Slice<Pair> = slice_from_ptr(ptr<Pair>(new Arr(2)), 2);
+    raw[0] = p0;
+    raw[1] = p1;
+    var values: Slice<Pair> = raw;
+    print(count_items<Pair>(values));
+    print(sum_pairs(values));
+    return 0;
+}

@@ -1,0 +1,107 @@
+// i3_commit.ore — I3 chunk-4 proof: format/commit/checkpoint/reopen.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_file("build/t2/i3_c.db", "build/t2/i3_c.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => {
+            if (a0 == 0) { np = np + 1; } else { tdb_fail("FAIL openA"); }
+        }
+        StErr(e0) => { tdb_fail("FAIL open"); }
+    }
+    if (db.page_count == 1) { np = np + 1; } else { tdb_fail("FAIL cnt1"); }
+    var s0 = sto_sync_count();
+    // txn 1: stage page 1, write marker lane, commit
+    var b1 = sto_begin(&mut db);
+    var t1 = 0;
+    match (b1) {
+        StOk(t) => { t1 = t; np = np + 1; }
+        StErr(e1) => { tdb_fail("FAIL begin1"); }
+    }
+    var st = sto_stage(&mut db, t1, 1);
+    var slot = -1;
+    match (st) {
+        StOk(s) => { slot = s; np = np + 1; }
+        StErr(e2) => { tdb_fail("FAIL stage1"); }
+    }
+    var im = sto_cache_image(&mut db, slot);
+    sto_node_set_key(im, 0, 111);
+    sto_node_set_val(im, 0, 222);
+    sto_node_seal(im);
+    var nc0 = sto_node_check(im, 1);
+    match (nc0) {
+        StOk(x0) => { np = np + 1; }
+        StErr(e3) => { tdb_fail("FAIL seal1"); }
+    }
+    sto_cache_mark(slot, t1);
+    var cm = sto_commit(&mut db, t1);
+    match (cm) {
+        StOk(t) => {
+            if (t == t1) { np = np + 1; } else { tdb_fail("FAIL ackT"); }
+        }
+        StErr(e4) => { tdb_fail("FAIL commit1"); }
+    }
+    // exactly one sync served the commit
+    if (sto_sync_count() == s0 + 1) { np = np + 1; } else { tdb_fail("FAIL syncN"); }
+    // integrity now: valid pending checkpoint
+    var ig = sto_integrity(&mut db);
+    match (ig) {
+        StOk(p) => {
+            if (p == 1) { np = np + 1; } else { tdb_fail("FAIL pend"); }
+        }
+        StErr(e5) => { tdb_fail("FAIL integ1"); }
+    }
+    // checkpoint: two more syncs (home + wal)
+    var ck = sto_checkpoint(&mut db);
+    match (ck) {
+        StOk(x1) => { np = np + 1; }
+        StErr(e6) => { tdb_fail("FAIL ckpt"); }
+    }
+    if (sto_sync_count() == s0 + 3) { np = np + 1; } else { tdb_fail("FAIL syncN2"); }
+    var ig2 = sto_integrity(&mut db);
+    match (ig2) {
+        StOk(p2) => {
+            if (p2 == 0) { np = np + 1; } else { tdb_fail("FAIL clean"); }
+        }
+        StErr(e7) => { tdb_fail("FAIL integ2"); }
+    }
+    // reopen in a fresh view: clean, data intact
+    var db2 = sto_db_file("build/t2/i3_c.db", "build/t2/i3_c.wal");
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => {
+            if (a2 == 0) { np = np + 1; } else { tdb_fail("FAIL openA2"); }
+        }
+        StErr(e8) => { tdb_fail("FAIL open2"); }
+    }
+    var b2 = sto_begin(&mut db2);
+    var t2 = 0;
+    match (b2) {
+        StOk(t) => { t2 = t; np = np + 1; }
+        StErr(e9) => { tdb_fail("FAIL begin2"); }
+    }
+    var st2 = sto_stage(&mut db2, t2, 1);
+    match (st2) {
+        StOk(s2) => {
+            var im2 = sto_cache_image(&mut db2, s2);
+            if (sto_node_key(im2, 0) == 111) { np = np + 1; } else { tdb_fail("FAIL data"); }
+            if (sto_node_val(im2, 0) == 222) { np = np + 1; } else { tdb_fail("FAIL dataV"); }
+        }
+        StErr(e10) => { tdb_fail("FAIL stage2"); }
+    }
+    var ab = sto_abort(&mut db2, t2);
+    match (ab) {
+        StOk(x2) => { np = np + 1; }
+        StErr(e11) => { tdb_fail("FAIL abort2"); }
+    }
+    print("I3-COMMIT-OK");
+    print(np);
+    return 0;
+}

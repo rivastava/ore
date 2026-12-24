@@ -1,0 +1,12 @@
+// f3_023_block_pos: nested anonymous block with correct shadowing
+// inner `x` shadows outer `x` inside the block only;
+// the outer binding is intact after the block.
+fn main() -> int {
+    var x = 1;
+    {
+        var x = 2;
+        print(x);
+    }
+    print(x);
+    return 0;
+}

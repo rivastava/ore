@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tools/fmt_rules.ore"
+fn main()->int {
+    var a="fn main()->int{var x=1+ -2;return x;}";
+    var aa="fn main() -> int {\n    var x: int = 0;\n}\n";
+    var expected="fn main() -> int {\n    var x = 1 + -2;\n    return x;\n}\n";
+    if(fmt_layout(a,expected,1)!=0 || fmt_layout(a,aa,1)!=2){return 1;}
+    if(fmt_layout(expected,expected,1)!=0){return 2;}
+    if(fmt_layout("#include \"a.ore\"\n#include \"b.ore\"","#include \"a.ore\"\n#include \"b.ore\"\n",1)!=0){return 3;}
+    if(fmt_layout("// x  \r\n// y","// x\n// y\n",1)!=0){return 4;}
+    if(fmt_layout("", "",1)!=0 || fmt_layout("  \n\t","",1)!=0){return 5;}
+    var cc="if(a&&b[0]){f(a,b);}else{f(-3);}";
+    var c="if (a && b[0]) {\n    f(a, b);\n}\nelse {\n    f(-3);\n}\n";
+    if(fmt_layout(cc,c,1)!=0){return 6;}
+    if(fmt_layout("a;\r\n","a;\r\n",1)!=0){return 7;}
+    if(fmt_layout("var x = '['; // [ && ;\n","var x = '[';\n// [ && ;\n",1)!=0){return 8;}
+    print("formatter layout OK");return 0;
+}

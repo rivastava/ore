@@ -1,0 +1,18 @@
+// r5n_borrow_field.ore -- borrow-typed struct fields reject (R5-M1).
+// The loan tracker keys on root-local names and cannot see through
+// nominal construction; storing a borrow would smuggle the loan past
+// escape checks (dangling borrow). Iterator state is therefore pure
+// index/cursor, never a held borrow.
+#include "../../stdlib/string.ore"
+
+struct HoldB {
+    v: &Vec<int>
+}
+
+fn main() -> int {
+    var vv = vec_new_int();
+    vec_push_int(&mut vv, 7);
+    let b = &vv;
+    var h = HoldB(b);
+    return 0;
+}

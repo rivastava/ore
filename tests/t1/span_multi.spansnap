@@ -1,0 +1,7 @@
+fn inc_one tests/t1/span_inc.ore:1:1
+  insts known=3 unknown=0
+fn helper tests/t1/span_multi.ore:2:1
+  insts known=3 unknown=0
+fn main tests/t1/span_multi.ore:5:1
+  insts known=8 unknown=0
+

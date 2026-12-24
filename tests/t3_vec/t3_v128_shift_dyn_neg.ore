@@ -1,0 +1,13 @@
+// negative: immediate shift amount must be an integer literal;
+// a runtime parameter is not foldable here.
+// Expected: RC!=0.
+fn f(k: int) -> int {
+    var e = new Arr(4);
+    v128_store_u8(e, v128_shl_u8(v128_splat_u8(1), k));
+    return e[0];
+}
+fn main() -> int {
+    print(f(1));
+    print("\n");
+    return 0;
+}

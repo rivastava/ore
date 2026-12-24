@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "debug_rules.ore"
+extern fn ore_argc()->int;
+extern fn ore_arg(i:int)->str;
+fn db_read_file(snap:str,f:ptr<DbFile>,needle:str,at:int)->int {
+    var file=slice(snap,f.a,f.b);var rd=vfs_read_text(file,cap_root(2));match(rd){Ok(src)=>{return db_check_file(src,snap,f,needle,at);}Err(e)=>{dc_error(cat("ore_debug: MISS cannot read ",file));return 1;}}return 1;
+}
+fn db_run(op:str,snap:str,target:str)->int {
+    var m=DbMap(null,null,null);var valid=db_parse(snap,m);if(valid!=1){if(valid<0){dc_error("ore_debug: unsound mapping (unknown insts)");}else{dc_error("ore_debug: missing or malformed span census");}return 1;}
+    var list=dev_equal(op,"funcs");var at=dev_equal(op,"at");if(list==0 && at==0 && dev_equal(op,"roundtrip")==0){return 2;}
+    var f=m.files;var r=m.head;var hits=0;while(r!=null){var name=slice(snap,r.a,r.b);if(list==1){print(cat(name,cat(" ",db_location(snap,r))));}
+        if(at==1 && dev_equal(name,target)==1){hits=hits+1;while(f!=null){if(dc_eq(snap,r.fa,r.fb,snap,f.a,f.b)==1){break;}f=f.next;}}
+        r=r.next;
+    }
+    if(list==1){return 0;}if(at==1){if(hits!=1 || f==null){dc_error(cat("ore_debug: missing or ambiguous function: ",target));return 1;}return db_read_file(snap,f,target,1);}
+    var rc=0;while(f!=null){if(db_read_file(snap,f,"",0)!=0){rc=1;}f=f.next;}return rc;
+}
+fn main()->int {var n=ore_argc();if(n!=3 && n!=4){return 2;}var op=ore_arg(1);var name="";if(dev_equal(op,"at")==1){if(n!=4){return 2;}name=ore_arg(3);}else if(n!=3){return 2;}
+    return db_run(op,vfs_read_text_or_die(ore_arg(2),cap_root(2),"compiler span census"),name);
+}

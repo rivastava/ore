@@ -1,17 +1,18 @@
 #!/bin/bash
 # boot_stack_guard.sh — FZ-STACK-001 stack-overflow protection gate.
 #
-# Three boots of the same kernel with a 4KB task2 stack (top patched to
-# 0x40901000, floor default 0x40900000, guard page [0x408ff000,0x40900000)
-# unmapped by the boot-time L3 conversion):
-#   A. deliberate overflow (tests/stack_overflow.s): pushes past the floor
-#      -> EL0 data abort on the unmapped guard page -> ISOL-KILL EC=24 W=1,
-#      and the system KEEPS RUNNING (demo chatter continues after the kill).
+# Three boots of the same kernel (machine-demo.conf: a single 2 MiB task2
+# stack spanning [0x40a00000,0x40c00000), guard page [0x409ff000,0x40a00000)
+# unmapped in the ORE-generated L3G_2 table):
+#   A. deliberate overflow (tests/stack_overflow.s): pushes down through the
+#      whole stack -> EL0 data abort on the unmapped guard page ->
+#      ISOL-KILL EC=24 W=1, and the system KEEPS RUNNING (demo chatter
+#      continues after the kill).
 #   B. SP-floor backstop (tests/stack_sp_check.s): jumps SP below the floor
 #      and syscalls -> save_frame's floor check -> STACK-KILL SP=0x...,
 #      system keeps running.
-#   C. deep-but-valid (tests/stack_deep.s): 3KB of the 4KB stack -> "OK",
-#      no kill report.
+#   C. deep-but-valid (tests/stack_deep.s): deep recursion well inside the
+#      stack -> "OK", no kill report.
 # A whole-system hang on ANY probe is a FAIL. The ABAB demo chatter proves
 # the scheduler survived the kill.
 set -u
@@ -20,52 +21,47 @@ SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/ore-stack.XXXXXX") || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 build_image() { # $1 = task.s
-    cat "$1" tests/ore_rt.s > "$SCRATCH/task.s"
-    if ! python3 tools/ore_asm.py "$SCRATCH/task.s" "$SCRATCH/task.bin" 0x40800000 --symbols > "$SCRATCH/task.log"; then
-        echo "boot_stack_guard: task assembly failed ($1)" >&2
+    TASK_RT=$(./tools/make_task_runtime.sh machine/machine-demo.conf) || exit 1
+    source "$(dirname "$0")/task_compose.sh"
+    _san=$(echo "$1" | tr '/.' '__')
+    compose_task_image "$SCRATCH/task.s" "$SCRATCH/${_san}_t.txt" "$SCRATCH/${_san}_t.dat"         "$1" "$TASK_RT"
+    if ! ./tools/build_task.sh machine/machine-demo.conf "$SCRATCH/task.s" "$SCRATCH/task.bin" "$SCRATCH/task.log"; then
+        echo "boot_stack_guard: task materialization failed ($1)" >&2
         exit 1
     fi
+    # W^X guard split derived by the ORE driver from this run's own
+    # task artifact (range/alignment enforced in machine.ore).
+    export TASK_SYMS="$SCRATCH/task.log"
     ENTRY=$(awk '$1=="symbol" && $2=="_ore_task" {print $4}' "$SCRATCH/task.log")
     [ -n "$ENTRY" ] || { echo "boot_stack_guard: _ore_task missing ($1)" >&2; exit 1; }
-    cat tools/ore_boot_loader.s tests/kernel.s tests/ore_rt.s > "$SCRATCH/kern.s"
-    if ! python3 tools/ore_asm.py "$SCRATCH/kern.s" "$SCRATCH/kern.bin" 0x40000000 --symbols > "$SCRATCH/kern.log"; then
-        echo "boot_stack_guard: kernel assembly failed ($1)" >&2
+    ./tools/ore.sh --lib stdlib/kern.ore "$SCRATCH/kern_ore.s" 2> "$SCRATCH/kern_ore.err" || { echo "boot: kern.ore compile failed" >&2; cat "$SCRATCH/kern_ore.err" >&2; exit 1; }
+    cat tools/ore_boot_loader.s stdlib/arch_kern.s stdlib/arch_aarch64.s "$SCRATCH/kern_ore.s" tests/kernel.s tests/ore_rt.s > "$SCRATCH/kern.s"
+    # tools/build_kernel.sh is the single canonical kernel materializer: it
+    # embeds the ORE-generated page tables (machine-demo.conf) and patches
+    # the stack window + guard-page geometry from that description — this
+    # gate deliberately does NOT hand-patch stack slots.
+    if ! ./tools/build_kernel.sh machine/machine-demo.conf "$SCRATCH/kern.s" "$SCRATCH/kern.bin" "$SCRATCH/kern.log"; then
+        echo "boot_stack_guard: kernel materialization failed ($1)" >&2
         exit 1
     fi
-    if ! ./tools/check_kernel_size.sh "$SCRATCH/kern.bin"; then
-        echo "boot_stack_guard.sh: kernel image exceeds the 16 KiB loader-copy limit"
+    QEMU_CMD=$(sed -n 's/^qemu_cmd=//p' "$SCRATCH/kern.bin.layout")
+    TASK_FLASH=$(sed -n 's/^task_flash_offset=//p' "$SCRATCH/kern.bin.layout")
+    KBASE=$(sed -n 's/^kernel_base=//p' "$SCRATCH/kern.bin.layout")
+    if ! ./tools/mkimage_final.sh machine/machine-demo.conf "$SCRATCH/kern.bin.plan" \
+            "$SCRATCH/kern.bin" "$SCRATCH/kern.log" \
+            "$SCRATCH/task.bin" "$SCRATCH/task.log" 0 \
+            "$SCRATCH/final.bin" "$SCRATCH/final.plan"; then
+        echo "boot_stack_guard: final image construction failed ($1)" >&2
         exit 1
     fi
-    python3 - "$SCRATCH/kern.bin" "$SCRATCH/kern.log" "$ENTRY" "$SCRATCH/task.bin" "$SCRATCH/final.bin" <<'PYEOF'
-import sys, struct
-img = bytearray(open(sys.argv[1], "rb").read())
-def sym(name):
-    for line in open(sys.argv[2]):
-        p = line.split()
-        if len(p) == 4 and p[0] == "symbol" and p[1] == name:
-            return int(p[3], 16)
-    raise KeyError(name)
-def patch(name, val):
-    off = sym(name) - 0x40000000
-    img[off:off+8] = struct.pack("<Q", val)
-patch("_task_entry", int(sys.argv[3], 16))
-# 4KB stack: top just above the default floor, guard page right below it.
-patch("_task_stack_top", 0x40901000)
-patch("_task_stack_floor", 0x40900000)
-kern = bytes(img)
-task = open(sys.argv[4], "rb").read()
-pad = (0x8000 - len(kern)) % 0x8000
-open(sys.argv[5], "wb").write(kern + b"\x00" * pad + struct.pack("<Q", len(task)) + task)
-PYEOF
 }
 
 boot_one() { # $1 = task.s, $2 = label, $3 = expected pattern, $4 = must-alive (0|1)
     build_image "$1"
     echo "booting $2 ..."
-    qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 256M \
-        -bios "$SCRATCH/final.bin" -nographic > "$SCRATCH/uart.log" 2>&1 &
+    $QEMU_CMD "$SCRATCH/final.bin" -nographic > "$SCRATCH/uart.log" 2>&1 &
     QPID=$!
-    sleep 8
+    sleep 20
     kill "$QPID" 2>/dev/null
     wait "$QPID" 2>/dev/null
     OUT=$(python3 - "$SCRATCH/uart.log" <<'EOF'

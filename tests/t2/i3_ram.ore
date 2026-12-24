@@ -1,0 +1,193 @@
+// i3_ram.ore — I3 ram-backend proof: volatile commit truthfulness,
+// ram recovery/redo/discard, integrity over images. No files, no timing:
+// hosted == QEMU byte-identical.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+// Copy the ram images byte-for-byte into a fresh instance: models an
+// independent reopen over the same volatile bytes (test scaffolding; the
+// engine never copies images itself).
+fn ram_clone(src: &mut StoDb, dst: &mut StoDb) -> int {
+    if (src.mem.len > dst.mem.len) { return -1; }
+    var sv = bytes_slice(src.mem.buf, src.mem.len);
+    var dv = bytes_slice(dst.mem.buf, src.mem.len);
+    var i = 0;
+    while (i < src.mem.len) {
+        dv[i] = sv[i];
+        i = i + 1;
+    }
+    // The volatile medium is the arena PLUS its WAL extent: a file WAL's
+    // live length is its file size, so the ram model must carry the same
+    // fact (otherwise the clone would look like an empty WAL and recovery
+    // would correctly find nothing to redo).
+    dst.ram_wal_len = src.ram_wal_len;
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_ram(32, 262144);
+    if (sto_ram_bounds_ok(32, 262144) == 1) { np = np + 1; } else { tdb_fail("FAIL ramI"); }
+    if (sto_ram_bounds_ok(0, 0) == 0) { np = np + 1; } else { tdb_fail("FAIL ramIneg"); }
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => {
+            if (a0 == 0) { np = np + 1; } else { tdb_fail("FAIL openA"); }
+        }
+        StErr(e1) => { tdb_fail("FAIL open"); }
+    }
+    // 12 inserts, one txn, volatile commit: must NOT produce Ok
+    var b = sto_begin(&mut db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; np = np + 1; }
+        StErr(e2) => { tdb_fail("FAIL begin"); }
+    }
+    var k = 1;
+    while (k <= 12) {
+        var ins = sto_btree_insert(&mut db, tx, k, k * 10);
+        match (ins) {
+            StOk(x) => {}
+            StErr(e3) => { tdb_fail("FAIL insert"); }
+        }
+        k = k + 1;
+    }
+    var cv = sto_commit_volatile(&mut db, tx);
+    match (cv) {
+        StOk(v) => { tdb_fail("FAIL volack"); }
+        StErr(e4) => {
+            match (e4) {
+                TdbVolatile => { np = np + 1; }
+                _ => { tdb_fail("FAIL volE"); }
+            }
+        }
+    }
+    // reads observe the volatile-committed state
+    var bad = 0;
+    var q = 1;
+    while (q <= 12) {
+        var f = sto_btree_find(&mut db, q);
+        match (f) {
+            StOk(v2) => {
+                if (v2 != q * 10) { bad = 1; }
+            }
+            StErr(e5) => { bad = 1; }
+        }
+        q = q + 1;
+    }
+    if (bad == 0) { np = np + 1; } else { tdb_fail("FAIL findall"); }
+    // checkpoint over ram + integrity clean
+    var ck = sto_checkpoint(&mut db);
+    match (ck) {
+        StOk(x2) => { np = np + 1; }
+        StErr(e6) => { tdb_fail("FAIL ckpt"); }
+    }
+    var ig = sto_integrity(&mut db);
+    match (ig) {
+        StOk(p) => {
+            if (p == 0) { np = np + 1; } else { tdb_fail("FAIL pend"); }
+        }
+        StErr(e7) => { tdb_fail("FAIL integ"); }
+    }
+    // uncommitted work discarded by reopen-recovery (previous state keeps)
+    var b2 = sto_begin(&mut db);
+    var t2 = 0;
+    match (b2) {
+        StOk(t) => { t2 = t; np = np + 1; }
+        StErr(e8) => { tdb_fail("FAIL begin2"); }
+    }
+    var u = sto_btree_insert(&mut db, t2, 99, 9999);
+    match (u) {
+        StOk(x3) => { np = np + 1; }
+        StErr(e9) => { tdb_fail("FAIL insert99"); }
+    }
+    var db2 = sto_db_ram(32, 262144);
+    var rc2 = ram_clone(&mut db, &mut db2);
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => {
+            if (a2 == 0) { np = np + 1; } else { tdb_fail("FAIL openA2"); }
+        }
+        StErr(e10) => { tdb_fail("FAIL open2"); }
+    }
+    var m = sto_btree_find(&mut db2, 99);
+    match (m) {
+        StOk(v3) => { tdb_fail("FAIL discarded"); }
+        StErr(e11) => {
+            match (e11) {
+                TdbNotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL discardE"); }
+            }
+        }
+    }
+    // committed ram work survives reopen-recovery via redo
+    var b3 = sto_begin(&mut db2);
+    var t3 = 0;
+    match (b3) {
+        StOk(t) => { t3 = t; np = np + 1; }
+        StErr(e12) => { tdb_fail("FAIL begin3"); }
+    }
+    var u3 = sto_btree_insert(&mut db2, t3, 50, 5000);
+    match (u3) {
+        StOk(x4) => { np = np + 1; }
+        StErr(e13) => { tdb_fail("FAIL insert50"); }
+    }
+    var c3 = sto_commit_volatile(&mut db2, t3);
+    match (c3) {
+        StOk(v4) => { tdb_fail("FAIL volack3"); }
+        StErr(e14) => {
+            match (e14) {
+                TdbVolatile => { np = np + 1; }
+                _ => { tdb_fail("FAIL volE3"); }
+            }
+        }
+    }
+    var db3 = sto_db_ram(32, 262144);
+    var rc3 = ram_clone(&mut db2, &mut db3);
+    var o3 = sto_open(&mut db3);
+    match (o3) {
+        StOk(a3) => {
+            if (a3 > 0) { np = np + 1; } else { tdb_fail("FAIL redoA"); }
+        }
+        StErr(e15) => { tdb_fail("FAIL open3"); }
+    }
+    var f50 = sto_btree_find(&mut db3, 50);
+    match (f50) {
+        StOk(v5) => {
+            if (v5 == 5000) { np = np + 1; } else { tdb_fail("FAIL redoV"); }
+        }
+        StErr(e16) => { tdb_fail("FAIL redoF"); }
+    }
+    // corrupt a home image byte: integrity rejects loudly
+    var cb = sto_scratch(&mut db3);
+    var cr = sto_ram_read_page(&mut db3, 1, cb);
+    match (cr) {
+        StOk(x5) => { np = np + 1; }
+        StErr(e17) => { tdb_fail("FAIL corruptR"); }
+    }
+    // Flip a byte in the unused tail of the page image: no key/value or
+    // entry lane changes, so only the page CRC can discriminate this.
+    sto_set8(cb, 3900, ((sto_get8(cb, 3900) + 77) & 255));
+    var cw = sto_ram_write_page(&mut db3, 1, cb);
+    match (cw) {
+        StOk(x6) => { np = np + 1; }
+        StErr(e18) => { tdb_fail("FAIL corruptW"); }
+    }
+    var ig2 = sto_integrity(&mut db3);
+    match (ig2) {
+        StOk(p2) => { tdb_fail("FAIL corruptI"); }
+        StErr(e19) => {
+            match (e19) {
+                TdbCorrupt => { np = np + 1; }
+                _ => { tdb_fail("FAIL corruptE"); }
+            }
+        }
+    }
+    print("I3-RAM-OK");
+    print(np);
+    return 0;
+}

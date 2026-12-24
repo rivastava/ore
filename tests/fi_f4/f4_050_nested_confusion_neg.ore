@@ -1,0 +1,28 @@
+// f4_050_nested_confusion_neg: FI-REQ-050 negative — nested generic
+// identities substitute at every level. Box<Opt<int>> and Box<Opt<str>>
+// are distinct specializations; mixing them in one instantiation must
+// be rejected. Must fail to compile.
+struct Box<T> {
+    value: T,
+}
+enum Opt<T> {
+    Some(v: T),
+    None
+}
+fn wrap_opt<T>(x: T) -> Box<Opt<T>> {
+    var o = Some(x);
+    return Box<Opt<T>>(o);
+}
+fn take_opt<T>(x: Box<Opt<T>>, y: Box<Opt<T>>) -> Box<Opt<T>> {
+    return x;
+}
+fn main() -> int {
+    var c = wrap_opt<int>(6);
+    var e = wrap_opt<str>("hi");
+    var d = take_opt<str>(c, e);
+    match (d.value) {
+        Some(v) => { print(v); }
+        None => { print(0); }
+    }
+    return 0;
+}

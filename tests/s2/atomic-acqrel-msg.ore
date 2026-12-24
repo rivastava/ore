@@ -1,0 +1,14 @@
+// atomic acq-rel message passing - positive
+fn main() -> int {
+    let flag: Atomic<bool> = atomic_new(false);
+    var data = 0;
+    // writer: set data then release flag
+    data = 42;
+    atomic_store(flag, true, Release);
+    // reader: acquire flag then read data
+    let ready = atomic_load(flag, Acquire);
+    if (ready) {
+        print(data);
+    }
+    return 0;
+}

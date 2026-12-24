@@ -1,0 +1,9 @@
+fn f(i: int) -> int {
+    var a = new Arr(3);
+    a[0] = 1;
+    return a[i];
+}
+fn main() -> int {
+    print(f(5));
+    return 0;
+}

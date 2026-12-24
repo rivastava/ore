@@ -1,0 +1,38 @@
+// X2 N9: self-deadlock is adjudicated explicitly on both paths (try and
+// blocking acquire report Deadlock; the blocking path returns, never spins).
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var r1 = lock_try_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g) => {
+                    var r2 = lock_try_acquire(&l, t1);
+                    match (r2) {
+                        SyncOk(gx) => { print(100); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                    var r3 = lock_acquire(&l, t1);
+                    match (r3) {
+                        SyncOk(gx) => { print(101); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

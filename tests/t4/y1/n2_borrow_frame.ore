@@ -1,0 +1,19 @@
+// Y1 N2 (compile REJECT): a frame holding a stack borrow cannot enter a
+// spawned task. The borrow would outlive its owner across suspension.
+#include "../../../stdlib/async.ore"
+struct St {
+    r: &int,
+    n: int
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var x = 5;
+            var ra = task_spawn<St>(s.id, St(&x, 1));
+            print(900);
+        }
+        SyncErr(e) => { print(901); }
+    }
+    return 0;
+}

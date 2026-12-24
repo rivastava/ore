@@ -1,0 +1,108 @@
+// Y3 CONSUMER §46: genuine integration (mock-clock deterministic).
+// Scope { A: timer wait -> channel send; B: channel receive -> blocking
+// file-style op -> timer wait } with retire+join evidence throughout,
+// then a cancel path: C parks, drain cancels, C cleans up, scope finish
+// adjudicates the failure. Deterministic replay (gate runs twice).
+#include "../../../stdlib/exec.ore"
+struct A {
+    n: int
+}
+struct B {
+    phase: int
+}
+struct C {
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var ra = task_spawn<A>(sid, A(0));
+                    var rb = task_spawn<B>(sid, B(0));
+                    match (ra) {
+                        SyncOk(ta) => {
+                            match (rb) {
+                                SyncOk(tb) => {
+                                    var ida = ta.id;
+                                    var idb = tb.id;
+                                    var stb = tb.state;
+                                    print(showi(exec_poll(sid, ida)));
+                                    print(showi(async_sleep_register(ida, 500, 1)));
+                                    print(showi(exec_poll(sid, idb)));
+                                    print(showi(async_chan_recv(idb, &ch)));
+                                    print(showi(async_mock_advance(500)));
+                                    print(showi(exec_poll(sid, ida)));
+                                    print(showi(async_chan_send(ida, &ch, 77)));
+                                    print(showi(exec_local_retire(ida)));
+                                    print(showi(task_note_done(ida, 0)));
+                                    print(showi(exec_poll(sid, idb)));
+                                    print(showi(async_chan_recv(idb, &ch)));
+                                    stb.phase = stb.phase + 1;
+                                    stb.phase = stb.phase + 1;
+                                    print(stb.phase);
+                                    print(exec_file_policy());
+                                    print(showi(async_sleep_register(idb, 300, 1)));
+                                    print(showi(async_mock_advance(300)));
+                                    print(showi(exec_poll(sid, idb)));
+                                    print(showi(exec_local_retire(idb)));
+                                    print(showi(task_note_done(idb, 0)));
+                                    var ja = task_join<A>(&ta);
+                                    match (ja) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                    var jb = task_join<B>(&tb);
+                                    match (jb) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                    var rk = task_spawn<C>(sid, C(0));
+                                    match (rk) {
+                                        SyncOk(tk) => {
+                                            var idk = tk.id;
+                                            var stk = tk.state;
+                                            print(showi(exec_poll(sid, idk)));
+                                            print(showi(async_sleep_register(idk, 900, 1)));
+                                            print(showi(exec_scope_drain(sid)));
+                                            print(showi(exec_poll(sid, idk)));
+                                            stk.cleaned = stk.cleaned + 1;
+                                            print(showi(exec_local_retire(idk)));
+                                            print(showi(task_note_done(idk, 2)));
+                                            print(stk.cleaned);
+                                            var jk = task_join<C>(&tk);
+                                            match (jk) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(902); return 1; }
+                                            }
+                                            var rf = scope_finish(&s);
+                                            match (rf) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(903); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(904); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(905); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(906); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(907); return 1; }
+            }
+        }
+        SyncErr(e) => { print(908); return 1; }
+    }
+    return 0;
+}

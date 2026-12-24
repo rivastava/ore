@@ -1,0 +1,9 @@
+fn apply_closure(f: closure(int) -> int, x: int) -> int {
+    return f(x);
+}
+
+fn main() -> int {
+    var twice = fn(x: int) -> int { return x * 2; };
+    print(apply_closure(twice, 21));
+    return 0;
+}

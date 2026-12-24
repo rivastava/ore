@@ -1,0 +1,35 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4d: match moves outer o on the Ok arm only. Err arm retains;
+// its end block discharges o. r drops at scen end.
+enum R {
+    Ok(v: Own),
+    Err(e: int),
+}
+fn mkR(c: int) -> R {
+    if (c == 1) { return Ok(mk()); }
+    return Err(7);
+}
+fn scen(c: int) -> int {
+    var o = mk();
+    var r = mkR(c);
+    match (r) {
+        Ok(v) => { takes(o); }
+        Err(e) => { print(e); }
+    }
+    return 7;
+}
+fn main() -> int {
+    print(scen(1));
+    print(scen(2));
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

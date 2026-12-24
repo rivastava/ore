@@ -56,6 +56,66 @@ impl Value {
     }
 }
 
+fn ty_bytes(ty: Ty) -> usize {
+    match ty {
+        Ty::I8 | Ty::U8 => 1,
+        Ty::I16 | Ty::U16 => 2,
+        Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => 4,
+        Ty::Bool => 1,
+        _ => 8,
+    }
+}
+fn write_value_at(heap: &mut Vec<u8>, off: usize, val: &Value, ty: Ty) {
+    let n = ty_bytes(ty);
+    if heap.len() < off + n {
+        heap.resize(off + n, 0);
+    }
+    // zero the region first for partial writes
+    for i in 0..n { heap[off+i] = 0; }
+    match (val, ty) {
+        (Value::Int(v), Ty::I8) => { heap[off] = *v as i8 as u8; },
+        (Value::Int(v), Ty::U8) => { heap[off] = *v as u8; },
+        (Value::Int(v), Ty::I16) => { let b = (*v as i16).to_le_bytes(); heap[off..off+2].copy_from_slice(&b); },
+        (Value::Int(v), Ty::U16) => { let b = (*v as u16).to_le_bytes(); heap[off..off+2].copy_from_slice(&b); },
+        (Value::Int(v), Ty::I32) => { let b = (*v as i32).to_le_bytes(); heap[off..off+4].copy_from_slice(&b); },
+        (Value::Int(v), Ty::U32) | (Value::Int(v), Ty::Char) => { let b = (*v as u32).to_le_bytes(); heap[off..off+4].copy_from_slice(&b); },
+        (Value::Int(v), _) => { let b = v.to_le_bytes(); heap[off..off+8].copy_from_slice(&b); },
+        (Value::Float(f), Ty::F32) => { let b = (*f as f32).to_bits().to_le_bytes(); heap[off..off+4].copy_from_slice(&b); },
+        (Value::Float(f), _) => { let b = f.to_bits().to_le_bytes(); heap[off..off+8].copy_from_slice(&b); },
+        (Value::Bool(b), _) => { heap[off] = if *b {1} else {0}; },
+        (Value::Ptr(p), _) => { let b = (*p as i64).to_le_bytes(); heap[off..off+8].copy_from_slice(&b); },
+        (Value::Closure { .. }, _) => { let b = 0i64.to_le_bytes(); heap[off..off+8].copy_from_slice(&b); },
+        (Value::Str(s), _) => { let b = s.len() as i64; let bb = b.to_le_bytes(); heap[off..off+8].copy_from_slice(&bb); },
+        _ => {}
+    }
+}
+fn read_value_at(heap: &[u8], off: usize, ty: Ty) -> Value {
+    if off >= heap.len() { return Value::Int(0); }
+    let n = ty_bytes(ty);
+    if off + n > heap.len() { return Value::Int(0); }
+    match ty {
+        Ty::I8 => { let v = heap[off] as i8 as i64; Value::Int(v) },
+        Ty::U8 => { Value::Int(heap[off] as i64) },
+        Ty::I16 => { let v = i16::from_le_bytes([heap[off], heap[off+1]]) as i64; Value::Int(v) },
+        Ty::U16 => { let v = u16::from_le_bytes([heap[off], heap[off+1]]) as i64; Value::Int(v as i64) },
+        Ty::I32 => { let v = i32::from_le_bytes([heap[off], heap[off+1], heap[off+2], heap[off+3]]) as i64; Value::Int(v as i64) },
+        Ty::U32 | Ty::Char => { let v = u32::from_le_bytes([heap[off], heap[off+1], heap[off+2], heap[off+3]]) as i64; Value::Int(v) },
+        Ty::F32 => { let bits = u32::from_le_bytes([heap[off], heap[off+1], heap[off+2], heap[off+3]]); Value::Float(f32::from_bits(bits) as f64) },
+        Ty::F64 | Ty::Float => { let bits = u64::from_le_bytes([heap[off], heap[off+1], heap[off+2], heap[off+3], heap[off+4], heap[off+5], heap[off+6], heap[off+7]]); Value::Float(f64::from_bits(bits)) },
+        Ty::Bool => { Value::Bool(heap[off] != 0) },
+        _ => {
+            if off + 8 > heap.len() { return Value::Int(0); }
+            let v = i64::from_le_bytes([heap[off], heap[off+1], heap[off+2], heap[off+3], heap[off+4], heap[off+5], heap[off+6], heap[off+7]]);
+            // try to preserve Ptr vs Int distinction: if ty is pointer-like, return Ptr
+            if matches!(ty, Ty::Ptr | Ty::PtrStruct(_) | Ty::PtrF | Ty::PtrT(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Closure(_) | Ty::Array(_)) {
+                Value::Ptr(v as u64)
+            } else {
+                Value::Int(v)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InterpOutcome {
     // normal return of `main`
@@ -80,7 +140,7 @@ pub struct Interp<'a> {
     frames: Vec<Frame>,
     // for each active call, the (caller frame idx, dst vreg) to resume on return
     rets: Vec<(usize, Option<u32>)>,
-    heap: Vec<Value>,
+    heap: Vec<u8>,
     steps: u64,
     max_steps: u64,
     pub output: String,
@@ -226,6 +286,20 @@ impl<'a> Interp<'a> {
                         vb = Value::Int(if y { 1 } else { 0 });
                     }
                     let (ta, tb) = (va.type_name(), vb.type_name());
+                    // pointer arithmetic for fixed arrays / struct field addresses (byte offset) must be handled before int cases
+                    let is_ptr_add = matches!(&va, Value::Ptr(_)) && matches!(&vb, Value::Int(_)) && *op == BinOp::Add;
+                    let is_ptr_add_rev = matches!(&va, Value::Int(_)) && matches!(&vb, Value::Ptr(_)) && *op == BinOp::Add;
+                    let is_ptr_sub = matches!(&va, Value::Ptr(_)) && matches!(&vb, Value::Int(_)) && *op == BinOp::Sub;
+                    if is_ptr_add || is_ptr_add_rev || is_ptr_sub {
+                        let res = match (&va, &vb) {
+                            (Value::Ptr(p), Value::Int(off)) if *op == BinOp::Add => (*p as i64).wrapping_add(*off) as u64,
+                            (Value::Int(off), Value::Ptr(p)) if *op == BinOp::Add => (*p as i64).wrapping_add(*off) as u64,
+                            (Value::Ptr(p), Value::Int(off)) if *op == BinOp::Sub => (*p as i64).wrapping_sub(*off) as u64,
+                            _ => 0,
+                        };
+                        self.frames[fi].vregs[*dst as usize] = Value::Ptr(res);
+                        self.frames[fi].pc += 1;
+                    } else {
                     match (va, vb) {
                         (Value::Int(x), Value::Int(y)) => {
                             let r = match op {
@@ -233,16 +307,23 @@ impl<'a> Interp<'a> {
                                 BinOp::Sub => Value::Int(x.wrapping_sub(y)),
                                 BinOp::Mul => Value::Int(x.wrapping_mul(y)),
                                 BinOp::Div => {
+                                    // ORE semantics (interp.ore + s0_semantics.ore, S0-gated):
+                                    // integer division is branch-free sdiv: x/0 == 0,
+                                    // INT64_MIN/-1 == INT64_MIN. Never a trap.
                                     if y == 0 {
-                                        return self.step_fail("division by zero".into());
+                                        Value::Int(0)
+                                    } else {
+                                        Value::Int(x.wrapping_div(y))
                                     }
-                                    Value::Int(x.wrapping_div(y))
                                 }
                                 BinOp::Mod => {
+                                    // Truncation identity a-(a/b)*b with a/0==0
+                                    // gives a%0 == a. Never a trap.
                                     if y == 0 {
-                                        return self.step_fail("modulo by zero".into());
+                                        Value::Int(x)
+                                    } else {
+                                        Value::Int(x.wrapping_rem(y))
                                     }
-                                    Value::Int(x.wrapping_rem(y))
                                 }
                                 BinOp::BitAnd => Value::Int(x & y),
                                 BinOp::BitOr => Value::Int(x | y),
@@ -267,9 +348,9 @@ impl<'a> Interp<'a> {
                                 BinOp::Sub => Value::Float(x - y),
                                 BinOp::Mul => Value::Float(x * y),
                                 BinOp::Div => {
-                                    if y == 0.0 {
-                                        return self.step_fail("float division by zero".into());
-                                    }
+                                    // ORE float semantics are IEEE non-trapping
+                                    // (interp.ore ip_f64_div_bits; AArch64 fdiv
+                                    // never traps): x/0 -> +/-Inf, 0/0 -> NaN.
                                     Value::Float(x / y)
                                 }
                                 BinOp::Eq => Value::Bool(x == y),
@@ -289,6 +370,7 @@ impl<'a> Interp<'a> {
                                 ta, tb))
                         }
                     }
+                    } // close else
                 }
                 Inst::FBin { op, dst, a, b } => {
                     let (va, vb) = (self.frames[fi].vregs[*a as usize].clone(),
@@ -300,9 +382,9 @@ impl<'a> Interp<'a> {
                                 BinOp::Sub => Value::Float(x - y),
                                 BinOp::Mul => Value::Float(x * y),
                                 BinOp::Div => {
-                                    if y == 0.0 {
-                                        return self.step_fail("float division by zero".into());
-                                    }
+                                    // ORE float semantics are IEEE non-trapping
+                                    // (interp.ore ip_f32_div_bits; AArch64 fdiv
+                                    // never traps): x/0 -> +/-Inf, 0/0 -> NaN.
                                     Value::Float(x / y)
                                 }
                                 _ => return self.step_fail(format!("invalid FBin op {:?}", op)),
@@ -391,25 +473,20 @@ impl<'a> Interp<'a> {
                 }
                 Inst::Alloc { dst, nbytes } => {
                     let n = self.frames[fi].vregs[*nbytes as usize].clone();
-                    let slots = match n {
+                    let nb = match n {
                         Value::Int(b) => {
                             if b < 0 {
                                 return self.step_fail("Alloc with negative size".into());
                             }
-                            // guard against capacity overflow on absurd sizes
-                            let s = ((b as u64) + 7) / 8;
-                            if s > self.max_steps / 8 + 1 {
-                                return self.step_fail(format!(
-                                    "Alloc size {} exceeds interpreter heap budget",
-                                    b
-                                ));
+                            if (b as u64) > self.max_steps / 2 {
+                                return self.step_fail(format!("Alloc size {} exceeds interpreter heap budget", b));
                             }
-                            s as usize
+                            b as usize
                         }
                         _ => return self.step_fail("Alloc with non-int size".into()),
                     };
                     let base = self.heap.len();
-                    self.heap.extend(std::iter::repeat(Value::Ptr(0)).take(slots));
+                    self.heap.resize(base + nb, 0);
                     self.frames[fi].vregs[*dst as usize] = Value::Ptr(base as u64);
                     self.frames[fi].pc += 1;
                 }
@@ -418,11 +495,13 @@ impl<'a> Interp<'a> {
                     let i = self.frames[fi].vregs[*idx as usize].clone();
                     match (b, i) {
                         (Value::Ptr(bp), Value::Int(ix)) => {
-                            let slot = bp as usize + ix as usize;
-                            if slot >= self.heap.len() {
+                            let off = bp as usize + (ix as usize)*8;
+                            let ty = self.prog.functions[cur_fi].vreg_ty.get(dst).copied().unwrap_or(Ty::Int);
+                            if off + ty_bytes(ty) > self.heap.len() {
                                 return self.step_fail(format!("array index {} out of bounds", ix));
                             }
-                            self.frames[fi].vregs[*dst as usize] = self.heap[slot].clone();
+                            let v = read_value_at(&self.heap, off, ty);
+                            self.frames[fi].vregs[*dst as usize] = v;
                         }
                         _ => return self.step_fail("ArrGet with bad operands".into()),
                     }
@@ -434,11 +513,12 @@ impl<'a> Interp<'a> {
                     let v = self.frames[fi].vregs[*val as usize].clone();
                     match (b, i) {
                         (Value::Ptr(bp), Value::Int(ix)) => {
-                            let slot = bp as usize + ix as usize;
-                            if slot >= self.heap.len() {
+                            let off = bp as usize + (ix as usize)*8;
+                            let ty = self.prog.functions[cur_fi].vreg_ty.get(val).copied().unwrap_or(Ty::Int);
+                            if off + ty_bytes(ty) > self.heap.len() {
                                 return self.step_fail(format!("array index {} out of bounds", ix));
                             }
-                            self.heap[slot] = v;
+                            write_value_at(&mut self.heap, off, &v, ty);
                         }
                         _ => return self.step_fail("ArrSet with bad operands".into()),
                     }
@@ -448,11 +528,13 @@ impl<'a> Interp<'a> {
                     let b = self.frames[fi].vregs[*base as usize].clone();
                     match b {
                         Value::Ptr(bp) => {
-                            let slot = bp as usize + (*off as usize) / 8;
-                            if slot >= self.heap.len() {
+                            let byte_off = bp as usize + *off as usize;
+                            let ty = self.prog.functions[cur_fi].vreg_ty.get(dst).copied().unwrap_or(Ty::Int);
+                            if byte_off + ty_bytes(ty) > self.heap.len() {
                                 return self.step_fail(format!("field read out of bounds off {}", off));
                             }
-                            self.frames[fi].vregs[*dst as usize] = self.heap[slot].clone();
+                            let v = read_value_at(&self.heap, byte_off, ty);
+                            self.frames[fi].vregs[*dst as usize] = v;
                         }
                         _ => return self.step_fail("FieldGet on non-ptr".into()),
                     }
@@ -463,11 +545,12 @@ impl<'a> Interp<'a> {
                     let v = self.frames[fi].vregs[*val as usize].clone();
                     match b {
                         Value::Ptr(bp) => {
-                            let slot = bp as usize + (*off as usize) / 8;
-                            if slot >= self.heap.len() {
+                            let byte_off = bp as usize + *off as usize;
+                            let ty = self.prog.functions[cur_fi].vreg_ty.get(val).copied().unwrap_or(Ty::Int);
+                            if byte_off + ty_bytes(ty) > self.heap.len() {
                                 return self.step_fail(format!("field write out of bounds off {}", off));
                             }
-                            self.heap[slot] = v;
+                            write_value_at(&mut self.heap, byte_off, &v, ty);
                         }
                         _ => return self.step_fail("FieldSet on non-ptr".into()),
                     }
@@ -475,8 +558,11 @@ impl<'a> Interp<'a> {
                 }
                 Inst::MkBox { dst, val } => {
                     let v = self.frames[fi].vregs[*val as usize].clone();
+                    let ty = self.prog.functions[cur_fi].vreg_ty.get(val).copied().unwrap_or(Ty::Int);
                     let base = self.heap.len();
-                    self.heap.push(v);
+                    let need = ty_bytes(ty).max(8);
+                    self.heap.resize(base + need, 0);
+                    write_value_at(&mut self.heap, base, &v, ty);
                     self.frames[fi].vregs[*dst as usize] = Value::Ptr(base as u64);
                     self.frames[fi].pc += 1;
                 }
@@ -484,11 +570,13 @@ impl<'a> Interp<'a> {
                     let b = self.frames[fi].vregs[*bptr as usize].clone();
                     match b {
                         Value::Ptr(bp) => {
-                            let slot = bp as usize;
-                            if slot >= self.heap.len() {
+                            let ty = self.prog.functions[cur_fi].vreg_ty.get(dst).copied().unwrap_or(Ty::Int);
+                            let off = bp as usize;
+                            if off + ty_bytes(ty) > self.heap.len() {
                                 return self.step_fail("box read out of bounds".into());
                             }
-                            self.frames[fi].vregs[*dst as usize] = self.heap[slot].clone();
+                            let v = read_value_at(&self.heap, off, ty);
+                            self.frames[fi].vregs[*dst as usize] = v;
                         }
                         _ => return self.step_fail("BoxLoad on non-ptr".into()),
                     }
@@ -499,11 +587,12 @@ impl<'a> Interp<'a> {
                     let v = self.frames[fi].vregs[*val as usize].clone();
                     match b {
                         Value::Ptr(bp) => {
-                            let slot = bp as usize;
-                            if slot >= self.heap.len() {
+                            let ty = self.prog.functions[cur_fi].vreg_ty.get(val).copied().unwrap_or(Ty::Int);
+                            let off = bp as usize;
+                            if off + ty_bytes(ty) > self.heap.len() {
                                 return self.step_fail("box write out of bounds".into());
                             }
-                            self.heap[slot] = v;
+                            write_value_at(&mut self.heap, off, &v, ty);
                         }
                         _ => return self.step_fail("BoxStore on non-ptr".into()),
                     }

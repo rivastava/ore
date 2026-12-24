@@ -1,0 +1,17 @@
+// Invalid: partial (payload) move inside a loop, then use of the whole value.
+#include "_common.inc"
+enum ETok { EA(t: Tok<Atomic<int>>), EN }
+fn main() -> int {
+    var e = EA(Tok<Atomic<int>>(atomic_new(1), 5));
+    var done = 1;
+    while (done == 1) {
+        match (e) {
+            EA(x) => { var k = eat(x); done = 0; }
+            EN => { done = 0; }
+        }
+    }
+    match (e) {
+        EA(x2) => { var k2 = eat(x2); return 1; }
+        EN => { return 0; }
+    }
+}

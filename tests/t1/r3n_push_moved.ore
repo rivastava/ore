@@ -1,0 +1,11 @@
+// r3n_push_moved.ore — pushed-from owning value use rejects.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var nv = vec_new_vvec();
+    var x = vec_new_int();
+    vec_push_int(&mut x, 3);
+    vec_push_vvec(&mut nv, x);
+    print(x.len);
+    vec_destroy_vvec(nv);
+    return 0;
+}

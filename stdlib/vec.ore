@@ -1,0 +1,884 @@
+// vec.ore — ordinary-library generic Vec<T> and owned ByteBuf (T1 R3).
+//
+// A real generic owning collection and a real owned arbitrary-byte buffer,
+// built as ordinary ORE code over the R1 allocator (new Arr / free_raw /
+// census). No compiler changes for the library itself (the C3 narrow
+// lowering and the borrow fixes it relies on are general language fixes
+// with non-Vec repros). No Vec syntax, no Vec-specific lowering: every
+// operation below is a plain struct/enum, concrete function, while loop,
+// or extern call.
+//
+// Ownership doctrine (structural, enforced by the existing T0 move
+// lattice, not by discipline):
+//   - Vec<T> is structurally move-only for every T: it carries a VecOwn
+//     token whose Own(Arena) variant makes the enum (and hence the Vec)
+//     non-copyable. Heap is the explicit heap policy (buffer from new
+//     Arr, released with free_raw at final-owner drop). Own(a) is the
+//     arena policy: the arena moves into the token once at construction
+//     (caller name dies, no duplicate owner) and the buffer lives in
+//     that arena via the general alloc_words bridge. The token is read
+//     only through payload-free matches (discriminant only, never a
+//     move), so the arena is never extracted.
+//   - Arena Vecs are fixed-capacity: arena blocks are immobile and the
+//     region reclaims them whole, so growth never reallocates across
+//     owners. Pushes past cap return Err(-2) with storage intact; Drop
+//     releases nothing and the region exit frees every block exactly
+//     once. Confinement (no escape through return/assign/store, no use
+//     after destroy) flows from the construction call's region origin
+//     through the existing structural R2 checks: no Vec-specific rule.
+//   - `let w = v` transfers the whole obligation; use-after is rejected
+//     statically. destroy functions take the Vec by value, so the caller
+//     is marked moved and double destroy is rejected statically.
+//   - Final-owner destruction is automatic through the general Drop
+//     hook: scope exit, reassignment, and explicit destroy all run the
+//     witness (contents per policy) before the shell frees. Explicit
+//     destroy functions remain as ordinary by-value owners (the
+//     callee-exit drop does the work); double destroy is rejected
+//     statically by the move lattice.
+//   - Elements are stored inline at base + i*stride, stride in BYTES set at
+//     construction from compiler-folded strideof of the concrete type.
+//     Addressing never assumes stride 8. Narrow elements (u8/u16/u32)
+//     pack at their true stride via word read-modify-write.
+//   - Push copies element words into the buffer; the source is consumed
+//     (by-value parameter, marked moved at the call site through the
+//     direct (non-generic) call path). Callee exit drops free only value
+//     shells, never buffers, so no suppression primitive is needed.
+//     Stored token words are dead (0), never interpreted.
+//   - Buffers are new Arr blocks (the only indexable heap allocation in
+//     safe code). Growth allocates the new buffer, word-copies the live
+//     span, and frees the old buffer with free_raw (ptr->int is the safe
+//     direction). new Arr is infallible (_malloc_or_die exits 134 with an
+//     OOM census line on exhaustion, r1_fatal shape), so growth failure
+//     is either arithmetic overflow (Err(-2), old preserved) or fatal OOM
+//     (loud death, nothing continues). There is no silent empty/truncated
+//     fallback anywhere.
+//   - Destruction of member-free T frees the buffer only. Owning T
+//     (nested Vec) uses a concrete destroyer that releases member buffers
+//     first, then the outer buffer. Member offsets come from field_offset
+//     strings of the concrete type.
+//
+// Division of labor (generic core + representation-specialized wrappers):
+//   - The Vec<T> TYPE is generic (one declaration). Buffer growth is a
+//     generic core function (vec_grow_raw<T> over &mut Vec<T>, stride as a
+//     value field); it type-checks, monomorphizes, links, and runs through
+//     the ordinary generic path (nested symbols are assembler-safe).
+//     Growth is shared because it is representation-blind (words only).
+//   - Element logic stays concrete per-T because representation demands
+//     it: narrow lane RMW, field decomposition, sign restoration, member
+//     destroyers. That specialization is semantic, not a generic-system
+//     workaround.
+//   - Mutation goes through &mut (spelled inline at call sites, or
+//     `&mut *v` reborrow inside a &mut holder), reads through & or direct
+//     field access, destruction by value.
+
+extern fn free_raw(p: int);
+
+// Move-only token. The Own(Arena) variant is what makes the enum (and
+// every struct holding it) structurally move-only. Heap selects the heap
+// policy; Own(a) selects the arena policy and carries the arena (moved
+// once at construction, never extracted: token reads are payload-free
+// matches). ByteBuf always holds Heap.
+enum VecOwn {
+    Own(a: Arena),
+    Heap
+}
+// checked_read/checked_write live in array.ore.
+#include "array.ore"
+struct Vec<T> {
+    buf: ptr,
+    len: int,
+    cap: int,
+    stride: int,
+    tok: VecOwn
+}
+
+// Drop: the general user-destructor hook. Any nominal type with an impl
+// destroys its contents through the impl witness fn at every final-owner
+// drop (scope exit, explicit destroy, reassignment); the drop machinery
+// frees the shell after. The witness takes &mut (Drop::drop shape): the
+// hook spills the dying handle and passes a borrow, so the witness owns
+// no binding and cannot re-fire itself. Witnesses must tolerate inert
+// values (cap 0: release nothing). Transfer rule: a function that moves
+// ownership out of a by-value Drop param into another container
+// (vec_push_vvec) must leave the param inert (cap 0), or its exit drop
+// reclaims live storage.
+trait Drop<T> {
+    fn drop(x: &mut T) -> int;
+}
+
+// word-granular container lanes. Vec buffers are word arrays;
+// element lanes map to word indices. Reads use the live-length word count
+// (tight: an element index that passes the API guard always maps inside
+// it); push-stores use the capacity word count (the frontier word is
+// allocated but fresh; the push path guarantees len < cap after growth).
+fn vec_word_read(b: ptr, len: int, stride: int, wi: int) -> int {
+    return checked_read(b, (len * stride + 7) / 8, wi);
+}
+fn vec_word_write(b: ptr, cap: int, stride: int, wi: int, w: int) -> int {
+    checked_write(b, (cap * stride + 7) / 8, wi, w);
+    return 0;
+}
+
+// ByteBuf lanes (stride is always 1: (len+7)/8 live words,
+// (cap+7)/8 allocated words). Same soundness contract as vec_word_*.
+fn bytebuf_word_read(b: ptr, len: int, wi: int) -> int {
+    return checked_read(b, (len + 7) / 8, wi);
+}
+fn bytebuf_word_write(b: ptr, cap: int, wi: int, w: int) -> int {
+    checked_write(b, (cap + 7) / 8, wi, w);
+    return 0;
+}
+
+// Push-site read lanes: the frontier word is allocated but not yet live
+// (b.len has not advanced past it), so the read uses the capacity word
+// count. The value read is combined with the new byte exactly as before;
+// behavior is identical, only the bounds check moves to the allocation.
+fn vec_word_read_cap(b: ptr, cap: int, stride: int, wi: int) -> int {
+    return checked_read(b, (cap * stride + 7) / 8, wi);
+}
+fn bytebuf_word_read_cap(b: ptr, cap: int, wi: int) -> int {
+    return checked_read(b, (cap + 7) / 8, wi);
+}
+
+// Word copy used by growth. Plain word pointers: stride-8 path.
+fn vec_copy_words(dst: ptr, src: ptr, n: int) {
+    // explicit extents -> every copy is runtime-checked.
+    var w = 0;
+    while (w < n) {
+        checked_write(dst, n, w, checked_read(src, n, w));
+        w = w + 1;
+    }
+}
+
+// Generic owning-container core: typeless buffer growth over any Vec<T>.
+// The stride travels as the Vec's own field, so the body is layout-blind;
+// element representation stays in the concrete per-T wrappers. 0 ok,
+// -2 overflow (old preserved); OOM is fatal inside new Arr (r1_fatal
+// shape). Called through an inline `&mut *v` reborrow at each push site
+// (reborrows do not pass through & params as bound lets).
+fn vec_grow_raw<T>(v: &mut Vec<T>) -> int {
+    var newcap = v.cap * 2;
+    if (v.cap == 0) { newcap = 4; }
+    if (newcap <= v.cap) { return -2; }
+    if (v.stride <= 0) { return -2; }
+    if (newcap > 9223372036854775807 / v.stride) { return -2; }
+    var nwords = (newcap * v.stride + 7) / 8;
+    var nb = new Arr(nwords);
+    vec_copy_words(nb, v.buf, (v.len * v.stride + 7) / 8);
+    if (v.cap > 0) { free_raw(v.buf as int); }
+    v.buf = nb;
+    v.cap = newcap;
+    return 0;
+}
+
+// ---- int elements (P1): single words ----
+
+fn vec_new_int() -> Vec<int> {
+    return Vec<int>(null, 0, 0, strideof("int"), Heap);
+}
+
+// Arena policy: fixed-capacity Vec<int> backed by a region. Ownership of
+// `a` transfers into the Vec's backing at construction (the caller name
+// dies: one arena, one Vec, no duplicate owner). Buffer words come from
+// the arena through the general alloc_words bridge; the new binding's
+// region origin flows from `a`, so return/assign/store/use-after-destroy
+// confinement is structural (no Vec-specific rule). Growth never
+// reallocates (arena blocks are immobile): pushes past cap return
+// Err(-2) with storage intact. Drop skips the buffer; the region exit
+// reclaims every block once. Negative cap traps loud (OOB shape); a null
+// bridge result (OOM/dead arena) traps loud rather than returning a Vec
+// that claims storage it has not got.
+fn vec_new_int_in(a: Arena, cap: int) -> Vec<int> {
+    if (cap < 0) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    if (cap == 0) { return Vec<int>(null, 0, 0, strideof("int"), Own(a)); }
+    var nwords = (cap * strideof("int") + 7) / 8;
+    var nb = a.alloc_words(nwords);
+    if (nb as int == 0) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    return Vec<int>(nb, 0, cap, strideof("int"), Own(a));
+}
+
+fn vec_push_int(v: &mut Vec<int>, x: int) -> int {
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<int>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    checked_write(v.buf, v.cap, v.len, x);
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_int(v: &Vec<int>, i: int) -> int {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    return vec_word_read(v.buf, v.len, v.stride, i);
+}
+
+fn vec_as_slice_int(v: &Vec<int>) -> Slice<int> {
+    return slice_from_ptr(v.buf, v.len);
+}
+
+fn vec_drop_int(v: &mut Vec<int>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_int(v: Vec<int>) -> int {
+    return 0;
+}
+
+// ---- u8 elements (P2): packed lanes via word RMW ----
+
+fn vec_new_u8() -> Vec<u8> {
+    return Vec<u8>(null, 0, 0, strideof("u8"), Heap);
+}
+
+fn vec_push_u8(v: &mut Vec<u8>, x: int) -> int {
+    if (x < 0 || x > 255) { return -3; }
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<u8>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    var word = v.len >> 3;
+    var sh = (v.len & 7) << 3;
+    var w = vec_word_read_cap(v.buf, v.cap, v.stride, word);
+    var cleared = w - (((w >> sh) & 255) << sh);
+    vec_word_write(v.buf, v.cap, v.stride, word, cleared + ((x & 255) << sh));
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_u8(v: &Vec<u8>, i: int) -> int {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    var w = vec_word_read(v.buf, v.len, v.stride, i >> 3);
+    return (w >> ((i & 7) << 3)) & 255;
+}
+
+fn vec_as_slice_u8(v: &Vec<u8>) -> Slice<u8> {
+    return slice_from_ptr(ptr<u8>(v.buf), v.len);
+}
+
+fn vec_drop_u8(v: &mut Vec<u8>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_u8(v: Vec<u8>) -> int {
+    return 0;
+}
+
+// ---- u32 elements (P3): stride-4 lanes ----
+
+fn vec_new_u32() -> Vec<u32> {
+    return Vec<u32>(null, 0, 0, strideof("u32"), Heap);
+}
+
+fn vec_push_u32(v: &mut Vec<u32>, x: int) -> int {
+    if (x < 0 || x > 4294967295) { return -3; }
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<u32>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    var boff = v.len << 2;
+    var word = boff >> 3;
+    var sh = (boff & 7) << 3;
+    var w = vec_word_read_cap(v.buf, v.cap, v.stride, word);
+    var cleared = w - (((w >> sh) & 4294967295) << sh);
+    vec_word_write(v.buf, v.cap, v.stride, word, cleared + ((x & 4294967295) << sh));
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_u32(v: &Vec<u32>, i: int) -> int {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    var boff = i << 2;
+    var w = vec_word_read(v.buf, v.len, v.stride, boff >> 3);
+    return (w >> ((boff & 7) << 3)) & 4294967295;
+}
+
+fn vec_as_slice_u32(v: &Vec<u32>) -> Slice<u32> {
+    return slice_from_ptr(ptr<u32>(v.buf), v.len);
+}
+
+fn vec_drop_u32(v: &mut Vec<u32>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_u32(v: Vec<u32>) -> int {
+    return 0;
+}
+
+// ---- i32 elements: stride-4 lanes with sign restoration ----
+
+fn vec_new_i32() -> Vec<i32> {
+    return Vec<i32>(null, 0, 0, strideof("i32"), Heap);
+}
+
+fn vec_push_i32(v: &mut Vec<i32>, x: int) -> int {
+    if (x < 0 - 2147483648 || x > 2147483647) { return -3; }
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<i32>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    var boff = v.len << 2;
+    var word = boff >> 3;
+    var sh = (boff & 7) << 3;
+    var w = vec_word_read_cap(v.buf, v.cap, v.stride, word);
+    var cleared = w - (((w >> sh) & 4294967295) << sh);
+    vec_word_write(v.buf, v.cap, v.stride, word, cleared + ((x & 4294967295) << sh));
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_i32(v: &Vec<i32>, i: int) -> int {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    var boff = i << 2;
+    var w = vec_word_read(v.buf, v.len, v.stride, boff >> 3);
+    var u = (w >> ((boff & 7) << 3)) & 4294967295;
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+fn vec_drop_i32(v: &mut Vec<i32>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_i32(v: Vec<i32>) -> int {
+    return 0;
+}
+
+// ---- f64 elements (P4): word values through an f64 view ----
+
+fn vec_new_f64() -> Vec<f64> {
+    return Vec<f64>(null, 0, 0, strideof("f64"), Heap);
+}
+
+fn vec_push_f64(v: &mut Vec<f64>, x: f64) -> int {
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<f64>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    // Slice<f64> view -> every index is runtime-checked.
+    var wbuf: Slice<f64> = slice_from_ptr(ptr<f64>(v.buf), v.cap);
+    wbuf[v.len] = x;
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_f64(v: &Vec<f64>, i: int) -> f64 {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    // Slice<f64> view -> every index is runtime-checked.
+    var wbuf: Slice<f64> = slice_from_ptr(ptr<f64>(v.buf), v.len);
+    return wbuf[i];
+}
+
+fn vec_drop_f64(v: &mut Vec<f64>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_f64(v: Vec<f64>) -> int {
+    return 0;
+}
+
+// ---- padded struct elements (P5): word decomposition through fields ----
+
+struct Padded {
+    a: u8,
+    b: u64
+}
+
+fn vec_new_padded() -> Vec<Padded> {
+    return Vec<Padded>(null, 0, 0, strideof("Padded"), Heap);
+}
+
+fn vec_push_padded(v: &mut Vec<Padded>, x: Padded) -> int {
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<Padded>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    vec_word_write(v.buf, v.cap, v.stride, 2 * v.len, x.a as int);
+    vec_word_write(v.buf, v.cap, v.stride, 2 * v.len + 1, x.b as int);
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_padded(v: &Vec<Padded>, i: int) -> Padded {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    return Padded(vec_word_read(v.buf, v.len, v.stride, 2 * i) as u8, vec_word_read(v.buf, v.len, v.stride, 2 * i + 1) as u64);
+}
+
+fn vec_drop_padded(v: &mut Vec<Padded>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_padded(v: Vec<Padded>) -> int {
+    return 0;
+}
+
+// ---- nested copyable aggregates: Outer of Inners, 5 words ----
+
+struct Inner {
+    x: int,
+    y: int
+}
+
+struct Outer {
+    a: Inner,
+    b: int,
+    c: Inner
+}
+
+fn vec_new_outer() -> Vec<Outer> {
+    return Vec<Outer>(null, 0, 0, strideof("Outer"), Heap);
+}
+
+fn vec_push_outer(v: &mut Vec<Outer>, x: Outer) -> int {
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<Outer>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    var base = 5 * v.len;
+    vec_word_write(v.buf, v.cap, v.stride, base, x.a.x);
+    vec_word_write(v.buf, v.cap, v.stride, base + 1, x.a.y);
+    vec_word_write(v.buf, v.cap, v.stride, base + 2, x.b);
+    vec_word_write(v.buf, v.cap, v.stride, base + 3, x.c.x);
+    vec_word_write(v.buf, v.cap, v.stride, base + 4, x.c.y);
+    v.len = v.len + 1;
+    return 0;
+}
+
+fn vec_get_outer(v: &Vec<Outer>, i: int) -> Outer {
+    if (i < 0 || i >= v.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    var base = 5 * i;
+    return Outer(Inner(vec_word_read(v.buf, v.len, v.stride, base), vec_word_read(v.buf, v.len, v.stride, base + 1)), vec_word_read(v.buf, v.len, v.stride, base + 2), Inner(vec_word_read(v.buf, v.len, v.stride, base + 3), vec_word_read(v.buf, v.len, v.stride, base + 4)));
+}
+
+fn vec_drop_outer(v: &mut Vec<Outer>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_outer(v: Vec<Outer>) -> int {
+    return 0;
+}
+
+// ---- nested owning elements: Vec<Vec<int>>. Inner vectors are stored
+// as descriptor words (buf/len/cap/stride + two dead zero words where
+// the token would be). Push consumes x (caller marked moved); callee
+// exit drops free only shells, never buffers. Destroy releases each
+// inner buffer, then the outer buffer. No element is ever materialized
+// as a value (words only): there is no birth wall anywhere.
+
+fn vec_new_vvec() -> Vec<Vec<int>> {
+    return Vec<Vec<int>>(null, 0, 0, strideof("Vec<int>"), Heap);
+}
+
+fn vec_push_vvec(v: &mut Vec<Vec<int>>, x: Vec<int>) -> int {
+    if (v.len == v.cap) {
+        // Allocator policy: heap Vecs grow geometrically; arena
+        // Vecs are fixed-capacity (arena blocks are immobile and
+        // region-reclaimed), so exhaustion is Err(-2), never a
+        // silent change of owner.
+        match (v.tok) {
+            Heap => {
+                var gst = vec_grow_raw<Vec<int>>(&mut *v);
+                if (gst != 0) { return gst; }
+            }
+            _ => { return -2; }
+        }
+    }
+    var base = 6 * v.len;
+    vec_word_write(v.buf, v.cap, v.stride, base, x.buf as int);
+    vec_word_write(v.buf, v.cap, v.stride, base + 1, x.len);
+    vec_word_write(v.buf, v.cap, v.stride, base + 2, x.cap);
+    vec_word_write(v.buf, v.cap, v.stride, base + 3, x.stride);
+    vec_word_write(v.buf, v.cap, v.stride, base + 4, 0);
+    vec_word_write(v.buf, v.cap, v.stride, base + 5, 0);
+    v.len = v.len + 1;
+    // Ownership moved into the outer buffer: leave x inert so the
+    // callee-exit drop of this by-value param is a no-op (Drop contract).
+    x.buf = null;
+    x.len = 0;
+    x.cap = 0;
+    return 0;
+}
+
+fn vec_drop_vvec(v: &mut Vec<Vec<int>>) -> int {
+    // Allocator policy: heap buffers release here; arena buffers
+    // are region-reclaimed whole and never free_raw'd (interior
+    // pointers fail closed at runtime; the region exit frees each
+    // block exactly once). Payload-free token match: no move.
+    match (v.tok) {
+        Heap => {
+            var i = 0;
+            while (i < v.len) {
+                free_raw(vec_word_read(v.buf, v.len, v.stride, 6 * i));
+                i = i + 1;
+            }
+            if (v.cap > 0) { free_raw(v.buf as int); }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the
+// callee-exit Drop of the owned param runs the witness above.
+fn vec_destroy_vvec(v: Vec<Vec<int>>) -> int {
+    return 0;
+}
+
+// ---- ByteBuf: owned arbitrary bytes. An independent concrete struct
+// (reborrows do not pass through & params, so delegation would friction
+// at every op). It reuses Vec's exact ownership mechanism (VecOwn token:
+// structurally move-only) and buffer discipline (new Arr growth,
+// doubling from 4, overflow-Err, fatal OOM, free_raw release). Stride is
+// implicitly 1.
+
+struct ByteBuf {
+    buf: ptr,
+    len: int,
+    cap: int,
+    tok: VecOwn
+}
+
+fn bytebuf_new() -> ByteBuf {
+    return ByteBuf(null, 0, 0, Heap);
+}
+
+fn bytebuf_len(b: &ByteBuf) -> int {
+    return b.len;
+}
+
+fn bytebuf_cap(b: &ByteBuf) -> int {
+    return b.cap;
+}
+
+fn bytebuf_push(b: &mut ByteBuf, x: int) -> int {
+    if (x < 0 || x > 255) { return -3; }
+    if (b.len == b.cap) {
+        var newcap = b.cap * 2;
+        if (b.cap == 0) { newcap = 4; }
+        if (newcap <= b.cap) { return -2; }
+        if (newcap > 9223372036854775807) { return -2; }
+        var nwords = (newcap + 7) / 8;
+        var nb = new Arr(nwords);
+        var oldw = (b.len + 7) / 8;
+        vec_copy_words(nb, b.buf, oldw);
+        if (b.cap > 0) { free_raw(b.buf as int); }
+        b.buf = nb;
+        b.cap = newcap;
+    }
+    var word = b.len >> 3;
+    var sh = (b.len & 7) << 3;
+    var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+    var cleared = w - (((w >> sh) & 255) << sh);
+    bytebuf_word_write(b.buf, b.cap, word, cleared + ((x & 255) << sh));
+    b.len = b.len + 1;
+    return 0;
+}
+
+fn bytebuf_get(b: &ByteBuf, i: int) -> int {
+    if (i < 0 || i >= b.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap
+    }
+    var w = bytebuf_word_read(b.buf, b.len, i >> 3);
+    return (w >> ((i & 7) << 3)) & 255;
+}
+
+// Atomic append: validate all byte-values first, pre-grow for the whole
+// run, then copy. Either everything lands or (overflow) nothing does;
+// OOM is fatal mid-way with nothing continuing.
+fn bytebuf_append(b: &mut ByteBuf, p: ptr, n: int) -> int {
+    if (n < 0) { return -3; }
+    // The source is a BYTE range: `ptr[k]` indexes words, so the bytes are
+    // read through a Slice<u8> view over [p, p+n). Every element of that
+    // view is a byte by construction (a NUL or 0xff in the source is data,
+    // never structure, and no validation can reject it).
+    var src = slice_from_ptr(ptr<u8>(p), n);
+    if (n > 9223372036854775807 - b.len) { return -2; }
+    while (b.cap - b.len < n) {
+        var newcap = b.cap * 2;
+        if (b.cap == 0) { newcap = 4; }
+        if (newcap <= b.cap) { return -2; }
+        if (newcap > 9223372036854775807) { return -2; }
+        var nwords = (newcap + 7) / 8;
+        var nb = new Arr(nwords);
+        var oldw = (b.len + 7) / 8;
+        vec_copy_words(nb, b.buf, oldw);
+        if (b.cap > 0) { free_raw(b.buf as int); }
+        b.buf = nb;
+        b.cap = newcap;
+    }
+    var j = 0;
+    while (j < n) {
+        var word = (b.len + j) >> 3;
+        var sh = ((b.len + j) & 7) << 3;
+        var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+        var cleared = w - (((w >> sh) & 255) << sh);
+        bytebuf_word_write(b.buf, b.cap, word, cleared + (((src[j]) as int) << sh));
+        j = j + 1;
+    }
+    b.len = b.len + n;
+    return 0;
+}
+
+fn bytebuf_as_slice(b: &ByteBuf) -> Slice<u8> {
+    return slice_from_ptr(ptr<u8>(b.buf), b.len);
+}
+
+// Owned n zeroed bytes: the constructor for buffers whose content is
+// produced by positional I/O (page images, file payloads). OOM is fatal
+// inside `new Arr`, the same contract the retired vfs_buf_alloc had. The
+// length and capacity start at n; nothing about the buffer requires a
+// terminator byte at [n] and no byte of [0,n) is special.
+fn bytebuf_zeroed(n: int) -> ByteBuf {
+    if (n < 0) { return ByteBuf(null, 0, 0, Heap); }
+    var nwords = (n + 7) / 8;
+    var nb = new Arr(nwords);
+    var i = 0;
+    while (i < nwords) {
+        nb[i] = 0;
+        i = i + 1;
+    }
+    return ByteBuf(nb, n, n, Heap);
+}
+
+// Checked single-byte store over owned bytes; out-of-domain indices and
+// non-byte values are rejected (-3), never wrapped and never touching a
+// neighbor. This is the byte abstraction's own store (the binary path
+// never reaches a NUL-terminated string store).
+fn bytebuf_set(b: &mut ByteBuf, i: int, v: int) -> int {
+    if (i < 0 || i >= b.len) { return -3; }
+    if (v < 0 || v > 255) { return -3; }
+    var word = i >> 3;
+    var sh = (i & 7) << 3;
+    var w = bytebuf_word_read(b.buf, b.len, word);
+    var cleared = w - (((w >> sh) & 255) << sh);
+    bytebuf_word_write(b.buf, b.cap, word, cleared + ((v & 255) << sh));
+    return 0;
+}
+
+// Copy a text string's bytes into a fresh owning byte buffer. Text ->
+// bytes is the safe direction (the length is strlen and no byte value is
+// reinterpreted): callers that have a compile-time text literal and need
+// a byte range use this. Byte buffers never come back this way.
+fn bytebuf_from_str(s: str) -> ByteBuf {
+    var b = bytebuf_new();
+    var n = len(s);
+    var i = 0;
+    while (i < n) {
+        var r = bytebuf_push(&mut b, code(s, i) & 255);
+        i = i + 1;
+    }
+    return b;
+}
+
+// Borrowed byte view over a raw byte range (ephemeral by construction:
+// parameter/return values only, never stored — the borrow-storage rule
+// rejects storing a Slice, and the owner remains the ByteBuf/allocator
+// that supplied the range).
+fn bytes_slice(p: ptr, n: int) -> Slice<u8> {
+    return slice_from_ptr(ptr<u8>(p), n);
+}
+
+fn bytebuf_drop(b: &mut ByteBuf) -> int {
+    if (b.cap > 0) { free_raw(b.buf as int); }
+    return 0;
+}
+
+fn bytebuf_destroy(b: ByteBuf) -> int {
+    return 0;
+}
+
+// ---- Drop impls: ordinary-library destructors for every Vec
+// instantiation and ByteBuf. The compiler's drop hook calls these at
+// every final-owner drop; they destroy contents (elements, buffers) and
+// leave the victim inert, and the machinery frees the shell after.
+impl Drop for Vec<int> {
+    drop: vec_drop_int
+}
+impl Drop for Vec<u8> {
+    drop: vec_drop_u8
+}
+impl Drop for Vec<u32> {
+    drop: vec_drop_u32
+}
+impl Drop for Vec<i32> {
+    drop: vec_drop_i32
+}
+impl Drop for Vec<f64> {
+    drop: vec_drop_f64
+}
+impl Drop for Vec<Padded> {
+    drop: vec_drop_padded
+}
+impl Drop for Vec<Outer> {
+    drop: vec_drop_outer
+}
+impl Drop for Vec<Vec<int>> {
+    drop: vec_drop_vvec
+}
+impl Drop for ByteBuf {
+    drop: bytebuf_drop
+}

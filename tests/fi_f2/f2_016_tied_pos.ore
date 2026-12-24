@@ -1,0 +1,12 @@
+// FI-REQ-016 positive: returning borrow tied to input param must PASS.
+fn id(x: &int) -> &int {
+    return x;
+}
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    let r2 = id(r);
+    let a = *r2;
+    print(a);
+    return 0;
+}

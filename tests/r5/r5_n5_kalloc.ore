@@ -1,0 +1,50 @@
+// R5 G7: kalloc owner tags, owner-only free, drain/refill fixed point.
+extern fn arch_svc_alloc(size: int) -> int;
+extern fn arch_svc_free(base: int, size: int) -> int;
+fn main() -> int {
+    var a = arch_svc_alloc(16);
+    var b = arch_svc_alloc(16);
+    var c = arch_svc_alloc(16);
+    print(a != 0);
+    print(b != 0);
+    print(c != 0);
+    print(b != a);
+    print(arch_svc_free(b, 16));
+    print(arch_svc_free(b, 16));
+    print(arch_svc_free(0x407FFFF0, 16));
+    var d = arch_svc_alloc(16);
+    print(d != 0);
+    print(arch_svc_free(a, 16));
+    print(arch_svc_free(c, 16));
+    print(arch_svc_free(d, 16));
+    var pool = new Arr(256);
+    var n = 0;
+    while (n < 256) {
+        var x = arch_svc_alloc(4096);
+        if (x == 0) { break; }
+        pool[n] = x;
+        n = n + 1;
+    }
+    print(n);
+    var m = 0;
+    while (m < n) {
+        arch_svc_free(pool[m], 4096);
+        m = m + 1;
+    }
+    var n2 = 0;
+    while (n2 < 256) {
+        var y = arch_svc_alloc(4096);
+        if (y == 0) { break; }
+        pool[n2] = y;
+        n2 = n2 + 1;
+    }
+    print(n2);
+    print(n == n2);
+    var k = 0;
+    while (k < n2) {
+        arch_svc_free(pool[k], 4096);
+        k = k + 1;
+    }
+    print(559);
+    return 0;
+}

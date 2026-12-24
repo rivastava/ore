@@ -1,0 +1,93 @@
+static cnt : int = 5;
+static g : int = 0;
+static flag : bool;
+static head : ptr;
+
+fn bump() -> int {
+    cnt = cnt + 1;
+    return cnt;
+}
+
+fn poke() -> bool {
+    g = 1;
+    return true;
+}
+
+fn main() -> int {
+    // pointer: new Arr, indexed access, aliasing
+    var a = new Arr(3);
+    a[0] = 10;
+    a[1] = 20;
+    a[2] = 30;
+    print(a[0]);
+    print(a[1]);
+    print(a[2]);
+    var p: Slice<int> = slice_from_ptr(a, 3);
+    // Option A: checked aliasing lane (same backing array,
+    // runtime bounds); the plain `var p = a` form is denied by FI-REQ-022-B
+    // (untracked base) and lives on as the retained negative
+    // s0_lowering_ptr_global_unchecked.ore.
+    p[0] = 99;
+    print(a[0]);
+    var sum = a[0] + a[1] + a[2];
+    print(sum);
+    // larger array
+    var b = new Arr(5);
+    var i = 0;
+    while (i < 5) {
+        b[i] = i * 7;
+        i = i + 1;
+    }
+    print(b[0]);
+    print(b[4]);
+    b[2] = -42;
+    print(b[2]);
+    // null
+    var n = null;
+    if (n == null) { print(1); } else { print(0); }
+    head = null;
+    if (head == null) { print(1); } else { print(0); }
+    head = a;
+    if (head == null) { print(1); } else { print(0); }
+    // globals/statics
+    print(cnt);
+    print(bump());
+    print(bump());
+    // address-of and write through pointer (Option A: the
+    // unchecked `var pp = &cnt; pp[0] = 42;` form is denied by FI-REQ-022-B
+    // (no extent on &scalar); it lives on as the retained negative
+    // s0_lowering_ptr_global_unchecked.ore. Direct store preserves output.
+    cnt = 42;
+    print(cnt);
+    // bool static
+    flag = true;
+    if (flag) { print(1); } else { print(0); }
+    flag = false;
+    if (flag) { print(1); } else { print(0); }
+    // eager vs guarded: guarded avoids second evaluation, eager always evaluates
+    // (no OOB indexing here so Rust interp and native agree)
+    var c = 0;
+    var r1 = c >= 0 && a[1] == 20;
+    if (r1) { print(1); } else { print(0); }
+    var r2 = 0;
+    if (c >= 0) {
+        if (a[1] == 20) { r2 = 1; }
+    }
+    print(r2);
+    c = -1;
+    // when c is -1, eager still evaluates a[1]==20 (safe index), guarded skips it;
+    // both yield 0 here because c>=0 is false
+    r1 = c >= 0 && a[1] == 20;
+    if (r1) { print(1); } else { print(0); }
+    r2 = 0;
+    if (c >= 0) {
+        if (a[1] == 20) { r2 = 1; }
+    }
+    print(r2);
+    // metamorphic: a+b vs b+a via pointers (commutative sum)
+    var x = 6;
+    var y = 7;
+    print(x + y);
+    print(y + x);
+    return 0;
+}

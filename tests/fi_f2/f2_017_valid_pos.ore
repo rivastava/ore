@@ -1,0 +1,9 @@
+// FI-REQ-017 positive: valid non-null borrow must PASS and run.
+fn foo(x: &int) -> int { return *x; }
+fn main() -> int {
+    var x = 7;
+    let r = &x;
+    let a = foo(r);
+    print(a);
+    return 0;
+}

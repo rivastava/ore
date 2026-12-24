@@ -3,16 +3,16 @@ lexer,full,full,true,false,false,ore lexer: strings, keywords, ops, OOB-guarded 
 parser,full,full,true,false,false,ore parser: enums, match, else-if, postfix, ptr<X>
 ast,full,full,true,false,false,ore Expr/Stmt enums + MatchArm
 type_checker,full,full,true,false,false,ore typechecker: enums, match, ptr deref, builtins; front.ore self-typechecks
-monomorphizer,full,no,true,false,false,rust only
+monomorphizer,full,full,true,false,false,S3-R2 ORE specialization (s3_gate R2 positives + generic-off ablation); Rust is oracle only
 ir_lowering,full,full,true,false,false,stdlib/lower.ore: AST -> three-address IR (the obec-ir pipeline)
 optimizer,full,full,true,false,false,"stdlib/opt.ore: const/copy propagation, DCE, folding, loop opts"
 liveness,full,full,true,false,false,stdlib/regalloc.ore: CFG liveness for linear scan
 regalloc,full,full,true,false,false,stdlib/regalloc.ore: linear-scan allocation (the DEFAULT backend)
 codegen,full,full,true,false,false,stdlib/backend_reg.ore reg codegen is default; backend.ore stack-slot oracle
-object_emission,no,no,true,false,false,emits .s not .o
+object_emission,no,full,true,false,false,The hosted driver passes emitted assembly to the ORE Mach-O object writer
 driver,full,full,true,true,false,orec.ore; 136/136 verdict differential; front.ore ACCEPTED
 int_literals,full,full,true,true,true,"decimal + hex (0x/0X, two's complement) in both backends"
-float_literals,full,no,true,false,false,EFloat node exists; no float lexing in ore
+float_literals,full,full,true,false,false,S1.5 native f32/f64: decimal/exponent/hex literals + f32/f64 suffixes (s1_gate: s1_f32_literals/s1_f64_literals/s1_float_all_literals 32-value table)
 bool_literals,full,full,true,true,true,true/false
 string_literals,full,full,true,false,false,lexed kind 3; content stored; escapes skipped
 arithmetic_ops,full,full,true,true,true,+ - * /
@@ -25,7 +25,7 @@ unary_not,full,full,true,false,false,! token 57; EBin(7); bool->bool
 let_var_assign,full,full,true,true,true,let/var/assign + struct<->ptr/null coercions
 if_else,full,full,true,true,true,else-if chains supported
 while,full,full,true,true,true,-
-for,full,no,true,false,false,rust only
+for,full,full,true,false,false,SFor in front.ore; tests/for.ore; T0 for-ownership sites (t0_gate R4)
 break,full,full,true,false,false,SBreak statement
 continue,full,full,true,false,false,SContinue statement
 return,full,full,true,true,true,-
@@ -33,22 +33,26 @@ function_calls,full,full,true,true,false,recursion works; fixed reversed-param-o
 recursion,full,full,true,true,false,fact/fib verified
 print,full,full,true,true,false,builtin in ore typechecker
 extern_functions,full,full,true,false,false,extern fn signatures parsed+registered, no body
-arrays,full,full,true,true,true,"new Arr, index, a[i]=v, ptr params", index)
+arrays,full,full,true,true,true,"new Arr, homogeneous array literals, checked literal indexing, shared mutation, pointer parameters"
 structs,full,full,true,true,true,decl/construct/a.x/a.x=v + type checks
 self_referential_structs,full,full,true,false,false,ptr<Self> fields parse+resolve
 enums,full,full,true,false,true,enum decls + zero-field variant values
 enum_payloads,full,full,true,false,false,payload typing + construction checks
 match,full,full,true,false,false,match stmts with binds, wildcard, payloads
-closures,full,no,true,false,true,rust only
-boxed_captures,full,no,true,false,false,rust only
-generics,full,no,true,false,true,rust only
-monomorphization,full,no,true,false,false,rust only
-function_pointers,no,no,true,false,false,not implemented
+closures,full,full,true,false,true,S3 closures 16B {fn,env} captures (s3_gate R3 positives + closure-escape ablation)
+boxed_captures,full,full,true,false,false,S3 closure captures[factor] MkClosure/ClosureCall (9d88f0f)
+generics,full,full,true,false,true,S3-R2 generic callable interface + value generics (s3_gate R2 positives; s3-r2-value-generic.ore)
+monomorphization,full,full,true,false,false,S3-B minimal generic monomorphization in lower.ore (generic-off ablation proves load-bearing)
+function_pointers,no,full,true,false,false,ICallIndirect/blr x16 direct fnptr calls (tests/cases/s3-r3-direct-fnptr.ore via s3_gate)
 string_builtins,full,full,true,false,false,len/code/slice typed in ore typechecker
-ffi_types,full,no,true,false,false,rust only
- assembler,aarch64,full,true,true,false,"tools/ore_asm.py two-pass AArch64 assembler; byte-verified vs host `as`. The exact counts are reported dynamically by tests/asm_diff.py; last verified: 393/393 instruction words identical + 186 deterministic rejections"
+ffi_types,full,full,true,false,false,extern fn + native foreign callback/aggregate execution (tests/ffi/s3-r11-ffi.ore via s3_gate run_ffi)
+static_storage,full,full,true,true,false,"M11.1 static/global: static NAME : T [= CONST] (int/bool/ptr<X>, compile-time-constant init or zero); extern static (reference a slot defined elsewhere — machine patched binding / linked asm); unary &static -> ptr. One 8-byte .quad per slot in __DATA,__data (reverse declaration order); IAddr IR instruction; reg/stack backends + AST oracle + IR interpreter all agree (tests/cases/statics.ore). Rejected loudly: str statics, non-constant init, & on a frame local, undeclared static refs. M11.1.5 hardening: initializer kind must match the declared type (bool->bool const, ptr->null, -null rejected); locals/params/match-bindings that shadow an addressable static are rejected; interpreter reserves heap index 0 as null (a real static's address is never null); extern-static linkage proven hosted (tools/extern_static_hosted.sh: typed read signs a linked .quad, unresolved is a hard link failure) and freestanding (tools/boot_extern_static_free.sh: ORE reads the machine-patched _heap_cursor under QEMU)"
+assembler,aarch64,full,true,true,false,"stdlib/assembler.ore two-pass AArch64 assembler is the PRODUCTION encoder on the canonical construction path (via tools/asm_ore.sh + tools/orebin.py); byte-identical to the oracle on the real corpus (kern.s/task.s/pt.s). tools/ore_asm.py is differential-oracle only. The exact counts are reported dynamically by tests/asm_diff.py; last verified: 393/393 instruction words identical + 186 deterministic rejections"
 assembler_families,aarch64,full,true,true,false,"Supported families: movz/movk/movn, mov alias, add/sub/adds/subs reg+imm, cmp/cmn, and/orr/eor/tst (reg, imm-bitmask, shifts incl ror), mvn, neg, mul/madd/msub/sdiv/udiv, lsl/lsr/asr (imm+var), sxtw/uxtw, cset/csel, cbz/cbnz, b/bl/b.cond, adr/adrp, ldr/str/ldrb/strb/ldrsw/strs (unsigned, unscaled, pre/post, register-indexed lsl/uxtw/sxtw/sxtx), ldp/stp (X+W, off/pre/post), svc, mrs/msr, br, dsb/dmb/isb, eret/ret/nop, tlbi/ic"
 assembler_w_forms,aarch64,full,true,true,false,"FZ-ASM-001 closed: every ALU/load/store/branch family emits the sf-correct W encoding (differential-verified)"
 assembler_ranges,aarch64,full,true,true,false,"FZ-ASM-005 closed: all constrained immediates validated (imm12 shift, logical bitmask, imm16/hw, imm9, imm7 pairs, shift amounts, branch offsets, svc/daif, adr/adrp); illegal operands -> deterministic error, nonzero exit"
 assembler_encoding_purity,encoders,full,true,true,false,"FZ-ASM-006 closed: enc_adrp split fixed (imm21 two's complement first); nonzero-page REFs in encoder_test (0,+1,-1,+/-0x7FFFF)"
 encoder_ore_coverage,encoders,partial,true,true,false,"stdlib/encoder.ore implements the assembler's core families (mov/add/sub/cmp/ldr/str/ldrb/strb/b/bl/bcond/cbz/cbnz/ret/cset/and/orr/eor/sdiv/mul/neg/lsl/asr/adrp/stp/ldp/msub/csel); remaining families (ldrsw, register-indexed, branches reg forms) live only in tools/ore_asm.py — FZ-ASM-007 tracks this delta"
+arch_boundary,full,full,false,true,false,"M11.2 typed architecture boundary: stdlib/arch.ore (13 extern fn leaves: arch_svc3, mmio read8/write8/read32/write32, read_timer/set_timer, tlbi_all, set_vbar, pipeline_sync, data_barrier, read_esr, read_far + arch_enter_user noreturn) backed one-to-one by stdlib/arch_aarch64.s. No new language feature — the existing typed extern path carries every leaf (<=8 args x0-x7, ret x0, x19-x28/x29/x30 preserved). Leaves are pure mechanism: no policy, no machine address constant (addresses flow model -> extern static -> leaf(addr,...)). EL0 proof (tools/boot_arch_el0.sh): arch_svc3 raises the SVC trap (distinct kalloc allocs + accepted frees + putchar) and an ORE PL011 routine uses mmio leaves with the model-derived _uart_base. EL1 proof (tools/boot_arch_el1.sh, freestanding): timer counter advances, TLB/barrier/VBAR/exception-read leaves execute at the boot EL. Differential: arch_aarch64.s byte-identical in both assemblers (asm_ore_diff). No-fallback: removing the leaves breaks consumer builds (hard unresolved symbol). include-path CWD fallback (ABI.md) fixed + regression tests/cases/arch-include.ore"
+ore_native_task_runtime,full,full,false,true,false,"M11.3 ORE-native task runtime: stdlib/rt.ore owns the task-side semantics of the old tests/ore_rt.s -- bump allocator policy (16-byte align, negative-size and exhaustion->0 with cursor unchanged, bounds from _heap_cursor/_heap_end extern statics), printf/itoa/puthex formatting (backend's fixed %lld\\n %s\\n %.10g\\n literals; INT64_MIN-safe via signed truncated division/remainder, no negation), write/strlen/strcmp/exit, and open/read/lseek/close typed ORE wrappers over the arch_svc_* trap leaves. Compiled once by the seed; tools/make_task_runtime.sh links rt.s + stdlib/arch_aarch64.s + the plan-generated binding fragment (_uart_base/_heap_cursor/_heap_end) into every machine-modeled task image; tests/ore_rt.s remains only in the kernel (EL1) image and the non-model freestanding paths. Machine facts single-owned: fragment values come from machine.ore taskbindings (plan) and image.ore patches+verifies final bytes == plan (stale fragment inert, missing slot = hard build error). No new language feature. Proven: canonical compiler task self-compiles byte-identically (1318034B) through the ORE runtime (SELFHOST PROVENANCE + FIXEDPOINT + REBOOT); runtime-equivalence gate (tools/boot_runtime_ore.sh) byte-compares ORE runtime == superseded asm runtime == hosted libSystem on the corpus; all demo boot gates pass with -putchar/-puthex from rt.ore."
+task_image_wx,full,full,false,true,false,"I1 W^X task-image separation: every backend (backend.ore, backend_reg.ore, ircodegen.ore, src/codegen.rs) emits all writable bytes (_ore_argc_data/_ore_argv_data + statics) below a page-aligned ore_data_zone: marker with nothing executable after it; tools/task_compose.sh is the single canonical composition (executable prefix, then one writable region); machine.ore splits the guard table L3G_2 at tep - a page count DERIVED FROM THE BUILT ARTIFACT (page index of _ore_argc_data in the assembled task symbol table), never a guessed constant; pages [0,tep) are AP=0b11 read-only+executable, pages above writable XN=1. The heap pool gained its own L3H_2 table of RW XN=1 4K pages (15 tables total, pt_size 0xF000). Gate: tools/check_pt_permissions.py walks all 15 tables and rejects any writable+executable descriptor plus blob-size mismatch; ablation on record (hardcoded y<4 split faults real tasks EC=20/EC=24; an RWX interim fails the gate by design)."

@@ -1,0 +1,20 @@
+// f4_029_return_pos — FI-REQ-029: a generic function returns a generic
+// struct and the caller uses it. Each instantiation carries its own
+// argument vector; Box<int>, Box<S0>, Box<S1> do not confuse.
+// Expected output: 40 then 3.
+struct Box<T> {
+    value: T,
+}
+struct S0 { v: int }
+struct S1 { v: int }
+fn make<T>(x: T) -> Box<T> {
+    return Box<T>(x);
+}
+fn main() -> int {
+    var a = make<int>(40);
+    var b = make<S0>(S0(1));
+    var c = make<S1>(S1(2));
+    print(a.value);
+    print(b.value.v + c.value.v);
+    return 0;
+}

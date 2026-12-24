@@ -1,0 +1,63 @@
+#include "../stdlib/backend.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+#include "../stdlib/regalloc.ore"
+#include "../stdlib/backend_reg.ore"
+fn main() -> int {
+    // large frame / spill offset / align16 checks.
+    // Build a function with many slots and spills to stress frame calc.
+    // Valid large-but-legal frame: ncallee=2, nspills=10, nslots=20 -> frame 16+8*32=272 aligned.
+    var b0 = IBlock(0, null, null);
+    b0.insts = INode(IRet(-1), null);
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var slty = fresh_int_slice(20);
+    var locs = fresh_int_slice(2);
+    vty[0]=0; vty[1]=0; velem[0]=0; velem[1]=0; locs[0]=-100; locs[1]=-100;
+    var i = 0;
+    while (i < 20) { slty[i]=0; i = i+1; }
+    var f = IFn("large_frame_ok", 200, 0, 2, 2, 20, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    // manually set nspills and ncallee via locs: make two vregs in callee regs x19,x20 (enc 7,8 -> loc -8,-9)
+    locs[0]=-8; locs[1]=-9;
+    f.nspills = 10;
+    var ncallee = reg_callee_count(f);
+    var frame = 16 + 8 * (ncallee + f.nspills + f.nslots);
+    var rem = frame - (frame / 16) * 16;
+    if (rem != 0) { frame = frame + 8; }
+    print("valid frame ncallee=");
+    print(itoa(ncallee));
+    print(" nspills=");
+    print(itoa(f.nspills));
+    print(" nslots=");
+    print(itoa(f.nslots));
+    print(" frame=");
+    print(itoa(frame));
+    print("\n");
+    var v = reg_verify_frame(f, ncallee, f.nspills, f.nslots, frame);
+    if (v != 0) {
+        print("FAIL: valid large frame incorrectly rejected\n");
+        return 1;
+    }
+    // Invalid: spill_off >= frame (craft nspills huge but frame computed without padding)
+    var bad_frame = 16 + 8 * (ncallee + 2 + 1); // tiny frame 40
+    var vb = reg_verify_frame(f, ncallee, 10, 1, bad_frame);
+    print("invalid frame check (expect VERIFY-FAIL) result=");
+    print(itoa(vb));
+    print("\n");
+    if (vb == 0) {
+        print("FAIL: invalid frame not rejected (spill_off >= frame should VERIFY-FAIL)\n");
+        return 1;
+    }
+    // Misaligned frame
+    var mis = 20;
+    vb = reg_verify_frame(f, 0, 0, 0, mis);
+    print("misaligned frame check result=");
+    print(itoa(vb));
+    print("\n");
+    if (vb == 0) {
+        print("FAIL: misaligned frame not rejected\n");
+        return 1;
+    }
+    print("PASS large frame verifier correctly handles bounds and align16 VERIFY-FAIL frame\n");
+    return 0;
+}

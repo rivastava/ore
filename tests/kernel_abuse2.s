@@ -5,14 +5,16 @@
 // has name_len=0 must return -1 (the walker rejects the blob), not fd 0.
 _ore_task:
     adr  x0, realpath
-    mov  x8, #5              // open
+    mov  x1, xzr             // auto backing
+    mov  x8, #16             // open_auth (T0 R6: legacy SVC 5 retired)
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
     b.ne fail
     // also: an arbitrary path must not match either
     adr  x0, boguspath
-    mov  x8, #5
+    mov  x1, xzr             // auto backing
+    mov  x8, #16             // open_auth (T0 R6: legacy SVC 5 retired)
     svc  #0
     mov  x9, #-1
     cmp  x0, x9

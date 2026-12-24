@@ -1,0 +1,51 @@
+// X2 N8: use-after-release across ownership change rejects as Stale.
+// t1's copied token names an epoch t2 now owns; presenter matches the
+// token but the state moved on.
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var s = lock_slot(&l);
+            var r1 = lock_try_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g) => {
+                    match (lock_release(&l, g, t1)) {
+                        SyncOk(v) => {}
+                        SyncErr(e) => { return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            var r2 = lock_try_acquire(&l, t2);
+            match (r2) {
+                SyncOk(g) => {
+                    var old = Guard(s, t1.id, 1, SyncSeal(atomic_new(0)));
+                    match (lock_release(&l, old, t1)) {
+                        SyncOk(v) => { print(100); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

@@ -1,0 +1,9 @@
+// negative: non-literal lane index must fail closed.
+// Expected: RC!=0.
+fn laneof() -> int { return 2; }
+fn main() -> int {
+    var a = v128_splat_u8(7);
+    print(v128_extract_u8(a, laneof()));
+    print("\n");
+    return 0;
+}

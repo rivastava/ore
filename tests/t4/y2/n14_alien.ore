@@ -1,0 +1,49 @@
+// Y2 N14: alien close REJECTs (17). A task from a second scope cannot
+// close the first scope's channel: RuntimeTaskId-keyed scope authority,
+// never PrincipalId (both tasks share the hosted principal).
+#include "../../../stdlib/async.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(sa) => {
+            var rs2 = scope_try_new();
+            match (rs2) {
+                SyncOk(sb) => {
+                    var rc = chan_new(sa.id, 1);
+                    match (rc) {
+                        SyncOk(ch) => {
+                            var rb = task_spawn<St>(sb.id, St(9));
+                            match (rb) {
+                                SyncOk(tb) => {
+                                    var idb = tb.id;
+                                    print(showi(sched_poll(sb.id, idb)));
+                                    print(showi(chan_close(&ch, idb)));
+                                    print(showi(task_note_done(idb, 0)));
+                                    var rj = task_join<St>(&tb);
+                                    match (rj) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

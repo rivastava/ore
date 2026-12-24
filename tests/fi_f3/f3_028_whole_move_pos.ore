@@ -1,0 +1,32 @@
+// f3_028_whole_move_pos.ore — FI-REQ-028 valid half of the destruction
+// pair: a wholly-owned value moved out through an early return transfers
+// ownership to the caller, so no cleanup runs on either path.
+// Expected output: 0 0 (zero drops on the early path and the fallthrough).
+trait Drop<T> {
+    fn drop(x: &mut T) -> int;
+}
+static DROPS: int = 0;
+struct Own {
+    c: Cap,
+}
+fn own_drop(x: &mut Own) -> int {
+    DROPS = DROPS + 1;
+    return 0;
+}
+impl Drop for Own {
+    drop: own_drop
+}
+fn early2(n: int) -> Own {
+    var o = Own(cap_create(1, 0x1000, 0x2000));
+    if (n == 0) { return o; }
+    return o;
+}
+fn main() -> int {
+    var d0 = DROPS;
+    var q = early2(0);
+    print(DROPS - d0);
+    var d1 = DROPS;
+    var r = early2(1);
+    print(DROPS - d1);
+    return 0;
+}

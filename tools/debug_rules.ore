@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "doc_rules.ore"
+// Parse the actual compiler span census. Require exactly one known/unknown
+// instruction record for each function; absence of evidence is not zero.
+struct DbRec {a:int,b:int,fa:int,fb:int,line:int,col:int,next:ptr<DbRec>,local:ptr<DbRec>,}
+struct DbFile {a:int,b:int,records:ptr<DbRec>,next:ptr<DbFile>,}
+struct DbMap {head:ptr<DbRec>,tail:ptr<DbRec>,files:ptr<DbFile>,}
+fn db_num(s:str,a:int,b:int)->int {if(a>=b){return -1;}var p=a;var v=0;while(p<b){var c=code(s,p);if(dev_digit(c)==0){return -1;}
+    var d=c-48;if(v>922337203685477580 || (v==922337203685477580 && d>7)){return -1;}v=v*10+d;p=p+1;}return v;}
+fn db_add(m:DbMap,s:str,row:ptr<DbRec>){
+    var file=m.files;while(file!=null){if(dc_eq(s,file.a,file.b,s,row.fa,row.fb)==1){break;}file=file.next;}
+    if(file==null){file=DbFile(row.fa,row.fb,null,m.files);m.files=file;}
+    row.local=file.records;file.records=row;
+    if(m.tail==null){m.head=row;}else {m.tail.next=row;}m.tail=row;
+}
+fn db_parse(s:str,m:DbMap)->int {
+    var n=len(s);var p=0;while(p<n){var e=dc_nl(s,p);if(e==p){p=e+1;continue;}
+        if(dc_pref(s,p,e,"fn ")==0){return 0;}var a=p+3;var b=a;while(b<e){if(code(s,b)==32){break;}b=b+1;}
+        if(b==a || b>=e){return 0;}var f=b+1;var d=e;while(d>f){if(code(s,d-1)==58){break;}d=d-1;}
+        if(d<=f){return 0;}var col=db_num(s,d,e);var j=d-1;while(j>f){if(code(s,j-1)==58){break;}j=j-1;}
+        if(j<=f+1 || col<=0){return 0;}var line=db_num(s,j,d-1);if(line<=0){return 0;}
+        var f_end=j-1;var q=e+1;if(q>=n){return 0;}var en=dc_nl(s,q);
+        if(dc_pref(s,q,en,"  insts known=")==0){return 0;}var u=q+14;var v=u;while(v<en){if(dev_digit(code(s,v))==0){break;}v=v+1;}
+        if(db_num(s,u,v)<0 || dc_pref(s,v,en," unknown=")==0){return 0;}var nok=db_num(s,v+9,en);if(nok<0){return 0;}if(nok!=0){return -1;}
+        db_add(m,s,DbRec(a,b,f,f_end,line,col,null,null));p=en+1;
+    }
+    if(m.head==null){return 0;}return 1;
+}
+fn db_name(text:str,a:int,b:int,target:str)->int {
+    var n=len(target);if(dc_eq(text,a,b,target,0,n)==1){return 1;}
+    // Generic specialization suffixes are introduced at a double underscore.
+    var z=b-a;if(n<=z+2){return 0;}if(dc_eq(text,a,b,target,0,z)==0){return 0;}
+    if(code(target,z)==95 && code(target,z+1)==95){return 2;}return 0;
+}
+fn db_matches(s:str,a:int,b:int,col:int,name:str)->int {
+    var p=a;while(p<b){var t=dev_token(s,p,b);if(t.error!=0 || t.end<=p){return 0;}
+        if(t.kind==2){return 0;}
+        if(p-a+1==col && t.kind==3 && dc_eq(s,p,t.end,"fn",0,2)==1){
+            var i=dc_left(s,t.end,b);if(i>=b){return 0;}var id=dev_token(s,i,b);
+            if(id.kind!=3 || id.error!=0){return 0;}var j=dc_left(s,id.end,b);if(j>=b){return 0;}var c=code(s,j);var k=db_name(s,i,id.end,name);
+            if((c==40 && k==1) || (c==60 && k>0)){return 1;}
+        }p=t.end;
+    }return 0;
+}
+fn db_location(s:str,row:ptr<DbRec>)->str {return cat(slice(s,row.fa,row.fb),cat(":",cat(dev_number(row.line),cat(":",dev_number(row.col)))));}
+fn db_check_file(src:str,snap:str,file:ptr<DbFile>,needle:str,at:int)->int {
+    var n=len(src);var lines=1;var p=0;while(p<n){if(code(src,p)==10){lines=lines+1;}p=p+1;}
+    var starts=new Arr(lines);checked_write(starts,lines,0,0);var j=1;p=0;while(p<n){if(code(src,p)==10){checked_write(starts,lines,j,p+1);j=j+1;}p=p+1;}
+    var rc=0;var r=file.records;while(r!=null){var name=slice(snap,r.a,r.b);
+        if(at==0 || dev_equal(name,needle)==1){
+            var loc=db_location(snap,r);if(r.line>lines){dc_error(cat("ore_debug: MISS ",cat(name,cat(" line out of range ",loc))));rc=1;}
+            else {var a=checked_read(starts,lines,r.line-1);var b=n;if(r.line<lines){b=checked_read(starts,lines,r.line)-1;}
+                if(r.col>b-a || db_matches(src,a,b,r.col,name)==0){dc_error(cat("ore_debug: MISS ",cat(name,cat(": does not declare it at ",loc))));rc=1;}
+                else if(at==1){print(cat(loc,cat(": ",slice(src,dc_left(src,a,b),dc_right(src,a,b)))));}
+            }
+        }r=r.local;
+    }free_raw(starts as int);return rc;
+}

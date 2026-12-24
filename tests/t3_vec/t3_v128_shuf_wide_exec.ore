@@ -1,0 +1,81 @@
+// wider-element tbl (u16/u32/f32/i64). Patterns are inline
+// u8 VConsts validated for element-stride alignment (each dst lane reads
+// one contiguous aligned group from a single table). Lane-exact pins
+// with odd-lane coverage; bit patterns for FP lanes.
+// Expected: T3-VEC-SHUF-WIDE-MATCH + RC=0.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+fn lane16(w: int, i: int) -> int { return (w >> (i * 16)) & 65535; }
+fn lane32(w: int, i: int) -> int { return (w >> (i * 32)) & 4294967295; }
+
+fn main() -> int {
+    var bad = 0;
+    // ---- u16 reverse of lanes [1..8] -> [8,7,6,5,4,3,2,1].
+    var src = v128_const_u16(1125912791875585, 2251829878849541);
+    var pat = v128_const_u8(650782283951509262, 72060901246895878);
+    var e = new Arr(4);
+    v128_store_u16(e, v128_tbl_u16(src, src, pat));
+    if (check_lane("u16rev0", lane16(e[0], 0), 8) != 0) { bad = 1; }
+    if (check_lane("u16rev3", lane16(e[0], 3), 5) != 0) { bad = 1; }
+    if (check_lane("u16rev4", lane16(e[1], 0), 4) != 0) { bad = 1; }
+    if (check_lane("u16rev7", lane16(e[1], 3), 1) != 0) { bad = 1; }
+    // ---- u16 interleave: a=[1,2,3,4], b=[100,200,300,400] ->
+    // [1,100,2,200,3,300,4,400].
+    var a16 = v128_const_u16(1125912791875585, 2251829878849541);
+    var b16 = v128_const_u16(112591279187558500, 225182987884954100);
+    var pat2 = v128_const_u8(1374164143712502016, 1663524835064808708);
+    var f = new Arr(4);
+    v128_store_u16(f, v128_tbl_u16(a16, b16, pat2));
+    if (check_lane("u16il0", lane16(f[0], 0), 1) != 0) { bad = 1; }
+    if (check_lane("u16il1", lane16(f[0], 1), 100) != 0) { bad = 1; }
+    if (check_lane("u16il2", lane16(f[0], 2), 2) != 0) { bad = 1; }
+    if (check_lane("u16il3", lane16(f[0], 3), 200) != 0) { bad = 1; }
+    if (check_lane("u16il4", lane16(f[1], 0), 3) != 0) { bad = 1; }
+    if (check_lane("u16il5", lane16(f[1], 1), 300) != 0) { bad = 1; }
+    if (check_lane("u16il6", lane16(f[1], 2), 4) != 0) { bad = 1; }
+    if (check_lane("u16il7", lane16(f[1], 3), 400) != 0) { bad = 1; }
+    // ---- u32 reverse of [1,2,3,4] -> [4,3,2,1].
+    var a32 = v128_const_u32(8589934593, 17179869187);
+    var pat32 = v128_const_u8(795458214401281292, 216736831696667908);
+    var g = new Arr(4);
+    v128_store_u32(g, v128_tbl_u32(a32, a32, pat32));
+    if (check_lane("u32rev0", lane32(g[0], 0), 4) != 0) { bad = 1; }
+    if (check_lane("u32rev1", lane32(g[0], 1), 3) != 0) { bad = 1; }
+    if (check_lane("u32rev2", lane32(g[1], 0), 2) != 0) { bad = 1; }
+    if (check_lane("u32rev3", lane32(g[1], 1), 1) != 0) { bad = 1; }
+    // ---- f32 interleave by bits: [1.0,2.0] + [3.0,4.0] -> [1.0,3.0,2.0,4.0].
+    var fa = v128_const_f32(4611686019492741120, 0);
+    var fb = v128_const_f32(4647714816524288000, 0);
+    var pat32x = v128_const_u8(1374179596769034496, 1663540288121341188);
+    var h = new Arr(4);
+    v128_store_f32(h, v128_tbl_f32(fa, fb, pat32x));
+    if (check_lane("f32il0", lane32(h[0], 0), 1065353216) != 0) { bad = 1; }
+    if (check_lane("f32il1", lane32(h[0], 1), 1077936128) != 0) { bad = 1; }
+    if (check_lane("f32il2", lane32(h[1], 0), 1073741824) != 0) { bad = 1; }
+    if (check_lane("f32il3", lane32(h[1], 1), 1082130432) != 0) { bad = 1; }
+    // ---- i64 interleave: [5,6] + [7,8] -> [5,7].
+    var ga = v128_const_i64(5, 6);
+    var gb = v128_const_i64(7, 8);
+    var pat64 = v128_const_u8(506097522914230528, 1663540288323457296);
+    var k = new Arr(4);
+    v128_store_i64(k, v128_tbl_i64(ga, gb, pat64));
+    if (check_lane("i64lo", k[0], 5) != 0) { bad = 1; }
+    if (check_lane("i64hi", k[1], 7) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-SHUF-WIDE-MATCH\n");
+    } else {
+        print("T3-VEC-SHUF-WIDE-MISMATCH\n");
+    }
+    return bad;
+}

@@ -1,0 +1,13 @@
+// r3n_arena_store.ore — a region-backed Vec cannot be stored into a
+// longer-lived owner (structural R2 confinement).
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var w = vec_new_int();
+    region arena {
+        var v = vec_new_int_in(arena, 4);
+        vec_push_int(&mut v, 1);
+        w = v;
+    }
+    vec_destroy_int(w);
+    return 0;
+}

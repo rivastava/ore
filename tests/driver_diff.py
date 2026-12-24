@@ -21,6 +21,17 @@ import subprocess
 import sys
 import tempfile
 
+# Documented Rust-oracle gaps: cases where the current ORE stack/reg decision is
+# the contract (both tiers agree) and the historical Rust reference is known to
+# differ. Same-block `var` shadowing: the current ORE contract rejects redeclaration
+# in the same block (`x redeclared in the same block`) while the historical Rust
+# frontend accepts it; the seed stack==reg check still runs for these, and orec
+# agrees with the seed (reject). Not a weakening of the ORE-owned gate.
+RUST_ORACLE_SKIP = {
+    "shadow-var.ore",
+    "shadow-type-conflict.ore",
+}
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = os.path.join(ROOT, "seed", "obecir")
 ORE_SH = os.path.join(ROOT, "tools", "ore.sh")
@@ -52,6 +63,14 @@ def main():
         if r.returncode != 0:
             print("driver_diff: compiling orec.ore failed:\n" + r.stderr)
             return 1
+        for src, obj in (("tools/free_raw_host.s", "shim.o"),
+                           ("tools/vfs_host.s", "vfs_host.o"),
+                           ("tools/clock_host.s", "clock_host.o")):
+            r = sh(["as", "-arch", "arm64", "-o", os.path.join(scratch, obj),
+                    os.path.join(ROOT, src)])
+            if r.returncode != 0:
+                print("driver_diff: shim as failed:\n" + r.stderr)
+                return 1
         r = sh(["as", "-arch", "arm64", "-o", os.path.join(scratch, "orec.o"),
                 os.path.join(scratch, "orec.s")])
         if r.returncode != 0:
@@ -60,7 +79,8 @@ def main():
         sdk = sh(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).stdout.strip()
         r = sh(["ld", "-arch", "arm64", "-platform_version", "macos", "26.0", "26.1",
                 "-e", "_start", "-o", os.path.join(scratch, "orec.bin"),
-                os.path.join(scratch, "orec.o"), "-lSystem", "-syslibroot", sdk])
+                os.path.join(scratch, "orec.o"), os.path.join(scratch, "shim.o"),
+                os.path.join(scratch, "vfs_host.o"), os.path.join(scratch, "clock_host.o"), "-lSystem", "-syslibroot", sdk])
         if r.returncode != 0:
             print("driver_diff: ld failed:\n" + r.stderr)
             return 1
@@ -98,7 +118,7 @@ def main():
                                          "accept" if rg else "reject"))
 
                 # oracle: orec (ORE-written frontend) vs the Rust compiler
-                if rust_present:
+                if rust_present and f not in RUST_ORACLE_SKIP:
                     rust_accept = sh([ORE, path, "-o",
                                       os.path.join(scratch, "v.s")]).returncode == 0
                     out = sh([orec, path]).stdout
@@ -119,8 +139,8 @@ def main():
         print("driver differential: %d/%d agree (seed stack==reg verdicts)"
               % (total - len(seed_fails), total))
         if rust_present:
-            print("driver differential: orec vs Rust oracle %d/%d agree"
-                  % (total - len(rust_fails), total))
+            print("driver differential: orec vs Rust oracle %d/%d agree (%d documented oracle gap(s) skipped)"
+                  % (total - len(rust_fails), total, len(RUST_ORACLE_SKIP)))
         else:
             print("driver differential: orec-vs-Rust oracle absent (no target/release/ore); seed-only gate")
         return 0 if not (seed_fails or rust_fails) else 1

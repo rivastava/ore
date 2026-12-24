@@ -1,0 +1,6 @@
+module main;
+import "../cases/modules/cycle-a.ore" as cycle_a;
+
+fn main() -> int {
+    return cycle_a::a();
+}

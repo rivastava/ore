@@ -1,0 +1,89 @@
+// X3 C3: checkpoint sketch (concurrency only, no WAL/durability). Two
+// workers make progress, scope cancels mid-stream, each worker observes
+// cancel on its next poll, runs cooperative cleanup (cleaned counter),
+// reports DoneCancelled. Joins hand back states (progress + cleanup
+// proof); scope outcome is Cancelled; finish clean.
+#include "../../../stdlib/task.ore"
+struct Wk {
+    done: int,
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_wk(t: &mut Task<Wk>) -> int {
+    if (task_should_cancel(t.id) == 1) {
+        t.state.cleaned = t.state.cleaned + 1;
+        var r = task_note_done(t.id, 2);
+        match (r) {
+            SyncOk(v) => { return 3; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    t.state.done = t.state.done + 1;
+    var y = task_note_yield(t.id, 0, 0);
+    match (y) {
+        SyncOk(v) => { return 0; }
+        SyncErr(e) => { return 4; }
+    }
+}
+fn drive(sid: int, id: int, t: &mut Task<Wk>) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_wk(t); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var r1 = scope_spawn<Wk>(&s, Wk(0, 0));
+            match (r1) {
+                SyncOk(t1) => {
+                    var r2 = scope_spawn<Wk>(&s, Wk(0, 0));
+                    match (r2) {
+                        SyncOk(t2) => {
+                            var id1 = t1.id;
+                            var id2 = t2.id;
+                            print(drive(sid, id1, &mut t1));
+                            print(drive(sid, id2, &mut t2));
+                            print(showi(scope_cancel(sid)));
+                            print(drive(sid, id1, &mut t1));
+                            print(drive(sid, id2, &mut t2));
+                            var j1 = task_join<Wk>(&t1);
+                            match (j1) {
+                                SyncOk(v) => {
+                                    print(v);
+                                    print(t1.state.done + t1.state.cleaned * 10);
+                                }
+                                SyncErr(e) => { print(900); return 1; }
+                            }
+                            var j2 = task_join<Wk>(&t2);
+                            match (j2) {
+                                SyncOk(v) => {
+                                    print(v);
+                                    print(t2.state.done + t2.state.cleaned * 10);
+                                }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                            print(scope_outcome(sid));
+                            print(showi(scope_finish(&s)));
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

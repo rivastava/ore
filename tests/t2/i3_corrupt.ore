@@ -1,0 +1,184 @@
+// i3_corrupt.ore — I3 corruption proof: full-length record corruption is
+// loud (never silently discarded, never repaired); failed recovery leaves
+// evidence intact for a retry after the bytes are restored. Hosted files.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+// Flip one byte of the WAL at absolute offset off (returns prior value).
+// Reads through a read handle, writes through a write handle: the policy
+// denies reads on write handles and vice versa, so surgery honors modes.
+fn wal_flip(off: int) -> int {
+    var prior = -1;
+    var ro = vfs_open("build/t2/i3_corrupt.wal", cap_root(2));
+    match (ro) {
+        Ok(hr) => {
+            var s = vfs_seek(&hr, off, 0);
+            var buf = bytebuf_zeroed(1);
+            var r = vfs_read(&hr, bytebuf_as_slice(&buf), 1);
+            match (r) {
+                Ok(n) => { prior = bytebuf_get(&buf, 0); }
+                Err(e) => {}
+            }
+            var c0 = vfs_close(hr);
+        }
+        Err(e2) => {}
+    }
+    if (prior < 0) { return -1; }
+    var wo = vfs_open_write("build/t2/i3_corrupt.wal", cap_root(2));
+    match (wo) {
+        Ok(h) => {
+            var s2 = vfs_seek(&h, off, 0);
+            var buf2 = bytebuf_zeroed(1);
+            var q2 = bytebuf_set(&mut buf2, 0, (prior ^ 1));
+            var w = vfs_write(&h, bytebuf_as_slice(&buf2), 1);
+            var sy = vfs_sync(&h);
+            var c = vfs_close(h);
+            match (c) {
+                Ok(x) => {}
+                Err(e3) => { prior = -2; }
+            }
+        }
+        Err(e4) => { prior = -1; }
+    }
+    return prior;
+}
+
+// Flip one byte of the DB file at absolute offset off.
+fn db_flip(off: int) -> int {
+    var prior = -1;
+    var ro = vfs_open("build/t2/i3_corrupt.db", cap_root(2));
+    match (ro) {
+        Ok(hr) => {
+            var s = vfs_seek(&hr, off, 0);
+            var buf = bytebuf_zeroed(1);
+            var r = vfs_read(&hr, bytebuf_as_slice(&buf), 1);
+            match (r) {
+                Ok(n) => { prior = bytebuf_get(&buf, 0); }
+                Err(e) => {}
+            }
+            var c0 = vfs_close(hr);
+        }
+        Err(e2) => {}
+    }
+    if (prior < 0) { return -1; }
+    var wo = vfs_open_write("build/t2/i3_corrupt.db", cap_root(2));
+    match (wo) {
+        Ok(h) => {
+            var s2 = vfs_seek(&h, off, 0);
+            var buf2 = bytebuf_zeroed(1);
+            var q3 = bytebuf_set(&mut buf2, 0, (prior ^ 1));
+            var w = vfs_write(&h, bytebuf_as_slice(&buf2), 1);
+            var sy = vfs_sync(&h);
+            var c = vfs_close(h);
+            match (c) {
+                Ok(x) => {}
+                Err(e3) => { prior = -2; }
+            }
+        }
+        Err(e4) => { prior = -1; }
+    }
+    return prior;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_file("build/t2/i3_corrupt.db", "build/t2/i3_corrupt.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => { np = np + 1; }
+        StErr(e0) => { tdb_fail("FAIL open"); }
+    }
+    var b = sto_begin(&mut db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; np = np + 1; }
+        StErr(e1) => { tdb_fail("FAIL begin"); }
+    }
+    // commit one txn and checkpoint: WAL empty, home holds keys 1..3
+    var ins = sto_btree_insert(&mut db, tx, 1, 100);
+    var ins2 = sto_btree_insert(&mut db, tx, 2, 200);
+    var ins3 = sto_btree_insert(&mut db, tx, 3, 300);
+    var cm = sto_commit(&mut db, tx);
+    match (cm) {
+        StOk(t2) => { np = np + 1; }
+        StErr(e3) => { tdb_fail("FAIL commit"); }
+    }
+    var ck = sto_checkpoint(&mut db);
+    match (ck) {
+        StOk(x) => { np = np + 1; }
+        StErr(e4) => { tdb_fail("FAIL ckpt"); }
+    }
+    // second txn (key 9) committed, NOT checkpointed: acked WAL work
+    var b2 = sto_begin(&mut db);
+    var t3 = 0;
+    match (b2) {
+        StOk(t) => { t3 = t; np = np + 1; }
+        StErr(e5) => { tdb_fail("FAIL begin2"); }
+    }
+    var ins4 = sto_btree_insert(&mut db, t3, 9, 900);
+    var cm2 = sto_commit(&mut db, t3);
+    match (cm2) {
+        StOk(t4) => { np = np + 1; }
+        StErr(e6) => { tdb_fail("FAIL commit2"); }
+    }
+    // corrupt the acked txn's frame payload (full-length bad crc)
+    var pv = wal_flip(100);
+    if (pv >= 0) { np = np + 1; } else { tdb_fail("FAIL flip"); }
+    // recovery must fail LOUD — never silently drop acked work
+    var db2 = sto_db_file("build/t2/i3_corrupt.db", "build/t2/i3_corrupt.wal");
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => { tdb_fail("FAIL loud"); }
+        StErr(e7) => {
+            match (e7) {
+                TdbCorrupt => { np = np + 1; }
+                _ => { tdb_fail("FAIL loudE"); }
+            }
+        }
+    }
+    // evidence preserved: restore the byte, recovery redoes the acked txn
+    var pv2 = wal_flip(100);
+    var db3 = sto_db_file("build/t2/i3_corrupt.db", "build/t2/i3_corrupt.wal");
+    var o3 = sto_open(&mut db3);
+    match (o3) {
+        StOk(a3) => {
+            if (a3 > 0) { np = np + 1; } else { tdb_fail("FAIL redoA"); }
+        }
+        StErr(e8) => { tdb_fail("FAIL open3"); }
+    }
+    var f9 = sto_btree_find(&mut db3, 9);
+    match (f9) {
+        StOk(v) => {
+            if (v == 900) { np = np + 1; } else { tdb_fail("FAIL redoV"); }
+        }
+        StErr(e9) => { tdb_fail("FAIL redoF"); }
+    }
+    // bad header magic rejected distinctly
+    var mv = db_flip(10);
+    if (mv >= 0) { np = np + 1; } else { tdb_fail("FAIL mflip"); }
+    var db4 = sto_db_file("build/t2/i3_corrupt.db", "build/t2/i3_corrupt.wal");
+    var o4 = sto_open(&mut db4);
+    match (o4) {
+        StOk(a4) => { tdb_fail("FAIL magic"); }
+        StErr(e10) => {
+            match (e10) {
+                TdbBadMagic => { np = np + 1; }
+                _ => { tdb_fail("FAIL magicE"); }
+            }
+        }
+    }
+    var mv2 = db_flip(10);
+    var db5 = sto_db_file("build/t2/i3_corrupt.db", "build/t2/i3_corrupt.wal");
+    var o5 = sto_open(&mut db5);
+    match (o5) {
+        StOk(a5) => { np = np + 1; }
+        StErr(e11) => { tdb_fail("FAIL restore"); }
+    }
+    print("I3-CORRUPT-OK");
+    print(np);
+    return 0;
+}

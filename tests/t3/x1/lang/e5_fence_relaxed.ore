@@ -1,0 +1,1 @@
+fn main() -> int { atomic_fence(Relaxed); return 0; }

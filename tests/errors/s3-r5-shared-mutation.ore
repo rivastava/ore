@@ -1,0 +1,15 @@
+struct Thing {
+    value: int,
+}
+
+impl Thing {
+    fn read(self: &Thing) -> int {
+        self.value = 4;
+        return self.value;
+    }
+}
+
+fn main() -> int {
+    var t = Thing(2);
+    return t.read();
+}

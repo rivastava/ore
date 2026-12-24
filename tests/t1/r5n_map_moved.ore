@@ -1,0 +1,12 @@
+// r5n_map_moved.ore -- use of a moved map rejects (structural move
+// lattice; the move transfers the whole obligation).
+#include "../../stdlib/iter.ore"
+
+fn main() -> int {
+    var m = intmap_new();
+    intmap_put(&mut m, 1, 2);
+    var m2 = m;
+    intmap_put(&mut m, 3, 4);
+    intmap_destroy(m2);
+    return 0;
+}

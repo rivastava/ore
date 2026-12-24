@@ -1,0 +1,18 @@
+fn helper(x: int) -> int {
+    return x * 3;
+}
+fn square(n: int) -> int {
+    return helper(n) + helper(n);
+}
+fn main() -> int {
+    var sum = 0;
+    var i = 0;
+    while (i < 10) {
+        sum = sum + square(i % 4);
+        i = i + 1;
+    }
+    print(sum);
+    print(helper(4));
+    print(square(4));
+    return 0;
+}

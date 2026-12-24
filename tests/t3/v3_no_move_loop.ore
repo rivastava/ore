@@ -1,0 +1,11 @@
+// Valid: loop containing no move; post-loop use stays live.
+#include "_common.inc"
+fn main() -> int {
+    var t = mk();
+    var done = 1;
+    while (done == 1) { done = 0; }
+    var u = eat(t);
+    if (u != 5) { print("FAIL v3"); return 1; }
+    print("T3-ENTRY-V3-OK");
+    return 0;
+}

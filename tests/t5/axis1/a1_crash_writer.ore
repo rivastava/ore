@@ -1,0 +1,37 @@
+// a1_crash_writer: process A. Commits rows 1-2 (ACKed, WAL-synced, no
+// checkpoint so the reader exercises WAL recovery), then stages row 99
+// WITHOUT commit (unacked) and exits. Reader must see 1-2, never 99.
+#include "sql.ore"
+fn fail(msg: str) -> int {
+    print(msg);
+    return 0;
+}
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_crash.db", "build/t5/a1_crash.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    print(sql_exec(&mut db, &mut sess, "BEGIN"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 21, 22)"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (2, 23, 24)"));
+    // COMMIT without checkpoint: commit path ACKs via WAL sync; leave the
+    // home file behind so process B must recover through the WAL.
+    var cm = sto_commit(&mut db, sess.tx);
+    match (cm) {
+        StOk(t) => { print(0); }
+        StErr(e) => { fail("FAIL commit"); }
+    }
+    sess.open = 0;
+    sess.tx = 0;
+    var b2 = sto_begin(&mut db);
+    var tx2 = 0;
+    match (b2) {
+        StOk(t2) => { tx2 = t2; print(0); }
+        StErr(e2) => { fail("FAIL begin2"); }
+    }
+    var ins = sto_btree_insert(&mut db, tx2, 99, sql_pack(1, 1));
+    match (ins) {
+        StOk(x) => { print(0); }
+        StErr(e3) => { fail("FAIL ins99"); }
+    }
+    return 0;
+}

@@ -1,0 +1,11 @@
+// M11.1.5 rejection: a function PARAMETER that shadows an addressable static
+// creates the same read-vs-&x ambiguity as a local var; reject it too.
+static x : int = 3;
+
+fn get(x: int) -> int {
+    return x + 1;
+}
+
+fn main() -> int {
+    return get(1);
+}

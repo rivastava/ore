@@ -1,0 +1,201 @@
+// verifier probes for the VTbl1 pattern-shape rule (hostile
+// review: the verifier must enforce inline-VConst + <32 + stride, not
+// just u8/i8 element; the lowering macro's derived sub-16 pattern must
+// still verify). Hand-built IFns; every vreg defined exactly once.
+// Expected: all VERIFY-OK + RC=0.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/front.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+
+fn mkfn(nv: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(nv);
+    var velem = fresh_int_slice(nv);
+    var locs0 = fresh_int_slice(nv);
+    var i = 0;
+    while (i < nv) {
+        vty[i] = 0;
+        velem[i] = 0;
+        locs0[i] = -100;
+        i = i + 1;
+    }
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var b0 = IBlock(0, null, null);
+    return IFn("v", 0, 0, 0, nv, 0, locs0, 0, vty, velem, slty, b0, 1, null, 0);
+}
+
+fn check(name: str, got: int, want_bad: int) -> int {
+    var ok = 0;
+    if (want_bad == 0) {
+        if (got == 0) { ok = 1; }
+    } else {
+        if (got != 0) { ok = 1; }
+    }
+    if (ok == 1) {
+        print(cat(name, " VERIFY-OK\n"));
+    } else {
+        print(cat(name, cat(" VERIFY-FAIL got=", cat(itoa(got), "\n"))));
+    }
+    return ok;
+}
+
+fn main() -> int {
+    var native8 = front_vec128_intern(214);
+    var native16 = front_vec128_intern(215);
+    var allok = 0;
+    allok = 1;
+
+    // 1. Direct identity pattern (bytes 0..15) over u8 -> accept.
+    var f1 = mkfn(4);
+    f1.vty[1] = native8;
+    f1.vty[2] = native8;
+    f1.vty[3] = native8;
+    var b1 = IBlock(0, null, null);
+    var r1 = INode(IRet(0), null);
+    var c1b = INode(IConst(0, 0, 0), r1);
+    var c1a = INode(VConst(2, native8, 506097522914230528, 1084818905618843912), c1b);
+    var c1c = INode(VConst(1, native8, 0, 0), c1a);
+    var n1 = INode(VTbl1(3, 1, 2), c1c);
+    b1.insts = n1;
+    f1.blocks = b1;
+    if (check("vtblshape-ident", verify_fn(f1), 0) == 0) { allok = 0; }
+
+    // 2. VSplat pattern (not an inline VConst) -> reject.
+    var f2 = mkfn(5);
+    f2.vty[1] = native8;
+    f2.vty[2] = native8;
+    f2.vty[3] = native8;
+    var b2 = IBlock(0, null, null);
+    var r2 = INode(IRet(0), null);
+    var c2b = INode(IConst(0, 0, 0), r2);
+    var c2s = INode(IConst(4, 0, 200), c2b);
+    var c2a = INode(VSplat(2, 4), c2s);
+    var c2c = INode(VConst(1, native8, 0, 0), c2a);
+    var n2 = INode(VTbl1(3, 1, 2), c2c);
+    b2.insts = n2;
+    f2.blocks = b2;
+    if (check("vtblshape-splat", verify_fn(f2), 1) == 0) { allok = 0; }
+
+    // 3. VConst pattern with byte 32 (OOB) -> reject.
+    var f3 = mkfn(4);
+    f3.vty[1] = native8;
+    f3.vty[2] = native8;
+    f3.vty[3] = native8;
+    var b3 = IBlock(0, null, null);
+    var r3 = INode(IRet(0), null);
+    var c3b = INode(IConst(0, 0, 0), r3);
+    var c3a = INode(VConst(2, native8, 506097522914230560, 1084818905618843912), c3b);
+    var c3c = INode(VConst(1, native8, 0, 0), c3a);
+    var n3 = INode(VTbl1(3, 1, 2), c3c);
+    b3.insts = n3;
+    f3.blocks = b3;
+    if (check("vtblshape-oob", verify_fn(f3), 1) == 0) { allok = 0; }
+
+    // 4. u16 table with stride-misaligned pattern (bytes < 32 but lane
+    // [1,0]) -> reject.
+    var f4 = mkfn(4);
+    f4.vty[1] = native16;
+    f4.vty[2] = native8;
+    f4.vty[3] = native16;
+    var b4 = IBlock(0, null, null);
+    var r4 = INode(IRet(0), null);
+    var c4b = INode(IConst(0, 0, 0), r4);
+    var c4a = INode(VConst(2, native8, 434320308619640833, 1013041691324254217), c4b);
+    var c4c = INode(VConst(1, native16, 0, 0), c4a);
+    var n4 = INode(VTbl1(3, 1, 2), c4c);
+    b4.insts = n4;
+    f4.blocks = b4;
+    if (check("vtblshape-misalign", verify_fn(f4), 1) == 0) { allok = 0; }
+
+    // 5. Lowering-macro shape: sub-16 of a good VConst over a splat-16
+    // vector -> accept (no false reject of the compiler's own macro).
+    var f5 = mkfn(7);
+    f5.vty[1] = native8;
+    f5.vty[2] = native8;
+    f5.vty[4] = native8;
+    f5.vty[5] = native8;
+    f5.vty[6] = native8;
+    var b5 = IBlock(0, null, null);
+    var r5 = INode(IRet(0), null);
+    var c5b = INode(IConst(0, 0, 0), r5);
+    var c5s = INode(IConst(3, 0, 16), c5b);
+    var c5v = INode(VSplat(4, 3), c5s);
+    var c5p = INode(VBin(1, 5, 2, 4), c5v);
+    var c5a = INode(VConst(2, native8, 506097522914230528, 1084818905618843912), c5p);
+    var c5c = INode(VConst(1, native8, 0, 0), c5a);
+    var n5 = INode(VTbl1(6, 1, 5), c5c);
+    b5.insts = n5;
+    f5.blocks = b5;
+    if (check("vtblshape-derived", verify_fn(f5), 0) == 0) { allok = 0; }
+
+    // 6. Sub of a good VConst by a NON-16 splat -> reject (not the macro).
+    var f6 = mkfn(7);
+    f6.vty[1] = native8;
+    f6.vty[2] = native8;
+    f6.vty[4] = native8;
+    f6.vty[5] = native8;
+    f6.vty[6] = native8;
+    var b6 = IBlock(0, null, null);
+    var r6 = INode(IRet(0), null);
+    var c6b = INode(IConst(0, 0, 0), r6);
+    var c6s = INode(IConst(3, 0, 8), c6b);
+    var c6v = INode(VSplat(4, 3), c6s);
+    var c6p = INode(VBin(1, 5, 2, 4), c6v);
+    var c6a = INode(VConst(2, native8, 506097522914230528, 1084818905618843912), c6p);
+    var c6c = INode(VConst(1, native8, 0, 0), c6a);
+    var n6 = INode(VTbl1(6, 1, 5), c6c);
+    b6.insts = n6;
+    f6.blocks = b6;
+    if (check("vtblshape-sub8", verify_fn(f6), 1) == 0) { allok = 0; }
+
+    // 7. Sub-16 of a BAD (OOB) root -> reject (derivation launders nothing).
+    var f7 = mkfn(7);
+    f7.vty[1] = native8;
+    f7.vty[2] = native8;
+    f7.vty[4] = native8;
+    f7.vty[5] = native8;
+    f7.vty[6] = native8;
+    var b7 = IBlock(0, null, null);
+    var r7 = INode(IRet(0), null);
+    var c7b = INode(IConst(0, 0, 0), r7);
+    var c7s = INode(IConst(3, 0, 16), c7b);
+    var c7v = INode(VSplat(4, 3), c7s);
+    var c7p = INode(VBin(1, 5, 2, 4), c7v);
+    var c7a = INode(VConst(2, native8, 506097522914230560, 1084818905618843912), c7p);
+    var c7c = INode(VConst(1, native8, 0, 0), c7a);
+    var n7 = INode(VTbl1(6, 1, 5), c7c);
+    b7.insts = n7;
+    f7.blocks = b7;
+    if (check("vtblshape-suboob", verify_fn(f7), 1) == 0) { allok = 0; }
+
+    // 8. Double-derived (sub-16 of a sub-16) -> reject (no producer).
+    var f8 = mkfn(8);
+    f8.vty[1] = native8;
+    f8.vty[2] = native8;
+    f8.vty[4] = native8;
+    f8.vty[5] = native8;
+    f8.vty[6] = native8;
+    f8.vty[7] = native8;
+    var b8 = IBlock(0, null, null);
+    var r8 = INode(IRet(0), null);
+    var c8b = INode(IConst(0, 0, 0), r8);
+    var c8s = INode(IConst(3, 0, 16), c8b);
+    var c8v = INode(VSplat(4, 3), c8s);
+    var c8p = INode(VBin(1, 5, 2, 4), c8v);
+    var c8q = INode(VBin(1, 7, 5, 4), c8p);
+    var c8a = INode(VConst(2, native8, 506097522914230528, 1084818905618843912), c8q);
+    var c8c = INode(VConst(1, native8, 0, 0), c8a);
+    var n8 = INode(VTbl1(6, 1, 7), c8c);
+    b8.insts = n8;
+    f8.blocks = b8;
+    if (check("vtblshape-double", verify_fn(f8), 1) == 0) { allok = 0; }
+
+    if (allok == 1) {
+        print("T3-IR-VERIFY7-OK\n");
+    } else {
+        print("T3-IR-VERIFY7-FAIL\n");
+    }
+    if (allok == 1) { return 0; }
+    return 1;
+}

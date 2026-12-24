@@ -1,0 +1,10 @@
+// A capability moved to an outer binding remains usable after block exit.
+fn main() -> int {
+    var c = cap_create(1, 0x3000, 0x4000);
+    {
+        var inner = cap_create(1, 0x1000, 0x2000);
+        c = inner;
+    }
+    unsafe(c) { print(7); }
+    return 0;
+}

@@ -1,0 +1,41 @@
+// X3 N3: double join rejects. The first join consumes the Task; a forged
+// second value over the same id reports AlreadyJoined (runtime backstop
+// behind the compile-time linearity).
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var r1 = task_spawn<StA>(s.id, StA(5));
+            match (r1) {
+                SyncOk(t) => {
+                    var id = t.id;
+                    print(showi(sched_poll(s.id, id)));
+                    print(showi(task_note_done(id, 0)));
+                    var rj = task_join<StA>(&t);
+                    match (rj) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                    var rj2 = task_join<StA>(&t);
+                    match (rj2) {
+                        SyncOk(v) => { print(901); }
+                        SyncErr(e) => { print(task_err_code(e)); }
+                    }
+                }
+                SyncErr(e) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e) => { print(903); return 1; }
+    }
+    return 0;
+}

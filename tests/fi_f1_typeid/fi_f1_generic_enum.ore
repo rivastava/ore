@@ -1,0 +1,7 @@
+enum Box<T> { V(v: T), W }
+fn main() -> int {
+    var b: Box<int> = V(42);
+    var c: Box<int> = W;
+    print(42);
+    return 0;
+}

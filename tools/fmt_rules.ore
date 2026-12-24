@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "dev_lex.ore"
+// Canonical layout is a function of tokens. Source spans avoid copying an
+// ever-growing output string (and avoid quadratic space on long input).
+// Called only with certified nonnegative in-bounds spans. Host performs
+// stdout write only; short writes and equality are decided here.
+extern fn ore_stdout_span(s: str, off: int, n: int) -> int;
+fn fmt_piece(mode: int, expect: str, at: int, s: str, b: int, e: int) -> int {
+    if (at < 0) { return at; }
+    if (mode==0) {
+        var p=b;
+        while(p<e) {
+            var w=ore_stdout_span(s,p,e-p);
+            if(w<=0 || w>e-p){return -2;} p=p+w;
+        }
+        return at;
+    }
+    var nn=len(expect); var i=b; var j=at;
+    while(i<e) {
+        if(j>=nn){return -1;}
+        var c=code(s,i);
+        if(c==10) {
+            var nl=dev_newline(expect,j,nn); if(nl==0){return -1;} j=j+nl;
+        } else { if(code(expect,j)!=c){return -1;} j=j+1; }
+        i=i+1;
+    }
+    return j;
+}
+fn fmt_padding(mode:int, expect:str, at:int, depth:int)->int {
+    var spaces="                                                                ";
+    var d=depth; var p=at;
+    while(d>=16){p=fmt_piece(mode,expect,p,spaces,0,64);if(p<0){return p;}d=d-16;}
+    if(d>0){p=fmt_piece(mode,expect,p,spaces,0,d*4);} return p;
+}
+fn fmt_word(s:str,b:int,e:int,w:str)->int {
+    if(e-b!=len(w)){return 0;} var i=0;
+    while(b+i<e){if(code(s,b+i)!=code(w,i)){return 0;}i=i+1;}return 1;
+}
+fn fmt_atom(kind:int, ch:int)->int {
+    if(kind==3 || kind==4 || kind==5 || ch==41 || ch==93 || ch==125){return 1;}return 0;
+}
+fn fmt_gap(pk:int,pc:int,pif:int,k:int,c:int,was_binary:int)->int {
+    if(dev_has(",;:)]}.",c)==1 || dev_has("([#.",pc)==1){return 0;}
+    if(c==40){return pif;}
+    if(c==91){if(fmt_atom(pk,pc)==1){return 0;}return 1;}
+    if(fmt_atom(pk,pc)==1 || pc==44 || pc==58 || was_binary==1){return 1;}
+    if(k>=6) {if(dev_has("()[]{}",c)==0){return 1;}}
+    return 0;
+}
+// Python's text-mode oracle removes trailing whitespace on comment lines,
+// including the Unicode whitespace scalar set; retain all interior bytes.
+fn fmt_trim_cp(s:str,i:int,w:int)->int {
+    var a=code(s,i);
+    if (w==1) { if(a==32 || (a>=9 && a<=13) || (a>=28 && a<=31)){return 1;}return 0; }
+    var b=code(s,i+1);
+    if(w==2) { if(a==194 && (b==133 || b==160)){return 1;}return 0; }
+    if(w!=3){return 0;}var c=code(s,i+2);
+    if(a==225 && b==154 && c==128){return 1;}
+    if(a==226 && b==128 && ((c>=128 && c<=138) || c==168 || c==169 || c==175)){return 1;}
+    if(a==226 && b==129 && c==159){return 1;}
+    if(a==227 && b==128 && c==128){return 1;}
+    return 0;
+}
+fn fmt_comment_end(s:str,b:int,e:int)->int {
+    var p=b;var end=b;
+    while(p<e){var w=dev_width(s,p,e);if(w==0){return -1;}
+        if(fmt_trim_cp(s,p,w)==0){end=p+w;}p=p+w;}
+    return end;
+}
+// 0=write canonical bytes; 1=compare against supplied bytes; 2=dirty
+// when comparing, 1=tool/output error. Input has already passed dev_validate.
+fn fmt_layout(s:str,expect:str,mode:int)->int {
+    var n=len(s);var i=0;var at=0;var depth=0;var open=0;
+    var pk=0;var pc=-1;var pif=0;var was_binary=0;var include_pending=0;
+    while(i<n) {
+        var t=dev_token(s,i,n);if(t.error!=0 || t.end<=i){return 1;}
+        var b=i;i=t.end;var k=t.kind;
+        if(k==0 || k==1){continue;}
+        // Multi-byte tokens receive a distinct sentinel; only individual
+        // punctuation characters participate in spacing classes.
+        var c=-1;if(i-b==1){c=code(s,b);}
+        if(c==35 || c==125){if(open==1){at=fmt_piece(mode,expect,at,"\n",0,1);open=0;}}
+        if(c==125){if(depth>0){depth=depth-1;}}
+        if(open==0){at=fmt_padding(mode,expect,at,depth);pk=0;pc=-1;pif=0;was_binary=0;include_pending=0;}
+        else {
+            var space=0;
+            if(k==2 || c==123){space=1;}
+            else if(c!=59 && c!=125){space=fmt_gap(pk,pc,pif,k,c,was_binary);}
+            if(space==1){at=fmt_piece(mode,expect,at," ",0,1);}
+        }
+        var last=i;if(k==2){last=fmt_comment_end(s,b,i);if(last<b){return 1;}}
+        at=fmt_piece(mode,expect,at,s,b,last);if(at == -2){return 1;}open=1;
+        var endline=0;
+        if(k==2 || c==123 || c==125 || c==59){endline=1;}
+        if(k==5 && code(s,b)==34 && include_pending==1){endline=1;}
+        var next_inc=0;
+        if(k==3 && pc==35){next_inc=fmt_word(s,b,i,"include");}
+        include_pending=next_inc;
+        was_binary=0;
+        if(k>=6 && dev_has("()[]{},;.:",c)==0){was_binary=fmt_atom(pk,pc);}
+        pk=k;pc=c;pif=0;if(k==3){pif=fmt_word(s,b,i,"if");}
+        if(endline==1){at=fmt_piece(mode,expect,at,"\n",0,1);open=0;}
+        if(c==123){depth=depth+1;}
+        if(at == -2){return 1;}
+    }
+    if(open==1){at=fmt_piece(mode,expect,at,"\n",0,1);}
+    if(at == -2){return 1;}
+    if(mode!=0 && at!=len(expect)){return 2;}return 0;
+}

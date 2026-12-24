@@ -1,0 +1,111 @@
+// r3_prov.ore — T1 R3 census/provenance proof (QEMU-only, freestanding).
+// Whole-heap census is freestanding truth (hosted malloc_size on foreign
+// pointers is UB); mirrors the R1/R2 split. Each block ends with
+// pass = pass + 1; exact count pinned by t1_r3_gate.
+#include "../../stdlib/vec.ore"
+extern fn heap_live_bytes() -> int;
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+fn main() -> int {
+    var pass = 0;
+    // P18: exact backing reclaim (create/push/destroy balances live).
+    var l0 = heap_live_bytes();
+    var v = vec_new_int();
+    vec_push_int(&mut v, 1);
+    vec_push_int(&mut v, 2);
+    vec_destroy_int(v);
+    if (heap_live_bytes() != l0) { print("FAIL c1"); return 1; }
+    pass = pass + 1;
+    // Growth reclaims every transient buffer (alloc/free deltas match,
+    // live returns to baseline across 3 growth events).
+    var a0 = heap_nalloc();
+    var f0 = heap_nfree();
+    var g = vec_new_int();
+    var gi = 0;
+    while (gi < 20) {
+        vec_push_int(&mut g, gi);
+        gi = gi + 1;
+    }
+    vec_destroy_int(g);
+    if (heap_live_bytes() != l0) { print("FAIL c2live"); return 1; }
+    if (heap_nalloc() - a0 != heap_nfree() - f0) { print("FAIL c2bal"); return 1; }
+    pass = pass + 1;
+    // No O(n^2) realloc shape: 100 pushes cost few allocations (each
+    // growth is one alloc; doubling from 4 needs ~5 grows plus shells).
+    var a1 = heap_nalloc();
+    var s = vec_new_int();
+    var si = 0;
+    while (si < 100) {
+        vec_push_int(&mut s, si);
+        si = si + 1;
+    }
+    var grows = heap_nalloc() - a1;
+    if (grows > 12) { print("FAIL c3shape"); return 1; }
+    if (s.len != 100) { print("FAIL c3len"); return 1; }
+    if (s.cap != 128) { print("FAIL c3cap"); return 1; }
+    var sj = 0;
+    while (sj < 100) {
+        if (vec_get_int(&s, sj) != sj) { print("FAIL c3val"); return 1; }
+        sj = sj + 1;
+    }
+    vec_destroy_int(s);
+    if (heap_live_bytes() != l0) { print("FAIL c3live"); return 1; }
+    pass = pass + 1;
+    // P10: nested destroy releases inner buffers exactly once.
+    var n0 = heap_live_bytes();
+    var nv = vec_new_vvec();
+    var k = 0;
+    while (k < 3) {
+        var inner = vec_new_int();
+        vec_push_int(&mut inner, k);
+        vec_push_int(&mut inner, k + 10);
+        vec_push_vvec(&mut nv, inner);
+        k = k + 1;
+    }
+    vec_destroy_vvec(nv);
+    if (heap_live_bytes() != n0) { print("FAIL c4"); return 1; }
+    pass = pass + 1;
+    // Move then destroy: single release, no double-free residue.
+    var m0 = heap_live_bytes();
+    var mv = vec_new_int();
+    vec_push_int(&mut mv, 5);
+    var mw = mv;
+    vec_destroy_int(mw);
+    if (heap_live_bytes() != m0) { print("FAIL c5"); return 1; }
+    pass = pass + 1;
+    // N5-shape with census: overflow attempts allocate nothing.
+    var ov = Vec<int>(new Arr(4), 0, 4, strideof("int"), Heap);
+    ov.len = 9223372036854775807 - 1;
+    ov.cap = 9223372036854775807 - 1;
+    var o0 = heap_nalloc();
+    if (vec_push_int(&mut ov, 1) != -2) { print("FAIL c6st"); return 1; }
+    if (heap_nalloc() != o0) { print("FAIL c6alloc"); return 1; }
+    ov.len = 0;
+    ov.cap = 4;
+    vec_destroy_int(ov);
+    if (heap_live_bytes() != m0) { print("FAIL c6live"); return 1; }
+    pass = pass + 1;
+    // ByteBuf census: packed growth balances exactly.
+    var b0 = heap_live_bytes();
+    var bb = bytebuf_new();
+    var bi = 0;
+    while (bi < 20) {
+        bytebuf_push(&mut bb, bi);
+        bi = bi + 1;
+    }
+    bytebuf_destroy(bb);
+    if (heap_live_bytes() != b0) { print("FAIL c7"); return 1; }
+    pass = pass + 1;
+    // ByteBuf move then destroy balances.
+    var c0 = heap_live_bytes();
+    var bm = bytebuf_new();
+    bytebuf_push(&mut bm, 7);
+    var bn = bm;
+    bytebuf_destroy(bn);
+    if (heap_live_bytes() != c0) { print("FAIL c8"); return 1; }
+    pass = pass + 1;
+    if (pass != 8) { print("FAIL count"); return 1; }
+    print("R3-PROV-OK passes=");
+    print(pass);
+    return 0;
+}

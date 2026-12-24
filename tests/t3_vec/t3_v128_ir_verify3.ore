@@ -1,0 +1,206 @@
+// verifier probes: shift ranges, comparison families, VSel rules.
+// Hand-built IFns; every vreg defined. Expected: all VERIFY-OK + RC=0.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/front.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+
+fn mkfn(nv: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(nv);
+    var velem = fresh_int_slice(nv);
+    var locs0 = fresh_int_slice(nv);
+    var i = 0;
+    while (i < nv) {
+        vty[i] = 0;
+        velem[i] = 0;
+        locs0[i] = -100;
+        i = i + 1;
+    }
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var b0 = IBlock(0, null, null);
+    return IFn("v", 0, 0, 0, nv, 0, locs0, 0, vty, velem, slty, b0, 1, null, 0);
+}
+
+fn check(name: str, got: int, want_bad: int) -> int {
+    var ok = 0;
+    if (want_bad == 0) {
+        if (got == 0) { ok = 1; }
+    } else {
+        if (got != 0) { ok = 1; }
+    }
+    if (ok == 1) {
+        print(cat(name, " VERIFY-OK\n"));
+    } else {
+        print(cat(name, cat(" VERIFY-FAIL got=", cat(itoa(got), "\n"))));
+    }
+    return ok;
+}
+
+fn main() -> int {
+    var native32 = front_vec128_intern(212);
+    var nativef = front_vec128_intern(221);
+    var allok = 1;
+
+    // 1. shl u32 by 3 (in range) -> accept.
+    var f1 = mkfn(5);
+    f1.vty[1] = native32;
+    f1.vty[2] = 0;
+    f1.vty[3] = native32;
+    var b1 = IBlock(0, null, null);
+    var r1 = INode(IRet(0), null);
+    var c1b = INode(IConst(0, 0, 0), r1);
+    var c1a = INode(IConst(2, 0, 3), c1b);
+    var c1c = INode(VConst(1, native32, 0, 0), c1a);
+    var n1 = INode(VBin(30, 3, 1, 2), c1c);
+    b1.insts = n1;
+    f1.blocks = b1;
+    if (check("vbin-shl", verify_fn(f1), 0) == 0) { allok = 0; }
+
+    // 2. shl u32 by 32 (out of range 0..31) -> reject.
+    var f2 = mkfn(5);
+    f2.vty[1] = native32;
+    f2.vty[2] = 0;
+    f2.vty[3] = native32;
+    var b2 = IBlock(0, null, null);
+    var r2 = INode(IRet(0), null);
+    var c2b = INode(IConst(0, 0, 0), r2);
+    var c2a = INode(IConst(2, 0, 32), c2b);
+    var c2c = INode(VConst(1, native32, 0, 0), c2a);
+    var n2 = INode(VBin(30, 3, 1, 2), c2c);
+    b2.insts = n2;
+    f2.blocks = b2;
+    if (check("vbin-shl-oob", verify_fn(f2), 1) == 0) { allok = 0; }
+
+    // 3. ushr by 0 (out of range 1..32) -> reject.
+    var f3 = mkfn(5);
+    f3.vty[1] = native32;
+    f3.vty[2] = 0;
+    f3.vty[3] = native32;
+    var b3 = IBlock(0, null, null);
+    var r3 = INode(IRet(0), null);
+    var c3b = INode(IConst(0, 0, 0), r3);
+    var c3a = INode(IConst(2, 0, 0), c3b);
+    var c3c = INode(VConst(1, native32, 0, 0), c3a);
+    var n3 = INode(VBin(31, 3, 1, 2), c3c);
+    b3.insts = n3;
+    f3.blocks = b3;
+    if (check("vbin-ushr-zero", verify_fn(f3), 1) == 0) { allok = 0; }
+
+    // 4. ushl (register amount, non-const) -> accept.
+    var f4 = mkfn(5);
+    f4.vty[1] = native32;
+    f4.vty[2] = native32;
+    f4.vty[3] = native32;
+    var b4 = IBlock(0, null, null);
+    var r4 = INode(IRet(0), null);
+    var c4b = INode(IConst(0, 0, 0), r4);
+    var c4a = INode(VConst(2, native32, 0, 0), c4b);
+    var c4c = INode(VConst(1, native32, 0, 0), c4a);
+    var n4 = INode(VBin(33, 3, 1, 2), c4c);
+    b4.insts = n4;
+    f4.blocks = b4;
+    if (check("vbin-ushl", verify_fn(f4), 0) == 0) { allok = 0; }
+
+    // 5. fcmpeq f32 -> accept.
+    var f5 = mkfn(5);
+    f5.vty[1] = nativef;
+    f5.vty[2] = nativef;
+    f5.vty[3] = nativef;
+    var b5 = IBlock(0, null, null);
+    var r5 = INode(IRet(0), null);
+    var c5b = INode(IConst(0, 0, 0), r5);
+    var c5a = INode(VConst(2, nativef, 0, 0), c5b);
+    var c5c = INode(VConst(1, nativef, 0, 0), c5a);
+    var n5 = INode(VBin(25, 3, 1, 2), c5c);
+    b5.insts = n5;
+    f5.blocks = b5;
+    if (check("vbin-fcmpeq", verify_fn(f5), 0) == 0) { allok = 0; }
+
+    // 6. div on f32 (op 6) is arithmetic, not shift-shaped; sanity that
+    // op 28 (unassigned) still rejects.
+    var f6 = mkfn(5);
+    f6.vty[1] = native32;
+    f6.vty[2] = native32;
+    f6.vty[3] = native32;
+    var b6 = IBlock(0, null, null);
+    var r6 = INode(IRet(0), null);
+    var c6b = INode(IConst(0, 0, 0), r6);
+    var c6a = INode(VConst(2, native32, 0, 0), c6b);
+    var c6c = INode(VConst(1, native32, 0, 0), c6a);
+    var n6 = INode(VBin(28, 3, 1, 2), c6c);
+    b6.insts = n6;
+    f6.blocks = b6;
+    if (check("vbin-op28", verify_fn(f6), 1) == 0) { allok = 0; }
+
+    // 7. and on f32 (typeless bitwise) -> accept (select macro needs it).
+    var f7 = mkfn(5);
+    f7.vty[1] = nativef;
+    f7.vty[2] = nativef;
+    f7.vty[3] = nativef;
+    var b7 = IBlock(0, null, null);
+    var r7 = INode(IRet(0), null);
+    var c7b = INode(IConst(0, 0, 0), r7);
+    var c7a = INode(VConst(2, nativef, 0, 0), c7b);
+    var c7c = INode(VConst(1, nativef, 0, 0), c7a);
+    var n7 = INode(VBin(10, 3, 1, 2), c7c);
+    b7.insts = n7;
+    f7.blocks = b7;
+    if (check("vbin-and-fp", verify_fn(f7), 0) == 0) { allok = 0; }
+
+    // 8. orr element mismatch (i32 vs f32) -> reject.
+    var f8 = mkfn(5);
+    f8.vty[1] = native32;
+    f8.vty[2] = nativef;
+    f8.vty[3] = native32;
+    f8.vty[4] = native32;
+    var b8 = IBlock(0, null, null);
+    var r8 = INode(IRet(0), null);
+    var c8b = INode(IConst(0, 0, 0), r8);
+    var c8c = INode(VConst(3, native32, 0, 0), c8b);
+    var c8d = INode(VConst(2, nativef, 0, 0), c8c);
+    var c8e = INode(VConst(1, native32, 0, 0), c8d);
+    var n8 = INode(VBin(11, 4, 1, 2), c8e);
+    b8.insts = n8;
+    f8.blocks = b8;
+    if (check("vbin-orr-mismatch", verify_fn(f8), 1) == 0) { allok = 0; }
+
+    // 9. ushl (register amount, non-const) accepts any int width: u8 here.
+    var native8 = front_vec128_intern(214);
+    var f9 = mkfn(5);
+    f9.vty[1] = native8;
+    f9.vty[2] = native8;
+    f9.vty[3] = native8;
+    var b9 = IBlock(0, null, null);
+    var r9 = INode(IRet(0), null);
+    var c9b = INode(IConst(0, 0, 0), r9);
+    var c9a = INode(VConst(2, native8, 0, 0), c9b);
+    var c9c = INode(VConst(1, native8, 0, 0), c9a);
+    var n9 = INode(VBin(33, 3, 1, 2), c9c);
+    b9.insts = n9;
+    f9.blocks = b9;
+    if (check("vbin-ushl-u8", verify_fn(f9), 0) == 0) { allok = 0; }
+
+    // 10. add on f32 (op 0 needs int) -> reject.
+    var f10 = mkfn(5);
+    f10.vty[1] = nativef;
+    f10.vty[2] = nativef;
+    f10.vty[3] = nativef;
+    var b10 = IBlock(0, null, null);
+    var r10 = INode(IRet(0), null);
+    var c10b = INode(IConst(0, 0, 0), r10);
+    var c10a = INode(VConst(2, nativef, 0, 0), c10b);
+    var c10c = INode(VConst(1, nativef, 0, 0), c10a);
+    var n10 = INode(VBin(0, 3, 1, 2), c10c);
+    b10.insts = n10;
+    f10.blocks = b10;
+    if (check("vbin-add-fp", verify_fn(f10), 1) == 0) { allok = 0; }
+
+    if (allok == 1) {
+        print("T3-IR-VERIFY3-OK\n");
+    } else {
+        print("T3-IR-VERIFY3-FAIL\n");
+    }
+    if (allok == 1) { return 0; }
+    return 1;
+}

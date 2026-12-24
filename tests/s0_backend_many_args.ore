@@ -1,0 +1,143 @@
+#include "../stdlib/backend.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+#include "../stdlib/regalloc.ore"
+#include "../stdlib/backend_reg.ore"
+fn main() -> int {
+    // arg placement — internal calls take 9 GP regs (x0-x8) plus args on
+    // the caller's stack, bounded by target_abi_max_internal (the 64-slot
+    // call-arg buffer); extern calls take 8 (x0-x7, AAPCS64 register prefix).
+    // 10 internal params are therefore legal; 65 and extern 9 are not.
+    var p10 = null;
+    var i = 0;
+    while (i < 10) {
+        // params are prepended, so order reversed but count matters
+        p10 = Param(cat("a", itoa(i)), 0, 0, p10);
+        i = i + 1;
+    }
+    var sig10 = FnSig("many10", 0, 0, 0, p10, SNop, null, 0, null, 0, 0, -1, 0, "many10", 0, 0);
+    // Build IFn header matching sig: nparams 10, nvregs 10
+    var b0 = IBlock(0, null, null);
+    b0.insts = INode(IRet(0), null);
+    var vty = fresh_int_slice(10);
+    var velem = fresh_int_slice(10);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(10);
+    i = 0;
+    while (i < 10) { vty[i]=0; velem[i]=0; locs[i]=-100; i = i+1; }
+    slty[0]=0;
+    var f10 = IFn("many10", 0, 0, 10, 10, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    var sig_list10 = FnSig("many10", 0, 0, 0, p10, SNop, null, 0, null, 0, 0, -1, 0, "many10", 0, 0);
+    sig_list10.next = null;
+    var prog10 = IProg(f10, null, null, null, "");
+    var e10 = verify_prog(prog10, sig_list10);
+    print("many10 nparams=10 verify e=");
+    print(itoa(e10));
+    print("\n");
+    // 10 internal args use the stack-arg sequence; legal below the 64-slot bound.
+    if (e10 != 0) {
+        print("FAIL: 10-arg internal fn should PASS (stack-arg sequence)\n");
+        return 1;
+    }
+    // 9-arg ORE should PASS
+    var p9 = null;
+    i = 0;
+    while (i < 9) { p9 = Param(cat("b", itoa(i)), 0, 0, p9); i = i+1; }
+    var vty9 = fresh_int_slice(9);
+    var velem9 = fresh_int_slice(9);
+    var locs9 = fresh_int_slice(9);
+    i = 0;
+    while (i < 9) { vty9[i]=0; velem9[i]=0; locs9[i]=-100; i=i+1; }
+    var b9 = IBlock(0, null, null);
+    b9.insts = INode(IRet(0), null);
+    var f9 = IFn("many9", 0, 0, 9, 9, 1, locs9, 0, vty9, velem9, slty, b9, 1, null, 0);
+    var sig9 = FnSig("many9", 0, 0, 0, p9, SNop, null, 0, null, 0, 0, -1, 0, "many9", 0, 0);
+    var prog9 = IProg(f9, null, null, null, "");
+    var e9 = verify_prog(prog9, sig9);
+    print("many9 nparams=9 verify e=");
+    print(itoa(e9));
+    print("\n");
+    if (e9 != 0) {
+        print("FAIL: 9-arg ORE fn should PASS\n");
+        return 1;
+    }
+    // extern 9 args -> should FAIL (limit 8)
+    var pext9 = null;
+    i = 0;
+    while (i < 9) { pext9 = Param(cat("e", itoa(i)), 0, 0, pext9); i=i+1; }
+    var sigExt = FnSig("ext9", 0, 0, 0, pext9, SNop, null, 1, null, 0, 0, -1, 0, "ext9", 0, 0);
+    var fext = IFn("ext9", 0, 0, 9, 9, 1, locs9, 0, vty9, velem9, slty, b9, 1, null, 0);
+    var progExt = IProg(fext, null, null, null, "");
+    var eext = verify_prog(progExt, sigExt);
+    print("ext9 nparams=9 verify e=");
+    print(itoa(eext));
+    print("\n");
+    if (eext == 0) {
+        print("FAIL: extern 9-arg should VERIFY-FAIL >8\n");
+        return 1;
+    }
+    // internal 65 args -> beyond the 64-slot call-arg buffer -> FAIL
+    var p65 = null;
+    i = 0;
+    while (i < 65) {
+        p65 = Param(cat("z", itoa(i)), 0, 0, p65);
+        i = i + 1;
+    }
+    var vty65 = fresh_int_slice(65);
+    var velem65 = fresh_int_slice(65);
+    var locs65 = fresh_int_slice(65);
+    i = 0;
+    while (i < 65) { vty65[i]=0; velem65[i]=0; locs65[i]=-100; i = i+1; }
+    var b65 = IBlock(0, null, null);
+    b65.insts = INode(IRet(0), null);
+    var f65 = IFn("many65", 0, 0, 65, 65, 1, locs65, 0, vty65, velem65, slty, b65, 1, null, 0);
+    var sig65 = FnSig("many65", 0, 0, 0, p65, SNop, null, 0, null, 0, 0, -1, 0, "many65", 0, 0);
+    var prog65 = IProg(f65, null, null, null, "");
+    var e65 = verify_prog(prog65, sig65);
+    print("many65 nparams=65 verify e=");
+    print(itoa(e65));
+    print("\n");
+    if (e65 == 0) {
+        print("FAIL: 65-arg internal fn should VERIFY-FAIL beyond arity bound\n");
+        return 1;
+    }
+    // ICall with 10 args to a 9-param callee -> also FAIL
+    // Build caller that calls many9 with 10 args (mismatch)
+    var vty_c = fresh_int_slice(12);
+    var velem_c = fresh_int_slice(12);
+    var locs_c = fresh_int_slice(12);
+    i = 0;
+    while (i < 12) { vty_c[i]=0; velem_c[i]=0; locs_c[i]=-100; i=i+1; }
+    var bcall = IBlock(0, null, null);
+    // need 10 IConst defs for args
+    var cur = bcall;
+    // We'll just craft args list with 10 vregs
+    var args10 = null;
+    var k = 9;
+    while (k >= 0) {
+        args10 = IArg(k, args10);
+        k = k - 1;
+    }
+    var ncall = INode(ICall(-1, "many9", args10), null);
+    var nret = INode(IRet(-1), null);
+    ncall.next = nret;
+    bcall.insts = ncall;
+    var fcall = IFn("caller", 200, 0, 0, 12, 1, locs_c, 0, vty_c, velem_c, slty, bcall, 1, null, 0);
+    // need to define vregs 0..9 via IConst
+    // For brevity, fake defs by setting defc via IConst nodes before call (not needed for this test's count check)
+    // verify_calls will see iarg_count 10 vs sig 9 -> FAIL
+    var progCall = IProg(fcall, null, null, null, "");
+    // Need sig list containing many9 with 9 params
+    var siglist = sig9;
+    siglist.next = FnSig("caller", 0, 200, 0, null, SNop, null, 0, null, 0, 0, -1, 0, "caller", 0, 0);
+    var ecall = verify_prog(progCall, siglist);
+    print("call 10 args to 9-param verify e=");
+    print(itoa(ecall));
+    print("\n");
+    if (ecall == 0) {
+        print("FAIL: call with 10 args should VERIFY-FAIL\n");
+        return 1;
+    }
+    print("PASS arg placement verifier accepts internal <=64 and rejects extern >8 / internal >64 / call arity mismatch\n");
+    return 0;
+}

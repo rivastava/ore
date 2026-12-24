@@ -1,0 +1,10 @@
+fn main() -> int {
+    var x: int;
+    if (true) {
+        x = 5;
+    } else {
+        x = 6;
+    }
+    print(x);
+    return 0;
+}

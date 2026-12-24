@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0
+// arch.ore — the ORE architecture-facing contract (M11.2).
+//
+// ONE canonical typed boundary between ORE system semantics and the AArch64
+// operations that genuinely cannot be expressed in ORE. Every declaration
+// here maps to exactly one leaf in stdlib/arch_aarch64.s; there is no hidden
+// policy, no machine address, and no second shim layer. Future runtime/kernel
+// ORE code (M11.3/M11.4) includes this file instead of scattering raw extern
+// declarations.
+//
+// The division is: ORE (or later ORE system code) supplies all *policy* —
+// which address to touch, which task to run, what a syscall means — and the
+// arch leaf supplies only the *mechanism* — the trap, the system-register
+// write, the memory access, the barrier. A leaf never chooses what should
+// happen; it executes exactly the architectural step it names.
+//
+// The extern/AAPCS64 boundary is the existing typed extern-function path:
+//   - arguments in x0-x7 (these leaves use at most 4)
+//   - return in x0
+//   - callee-saved x19-x28 and x29/x30 preserved
+//   - clobbers at most the caller-saved registers
+//   - >8 extern args are rejected by the IR verifier (stdlib/ir.ore)
+// No new language feature was needed: every leaf is a plain typed extern fn.
+//
+// Machine-derived addresses (UART base, GIC bases, timer is *relative*,
+// stacks, heap bounds, page-table roots) do NOT live here. They flow from the
+// machine model -> generated binding -> `extern static` slot -> typed
+// primitive(addr, ...) in the calling program. The shim receives the address
+// or value it acts on; it never contains a machine constant.
+//
+// S2-LEGACY: all extern arch leaves in this file are intentional primitives
+// (SOV-034, SOV-041). They are the irreducible mechanism; policy and
+// authority (Cap) are enforced in ORE callers via unsafe(Cap) + S2 checks.
+// The `// S2-LEGACY` markers on each leaf exempt them from the S2
+// volatile/MMIO gate (which requires unsafe(Cap) for *uses*, not declarations).
+
+// ---------------------------------------------------------------------------
+// EL0 leaves (executed by EL0 code; no trap)
+// ---------------------------------------------------------------------------
+
+// arch_svc3(a0, a1, a2, n) -> int
+//   The EL0->EL1 trap. Places n in x8 (the kernel's syscall-number register,
+//   kernel.s), a0..a2 in x0..x2, then `svc #0`. Returns whatever the kernel
+//   wrote into the caller's saved x0 (-1 on an unknown/invalid syscall).
+//   All policy about syscall numbers and arguments stays in ORE; this leaf
+//   only enters the kernel in the one documented trap shape.
+extern fn arch_svc3(a0: int, a1: int, a2: int, n: int) -> int;
+
+// Typed SVC-trap leaves — one per kernel syscall (kernel.s numbers 1-8).
+// These are the thin client-texture over the same trap: each leaf fixes the
+// syscall number (part of the mechanism; it is the kernel's documented ABI)
+// and passes the call's natural arguments, so ORE callers pass `str`
+// pointers directly with no int<->ptr coercion. Return: x0 (kernel-written).
+// The ORE runtime (stdlib/rt.ore) wraps these and owns file/policy semantics.
+extern fn arch_svc_putchar(c: int) -> int;
+extern fn arch_svc_exit(code: int);
+extern fn arch_svc_alloc(size: int) -> int;
+extern fn arch_svc_free(base: int, size: int) -> int;
+// T0 R6: SVC 5-8 legacy file aliases (arch_svc_open/lseek/read/close) are
+// retired with the kernel dispatch cases: no declaration, no caller. The
+// authority-mediated owners below are the only file leaves.
+extern fn arch_svc_auth_derive(parent: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_auth_revoke(target: int) -> int;
+extern fn arch_svc_auth_destroy(target: int) -> int;
+extern fn arch_svc_auth_state_hash() -> int;
+extern fn arch_svc_dyn_alloc(parent: int, holder: int, size: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_dyn_map(authId: int, vaddr: int, size: int, rights: int) -> int;
+extern fn arch_svc_dyn_free(authId: int) -> int;
+extern fn arch_svc_open_auth(path: str, authId: int) -> int;
+extern fn arch_svc_mbox_send(target: int, cmd: int, arg: int) -> int;
+extern fn arch_svc_mbox_recv() -> int;
+extern fn arch_svc_lseek_auth(handle: int, off: int, whence: int) -> int;
+extern fn arch_svc_read_auth(handle: int, buf: str, len: int) -> int;
+// T2 I1: offset read (SVC 20 with the leaf applying buf+off).
+extern fn arch_svc_read_auth_off(handle: int, buf: str, off: int, len: int) -> int;
+// T2 BLK-T2-01: byte-ranged read leaves (SVC 20) taking a Slice<u8>
+// descriptor: the leaf reads the range base out of the descriptor, so the
+// ORE boundary stays byte-oriented while the wire ABI stays pointer+len.
+// The str-shaped pair above remains for the legacy raw-width callers that
+// declare their own extern (tests/m13_6_reuse2.ore); the file policy uses
+// only the byte-ranged pair.
+extern fn arch_svc_read_bytes(handle: int, buf: Slice<u8>, len: int) -> int;
+extern fn arch_svc_read_bytes_off(handle: int, buf: Slice<u8>, off: int, len: int) -> int;
+extern fn arch_str_term(p: int, n: int) -> str;
+extern fn arch_svc_close_auth(handle: int) -> int;
+// T0 R5: Cap-typed authority mediation (SVC 23-26). Raw int SVCs remain
+// mechanism; the normal ORE surface presents Cap ids through these leaves
+// and the kernel re-validates live+holder+kind+rights+range per call.
+extern fn arch_svc_auth_root(kind: int) -> int;
+extern fn arch_svc_auth_query(id: int, sel: int) -> int;
+extern fn arch_svc_mmio_load_auth(id: int, addr: int) -> int;
+extern fn arch_svc_mmio_store_auth(id: int, addr: int, val: int) -> int;
+// T2 I2 time facts (read-only; no authority row): SVC 27 returns raw
+// CNTPCT_EL0 ticks, SVC 28 returns the CNTFRQ_EL0 frequency in Hz. The
+// ORE time policy (stdlib/clock.ore) owns unit conversion and semantics.
+extern fn arch_svc_time() -> int;
+extern fn arch_svc_time_freq() -> int;
+
+// arch_mmio_read8(addr) -> int
+// arch_mmio_write8(addr, value)
+// arch_mmio_read32(addr) -> int
+// arch_mmio_write32(addr, value)
+//   Raw byte/word device-memory load/store. The address is supplied by the
+//   caller (model-derived). No caching attribute is imposed by the leaf: the
+//   DEVICE mapping that governs the address is the machine model's property.
+//   Device *protocol* (e.g. polling a PL011 TXFF flag) is ordinary ORE written
+//   on top of these leaves — it is not duplicated inside any leaf.
+extern fn arch_mmio_read8(addr: int) -> int; // S2-LEGACY: arch leaf primitive
+extern fn arch_mmio_write8(addr: int, value: int); // S2-LEGACY: arch leaf primitive
+extern fn arch_mmio_read32(addr: int) -> int; // S2-LEGACY: arch leaf primitive
+extern fn arch_mmio_write32(addr: int, value: int); // S2-LEGACY: arch leaf primitive
+
+// ---------------------------------------------------------------------------
+// EL1 leaves (executed by EL1 code only; a task at EL0 must never call these)
+// ---------------------------------------------------------------------------
+
+// arch_read_timer() -> int
+//   Reads CNTPCT_EL0 (the EL1 physical counter). Hardware-visible monotonic
+//   time source; policy about deadlines/quantums stays in ORE.
+extern fn arch_read_timer() -> int;
+
+// arch_read_timer_freq() -> int
+//   Reads CNTFRQ_EL0: the physical counter frequency in Hz (ticks/second).
+//   EL1-only like arch_read_timer; EL0 tasks read time through SVC 27/28.
+extern fn arch_read_timer_freq() -> int;
+
+// arch_set_timer(ticks) — the only timer leaf.
+//   Writes CNTP_TVAL_EL0 = ticks (a countdown from the current counter) and
+//   CNTP_CTL_EL0 enable (bit0=1, unmasked). This is the EL1 physical timer
+//   the kernel preempts with. Whether an interrupt is delivered is the
+//   daif/vector-table policy of the caller, not part of the leaf.
+extern fn arch_set_timer(ticks: int);
+
+// arch_tlbi_all() — tlbi vmalle1 + dsb sy + isb. Invalidate the entire
+//   stage-1 EL1/EL0 TLB after a TTBR0 change. (This machine uses full flushes:
+//   no ASIDs; see kernel.s.)
+extern fn arch_tlbi_all();
+
+// arch_set_vbar(addr) — msr vbar_el1 + isb. Install the EL1 exception-vector
+//   table. The table itself is built by policy (or the machine model); the
+//   leaf only points VBAR at it.
+extern fn arch_set_vbar(addr: int);
+
+// arch_pipeline_sync() — isb. Make previously-written system-register values
+//   architecturally effective at the current execution point.
+extern fn arch_pipeline_sync();
+
+// arch_data_barrier() — dsb sy. Order prior memory accesses before subsequent
+//   memory/TLB maintenance.
+extern fn arch_data_barrier();
+
+// Exception-state reads. The fault policy (classify ESR, decide
+// kill vs recover, report) is M11.4 ORE; these leaves only surface the raw
+// exception state the policy needs.
+extern fn arch_read_esr() -> int;
+extern fn arch_read_far() -> int;
+extern fn arch_read_ttbr0() -> int;
+extern fn arch_read_spsr() -> int;
+extern fn arch_mmio_read64(addr: int) -> int; // S2-LEGACY: arch leaf primitive
+extern fn arch_mmio_write64(addr: int, value: int); // S2-LEGACY: arch leaf primitive
+
+// ---------------------------------------------------------------------------
+// Execution-boundary leaf (EL1; noreturn; canonical consumer M11.4)
+// ---------------------------------------------------------------------------
+
+// arch_enter_user(sp_el0, elr, spsr, ttbr0) — does not return.
+//   The exact context-install mechanics at the heart of kernel.s
+//   _fresh_task/_restore_frame: write SP_EL0/ELR_EL1/SPSR_EL1/TTBR0_EL1,
+//   flush the TLB, then `eret` into the user task. The caller has already
+//   decided WHICH frame to install (the policy); this leaf only installs it.
+//   A caller that also needs to zero registers or wire argc/argv does that
+//   before calling, in ORE — it is not part of the mechanism.
+extern fn arch_enter_user(sp_el0: int, elr: int, spsr: int, ttbr0: int);

@@ -1,0 +1,8 @@
+// FI-REQ-027/032: 63-parameter closure weighted sum (order-sensitive).
+// Each argument must land in its own slot: sum of i*a_i with args 1..63.
+// Any permutation changes the result. Expected output: 83328 (RC=0).
+fn main() -> int {
+    var f = fn(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int, a16: int, a17: int, a18: int, a19: int, a20: int, a21: int, a22: int, a23: int, a24: int, a25: int, a26: int, a27: int, a28: int, a29: int, a30: int, a31: int, a32: int, a33: int, a34: int, a35: int, a36: int, a37: int, a38: int, a39: int, a40: int, a41: int, a42: int, a43: int, a44: int, a45: int, a46: int, a47: int, a48: int, a49: int, a50: int, a51: int, a52: int, a53: int, a54: int, a55: int, a56: int, a57: int, a58: int, a59: int, a60: int, a61: int, a62: int) -> int captures[] { return 0*a0 + 1*a1 + 2*a2 + 3*a3 + 4*a4 + 5*a5 + 6*a6 + 7*a7 + 8*a8 + 9*a9 + 10*a10 + 11*a11 + 12*a12 + 13*a13 + 14*a14 + 15*a15 + 16*a16 + 17*a17 + 18*a18 + 19*a19 + 20*a20 + 21*a21 + 22*a22 + 23*a23 + 24*a24 + 25*a25 + 26*a26 + 27*a27 + 28*a28 + 29*a29 + 30*a30 + 31*a31 + 32*a32 + 33*a33 + 34*a34 + 35*a35 + 36*a36 + 37*a37 + 38*a38 + 39*a39 + 40*a40 + 41*a41 + 42*a42 + 43*a43 + 44*a44 + 45*a45 + 46*a46 + 47*a47 + 48*a48 + 49*a49 + 50*a50 + 51*a51 + 52*a52 + 53*a53 + 54*a54 + 55*a55 + 56*a56 + 57*a57 + 58*a58 + 59*a59 + 60*a60 + 61*a61 + 62*a62; };
+    print(f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63));
+    return 0;
+}

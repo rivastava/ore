@@ -1,0 +1,6 @@
+// F-1038 negative: ambiguous greedy hex escape (\x41b is 0x41B, not
+// 0x41 + 'b'). Must fail loudly at lex, never silently truncate.
+fn main() -> int {
+    print("a\x41b");
+    return 0;
+}

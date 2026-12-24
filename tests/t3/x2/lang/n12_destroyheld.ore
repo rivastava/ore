@@ -1,0 +1,50 @@
+// X2 N12: destroy/move while a Guard is live. Destroying an owned lock
+// rejects (DestroyHeld, never forced); after release, destroy retires the
+// slot terminally and later acquisition finds Stale, never a new lock.
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var r1 = lock_new();
+    var r2 = lock_new();
+    match (r1) {
+        SyncOk(l1) => {
+            var rg = lock_try_acquire(&l1, t1);
+            match (rg) {
+                SyncOk(g) => {
+                    match (lock_destroy(l1)) {
+                        SyncOk(v) => { print(100); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    match (r2) {
+        SyncOk(l2) => {
+            var s2 = lock_slot(&l2);
+            match (lock_destroy(l2)) {
+                SyncOk(v) => { print(104); }
+                SyncErr(e) => { print(105); return 1; }
+            }
+            var fl = Lock(s2, SyncSeal(atomic_new(0)));
+            var ra2 = lock_try_acquire(&fl, t1);
+            match (ra2) {
+                SyncOk(gx) => { print(106); }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

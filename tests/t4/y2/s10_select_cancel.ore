@@ -1,0 +1,56 @@
+// Y2 select cancel: parked dual-edge select observes cancel on resume,
+// cleans up once, both edges retired (pending 0), join Cancelled.
+#include "../../../stdlib/async.ore"
+struct St {
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rca = chan_new(sid, 1);
+            match (rca) {
+                SyncOk(cha) => {
+                    var rcb = chan_new(sid, 1);
+                    match (rcb) {
+                        SyncOk(chb) => {
+                            var rr = task_spawn<St>(sid, St(0));
+                            match (rr) {
+                                SyncOk(t) => {
+                                    var idr = t.id;
+                                    var st = t.state;
+                                    print(showi(sched_poll(sid, idr)));
+                                    print(showi(async_select2(idr, 3, cha.id, 3, chb.id)));
+                                    print(async_chan_pending(idr));
+                                    print(showi(task_cancel(idr)));
+                                    print(showi(sched_poll(sid, idr)));
+                                    st.cleaned = st.cleaned + 1;
+                                    print(async_chan_pending(idr));
+                                    print(showi(task_note_done(idr, 2)));
+                                    print(st.cleaned);
+                                    var rj = task_join<St>(&t);
+                                    match (rj) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

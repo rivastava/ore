@@ -1,0 +1,9 @@
+enum Result<T, E> {
+    Ok(v: T),
+    Err(e: E),
+}
+
+fn main() -> int {
+    print(sizeof("Result<int, int>"));
+    return 0;
+}

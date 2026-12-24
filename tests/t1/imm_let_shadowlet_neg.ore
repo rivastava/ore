@@ -1,0 +1,10 @@
+// imm_let_shadowlet_neg.ore — assigning a shadowing nested let must fail.
+fn main() -> int {
+    var x = 1;
+    if (true) {
+        let x = 2;
+        x = 3;
+    }
+    print(x);
+    return 0;
+}

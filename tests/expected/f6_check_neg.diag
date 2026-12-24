@@ -1,0 +1,1 @@
+type error: mutable frame borrows must use let (use var only for static address slots)

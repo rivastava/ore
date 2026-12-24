@@ -1,0 +1,73 @@
+// Y2 §30 cancel blocked receiver: park on empty, cancel, cleanup runs once,
+// edge retired, join carries Cancelled. The receiver lives in its own scope
+// so its Cancelled outcome (a scope failure by the frozen first-failure
+// rule) cannot poison the sender's scope; a later send still works there
+// (no ghost reservation, no capacity leak).
+#include "../../../stdlib/async.ore"
+struct St {
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(sa) => {
+            var rs2 = scope_try_new();
+            match (rs2) {
+                SyncOk(sb) => {
+                    var sida = sa.id;
+                    var sidb = sb.id;
+                    var rc = chan_new(sida, 1);
+                    match (rc) {
+                        SyncOk(ch) => {
+                            var ra = task_spawn<St>(sida, St(0));
+                            var rb = task_spawn<St>(sidb, St(0));
+                            match (ra) {
+                                SyncOk(ta) => {
+                                    match (rb) {
+                                        SyncOk(tb) => {
+                                            var ida = ta.id;
+                                            var idb = tb.id;
+                                            print(showi(sched_poll(sidb, idb)));
+                                            print(showi(async_chan_recv(idb, &ch)));
+                                            print(async_chan_pending(idb));
+                                            print(showi(task_cancel(idb)));
+                                            print(showi(sched_poll(sidb, idb)));
+                                            print(async_chan_pending(idb));
+                                            print(showi(task_note_done(idb, 2)));
+                                            var jb = task_join<St>(&tb);
+                                            match (jb) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(900); return 1; }
+                                            }
+                                            print(showi(sched_poll(sida, ida)));
+                                            print(showi(async_chan_send(ida, &ch, 31)));
+                                            print(showi(async_chan_recv(ida, &ch)));
+                                            print(showi(task_note_done(ida, 0)));
+                                            var ja = task_join<St>(&ta);
+                                            match (ja) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(901); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(902); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(903); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(904); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(905); return 1; }
+            }
+        }
+        SyncErr(e) => { print(906); return 1; }
+    }
+    return 0;
+}

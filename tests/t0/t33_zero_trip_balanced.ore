@@ -1,0 +1,27 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4e-A: zero-trip loop, outer owner untouched in body. Cond-false
+// exit carries entry states; merge stays live; post-loop scope drop
+// discharges exactly once.
+fn scen() -> int {
+    var o = mk();
+    var i = 0;
+    while (i < 0) {
+        print(i);
+        i = i + 1;
+    }
+    return 7;
+}
+fn main() -> int {
+    print(scen());
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

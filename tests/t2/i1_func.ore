@@ -1,0 +1,223 @@
+// i1_func.ore — T2 I1 native file API positives (hosted + freestanding).
+// Reads its own source through the slot table with borrowed Handles; the
+// same source and path run in both environments and must produce
+// byte-identical output. Covers: open, sequential read + position
+// advance, read_at, seek (SET/CUR/END), full read, read_exact, EOF,
+// zero-length, range rejection, failed-seek position preservation, mode
+// enforcement (write on a read handle), close, handle exhaustion.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var np = 0;
+    var size = 0;
+    var ro = vfs_open("tests/t2/i1_func.ore", cap_root(2));
+    match (ro) {
+        Ok(h) => {
+            // Buffer construction: owning byte buffers (the byte
+            // abstraction), sized for the whole source and for small reads.
+            var big = bytebuf_zeroed(16384);
+            var buf = bytebuf_zeroed(64);
+
+            // 1: read 2 bytes from the start; source begins with "//".
+            var r1 = vfs_read(&h, bytebuf_as_slice(&buf), 2);
+            match (r1) {
+                Ok(n1) => {
+                    if (n1 == 2 && bytebuf_get(&buf, 0) == 47 && bytebuf_get(&buf, 1) == 47) { np = np + 1; } else { print("FAIL i1_r1"); }
+                }
+                Err(e1) => { print("FAIL i1_r1e"); }
+            }
+            // 2: position advanced by exactly 2; next 3 bytes.
+            var r2 = vfs_read(&h, bytebuf_as_slice(&buf), 3);
+            match (r2) {
+                Ok(n2) => {
+                    if (n2 == 3) { np = np + 1; } else { print("FAIL i1_r2"); }
+                }
+                Err(e2) => { print("FAIL i1_r2e"); }
+            }
+            // 3: read_at offset 4 reads 4 bytes.
+            var r3 = vfs_read_at(&h, 4, bytebuf_as_slice(&buf), 4);
+            match (r3) {
+                Ok(n3) => {
+                    if (n3 == 4) { np = np + 1; } else { print("FAIL i1_r3"); }
+                }
+                Err(e3) => { print("FAIL i1_r3e"); }
+            }
+            // 4: seek END yields the size; 5: seek SET 0 yields 0.
+            var r4 = vfs_seek(&h, 0, 2);
+            match (r4) {
+                Ok(s4) => {
+                    if (s4 > 100) { np = np + 1; size = s4; } else { print("FAIL i1_r4"); }
+                }
+                Err(e4) => { print("FAIL i1_r4e"); }
+            }
+            var r5 = vfs_seek(&h, 0, 0);
+            match (r5) {
+                Ok(p5) => {
+                    if (p5 == 0) { np = np + 1; } else { print("FAIL i1_r5"); }
+                }
+                Err(e5) => { print("FAIL i1_r5e"); }
+            }
+            // 6: full read from 0 delivers exactly size bytes.
+            var r6 = vfs_read(&h, bytebuf_as_slice(&big), size);
+            match (r6) {
+                Ok(n6) => {
+                    if (n6 == size) { np = np + 1; } else { print("FAIL i1_r6"); }
+                }
+                Err(e6) => { print("FAIL i1_r6e"); }
+            }
+            // 7: at EOF a read reports Ok(0), not an error.
+            var r7 = vfs_read(&h, bytebuf_as_slice(&buf), 4);
+            match (r7) {
+                Ok(n7) => {
+                    if (n7 == 0) { np = np + 1; } else { print("FAIL i1_r7"); }
+                }
+                Err(e7) => { print("FAIL i1_r7e"); }
+            }
+            // 8: read_exact completes a full transfer.
+            var r8 = vfs_seek(&h, 0, 0);
+            var x8 = vfs_read_exact(&h, bytebuf_as_slice(&big), size);
+            match (x8) {
+                Ok(k8) => {
+                    if (k8 == size) { np = np + 1; } else { print("FAIL i1_r8"); }
+                }
+                Err(e8) => { print("FAIL i1_r8e"); }
+            }
+            // 9: read_exact one byte past EOF reports Eof (never silent).
+            var x9 = vfs_seek(&h, 0, 0);
+            var x9r = vfs_read_exact(&h, bytebuf_as_slice(&big), size + 1);
+            match (x9r) {
+                Ok(k9) => { print("FAIL i1_r9"); }
+                Err(e9) => {
+                    match (e9) {
+                        Eof => { np = np + 1; }
+                        _ => { print("FAIL i1_r9e"); }
+                    }
+                }
+            }
+            // 10: read_at at the EOF position is Ok(0) (legal domain edge).
+            var r10 = vfs_read_at(&h, size, bytebuf_as_slice(&buf), 4);
+            match (r10) {
+                Ok(n10) => {
+                    if (n10 == 0) { np = np + 1; } else { print("FAIL i1_r10"); }
+                }
+                Err(e10) => { print("FAIL i1_r10e"); }
+            }
+            // 11: read_at straddling EOF returns the partial remainder.
+            var r11 = vfs_read_at(&h, size - 2, bytebuf_as_slice(&buf), 4);
+            match (r11) {
+                Ok(n11) => {
+                    if (n11 == 2) { np = np + 1; } else { print("FAIL i1_r11"); }
+                }
+                Err(e11) => { print("FAIL i1_r11e"); }
+            }
+            // 12: zero-length read is Ok(0) and touches no state.
+            var r12 = vfs_read(&h, bytebuf_as_slice(&buf), 0);
+            match (r12) {
+                Ok(n12) => {
+                    if (n12 == 0) { np = np + 1; } else { print("FAIL i1_r12"); }
+                }
+                Err(e12) => { print("FAIL i1_r12e"); }
+            }
+            // 13: negative length is BadRange.
+            var r13 = vfs_read(&h, bytebuf_as_slice(&buf), -1);
+            match (r13) {
+                Ok(n13) => { print("FAIL i1_r13"); }
+                Err(e13) => {
+                    match (e13) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1_r13e"); }
+                    }
+                }
+            }
+            // 14: negative buffer offset is BadRange.
+            var r14 = vfs_read_off(&h, bytebuf_as_slice(&buf), -1, 4);
+            match (r14) {
+                Ok(n14) => { print("FAIL i1_r14"); }
+                Err(e14) => {
+                    match (e14) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1_r14e"); }
+                    }
+                }
+            }
+            // 15: invalid whence is BadRange.
+            var r15 = vfs_seek(&h, 0, 3);
+            match (r15) {
+                Ok(n15) => { print("FAIL i1_r15"); }
+                Err(e15) => {
+                    match (e15) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1_r15e"); }
+                    }
+                }
+            }
+            // 16: seek past EOF is BadRange.
+            var r16 = vfs_seek(&h, size + 1, 0);
+            match (r16) {
+                Ok(n16) => { print("FAIL i1_r16"); }
+                Err(e16) => {
+                    match (e16) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1_r16e"); }
+                    }
+                }
+            }
+            // 17: a failed seek leaves the position unchanged.
+            var s17 = vfs_seek(&h, 0, 0);
+            var f17 = vfs_seek(&h, size + 1, 0);
+            var r17 = vfs_read(&h, bytebuf_as_slice(&buf), 1);
+            match (r17) {
+                Ok(n17) => {
+                    if (n17 == 1 && bytebuf_get(&buf, 0) == 47) { np = np + 1; } else { print("FAIL i1_r17"); }
+                }
+                Err(e17) => { print("FAIL i1_r17e"); }
+            }
+            // 18: write on a read-mode handle is Denied by policy.
+            var r18 = vfs_write(&h, bytebuf_as_slice(&buf), 4);
+            match (r18) {
+                Ok(n18) => { print("FAIL i1_r18"); }
+                Err(e18) => {
+                    match (e18) {
+                        Denied => { np = np + 1; }
+                        _ => { print("FAIL i1_r18e"); }
+                    }
+                }
+            }
+            // 19: close retires the resource, Ok(0).
+            var c19 = vfs_close(h);
+            match (c19) {
+                Ok(x19) => {
+                    if (x19 == 0) { np = np + 1; } else { print("FAIL i1_r19"); }
+                }
+                Err(e19) => { print("FAIL i1_r19e"); }
+            }
+        }
+        Err(e0) => { print("FAIL i1_open"); }
+    }
+    // 20: concurrent handle exhaustion is explicit (NoSlot), never a wrap
+    // or a silent alias. The handle above was closed, freeing its slot
+    // (its generation keeps stale keys rejected); 16 live opens fill the
+    // table, so the next open reports NoSlot.
+    var j = 0;
+    while (j < 16) {
+        var rj = vfs_open("tests/t2/i1_func.ore", cap_root(2));
+        match (rj) {
+            Ok(hj) => { j = j + 1; }
+            Err(ej) => { print("FAIL i1_exhalloc"); j = j + 1; }
+        }
+    }
+    var r20 = vfs_open("tests/t2/i1_func.ore", cap_root(2));
+    match (r20) {
+        Ok(h20) => { print("FAIL i1_exh"); }
+        Err(e20) => {
+            match (e20) {
+                NoSlot => { np = np + 1; }
+                _ => { print("FAIL i1_exherr"); }
+            }
+        }
+    }
+    print("I1-FUNC-OK");
+    print(np);
+    return 0;
+}

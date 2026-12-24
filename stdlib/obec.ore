@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // obec — ORE backend driver: parse a .ore file, emit AArch64 assembly.
 #include "backend.ore"
+#include "module.ore"
 extern fn ore_argc() -> int;
 extern fn ore_arg(i: int) -> str;
-extern fn ore_read_file(path: str) -> str;
+// vfs.ore arrives via module.ore (single inclusion per binary).
 
 // directory prefix (up to and including the last '/') of a path, or "" if none
 fn dir_prefix(path: str) -> str {
@@ -22,46 +23,155 @@ fn dir_prefix(path: str) -> str {
 }
 
 // Expand #include "path" lines by splicing the included file's text.
-// Recurses. Each included file is resolved relative to the including file's
-// directory (base), and its own includes resolve relative to ITS directory
-// (computed from the resolved full path). Mirrors the Rust driver.
-fn expand_includes(src: str, base: str, depth: int) -> str {
-    var out = "";
+// Recurses. The no-include path returns the original string directly; the old
+// line-at-a-time cat loop copied the accumulated source for every line.
+fn include_prefix_at(src: str, s: int, e: int) -> int {
+    if (s + 9 > e) { return 0; }
+    var needle = "#include ";
     var i = 0;
+    while (i < 9) {
+        if (code(src, s + i) != code(needle, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn has_include_line(src: str) -> int {
     var n = len(src);
     var line_start = 0;
     while (line_start < n) {
         var line_end = line_start;
         while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
-        // check for "#include \"" at line_start
+        if (include_prefix_at(src, line_start, line_end) == 1) { return 1; }
+        line_start = line_end + 1;
+    }
+    return 0;
+}
+// F1-O3: idempotent textual inclusion (mirrors obec-ir.ore). Diamond
+// includes splice each resolved file once per compilation; re-inclusion
+// splices nothing. Failed resolutions keep legacy behavior.
+static g_inc_head: ptr<TextChunk> = null;
+
+// Drop the last '/'-separated segment of p ("" if none).
+fn path_pop(p: str) -> str {
+    var last = -1;
+    var k = 0;
+    while (k < len(p)) {
+        if (code(p, k) == 47) { last = k; }
+        k = k + 1;
+    }
+    if (last < 0) { return ""; }
+    return slice(p, 0, last);
+}
+
+// Collapse "./", duplicate slashes, and resolvable "a/../" segments.
+// Distinct files never map to one key (worst case: missed dedup).
+fn path_normalize(path: str) -> str {
+    var absolute = 0;
+    if (len(path) > 0 && code(path, 0) == 47) { absolute = 1; }
+    var out = "";
+    var i = 0;
+    var n = len(path);
+    while (i <= n) {
+        var j = i;
+        while (j < n && code(path, j) != 47) { j = j + 1; }
+        var seg = slice(path, i, j);
+        if (len(seg) > 0 && strcmp(seg, ".") != 0 && strcmp(seg, "..") != 0) {
+            if (len(out) > 0) { out = cat(out, "/"); }
+            out = cat(out, seg);
+        } else if (strcmp(seg, "..") == 0 && len(seg) > 0) {
+            if (len(out) == 0) {
+                out = "..";
+            } else {
+                var tail = out;
+                var tl = len(tail);
+                var isdots = 1;
+                var q = 0;
+                while (q < tl) {
+                    if (code(tail, q) != 46 && code(tail, q) != 47) { isdots = 0; }
+                    q = q + 1;
+                }
+                if (isdots == 1) {
+                    out = cat(out, "/..");
+                } else {
+                    out = path_pop(out);
+                }
+            }
+        }
+        i = j + 1;
+    }
+    if (absolute == 1) { out = cat("/", out); }
+    return out;
+}
+
+fn inc_visited_has(key: str) -> int {
+    var cur = g_inc_head;
+    while (cur != null) {
+        if (strcmp(cur.text, key) == 0) { return 1; }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn inc_visited_add(key: str) {
+    g_inc_head = TextChunk(key, g_inc_head);
+}
+
+fn expand_includes(src: str, base: str, depth: int) -> str {
+    if (len(src) == 0 || depth >= 8 || has_include_line(src) == 0) { return src; }
+    var acc = new_text_list();
+    var n = len(src);
+    var line_start = 0;
+    while (line_start < n) {
+        var line_end = line_start;
+        while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
         var is_inc = 0;
-        if (line_start + 9 <= line_end) {
-            var s1 = slice(src, line_start, line_start + 9);
-            if (strcmp(s1, "#include ") == 0) {
-                var ci = line_start + 9;
-                if (ci < line_end && code(src, ci) == 34) {
-                    var ce = ci + 1;
-                    while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+        if (include_prefix_at(src, line_start, line_end) == 1) {
+            var ci = line_start + 9;
+            if (ci < line_end && code(src, ci) == 34) {
+                var ce = ci + 1;
+                while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+                if (ce < line_end) {
                     var path = slice(src, ci + 1, ce);
                     var full = cat(base, path);
-                    var inc = ore_read_file(full);
-                    if (depth < 8 && len(inc) > 0) {
-                        var exp = expand_includes(inc, dir_prefix(full), depth + 1);
-                        if (len(out) > 0) { out = cat(out, "\n"); }
-                        out = cat(out, exp);
-                        is_inc = 1;
+                    // The nested include base must be the directory of the
+                    // file that actually resolved. When the dir-relative
+                    // path is absent and the bare path is used, the base is
+                    // that path's directory; else a nested include inside
+                    // the resolved file would be emitted as literal text.
+                    var use = full;
+                    var inc = "";
+                    var incr = vfs_read_text(full, cap_root(2));
+                    match (incr) {
+                        Ok(s) => { inc = s; }
+                        Err(e) => {
+                            if (strcmp(base, "") != 0) {
+                                var incr2 = vfs_read_text(path, cap_root(2));
+                                match (incr2) {
+                                    Ok(s2) => { inc = s2; use = path; }
+                                    Err(e2) => {}
+                                }
+                            }
+                        }
+                    }
+                    if (len(inc) > 0) {
+                        var nkey = path_normalize(use);
+                        if (inc_visited_has(nkey) == 1) {
+                            is_inc = 1;
+                        } else {
+                            inc_visited_add(nkey);
+                            acc = text_list_add(acc, expand_includes(inc, dir_prefix(use), depth + 1));
+                            is_inc = 1;
+                        }
                     }
                 }
             }
         }
         if (is_inc == 0) {
-            var ln = slice(src, line_start, line_end);
-            if (len(out) > 0) { out = cat(out, "\n"); }
-            out = cat(out, ln);
+            acc = text_list_add(acc, slice(src, line_start, line_end));
         }
         line_start = line_end + 1;
     }
-    return out;
+    return text_list_finish(acc);
 }
 
 fn main() -> int {
@@ -71,18 +181,34 @@ fn main() -> int {
         return 1;
     }
     var path = ore_arg(1);
-    var src = ore_read_file(path);
-    var expanded = expand_includes(src, dir_prefix(path), 0);
-    var n = 65536;
-    var kinds = new Arr(n);
-    var starts = new Arr(n);
-    var ends = new Arr(n);
-    var ntoks = lex_all(expanded, kinds, starts, ends, n);
+    var src = vfs_read_text_or_die(path, cap_root(2), "obec: cannot read input");
+    // The target description must be self-consistent before any compilation.
+    if (target_validate() != 0) {
+        diag("TARGET-INVALID: target_aarch64.ore self-check failed\n");
+        return 1;
+    }
+    var modules = resolve_modules(src, path);
+    if (len(modules.err) > 0) {
+        diag("MODULE-FAIL: ");
+        diag(modules.err);
+        diag("\n");
+        return 1;
+    }
+    g_inc_head = null;
+    var expanded = expand_includes(modules.text, dir_prefix(path), 0);
+    // The source lexer is byte-bounded: one token cannot consume fewer than
+    // one source byte, so this scales with the expanded input and has no
+    // hidden fixed-size rejection point.
+    var n = len(expanded) + 2;
+    var kinds = fresh_int_slice(n);
+    var starts = fresh_int_slice(n);
+    var ends = fresh_int_slice(n);
+    var ntoks = lex_all(expanded, kinds, starts, ends);
     if (ntoks < 0) {
         diag("LEX FAILED\n");
         return 1;
     }
-    var p = Parser(expanded, kinds, starts, ends, ntoks, 0, 0);
+    var p = Parser(expanded, kinds, starts, ends, ntoks, 0, 0, 0);
     var prog = parse_program(p);
     // FZ-FRONT-016: parse errors must fail the build (diagnostics already
     // went to stderr); never emit asm from a program that did not parse.
@@ -90,7 +216,16 @@ fn main() -> int {
         diag("PARSE FAILED\n");
         return 1;
     }
-    var asm = emit_program(prog.fns, prog.structs, prog.enums);
+    // The direct backend is still a compiler frontend: reject programs that
+    // violate ORE's semantic contract before emitting assembly. Keeping this
+    // check here prevents the backend consumer from becoming a permissive
+    // second authority for match exhaustiveness, visibility, and types.
+    var type_ok = check_prog(expanded, prog, 0);
+    if (type_ok != 0) {
+        diag("TYPE CHECK FAILED\n");
+        return 1;
+    }
+    var asm = emit_program(prog.fns, prog.structs, prog.enums, prog.statics);
     print(asm);
     return 0;
 }

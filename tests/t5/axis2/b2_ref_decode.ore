@@ -1,0 +1,32 @@
+// b2_ref_decode: gate-generated reference frames (stored + fixed) :
+// ORE decodes -> byte-identical to the gate-generated raw files.
+// Frame/read paths are production; the reference never enters them.
+#include "../../../stdlib/store.ore"
+#include "codec.ore"
+#include "filehelp.ore"
+fn check_pair(frame: str, raw: str) -> int {
+    var fb = bytebuf_new();
+    if (fh_read_all(frame, &mut fb) != 0) { print(910); return 1; }
+    var rb = bytebuf_new();
+    if (fh_read_all(raw, &mut rb) != 0) { print(911); return 1; }
+    var n = bytebuf_len(&rb);
+    var dec = bytebuf_new();
+    var rc = gz_decode_all(bytebuf_as_slice(&fb), bytebuf_len(&fb), 300000, &mut dec);
+    if (rc != 1) { print(912); return 1; }
+    if (bytebuf_len(&dec) != n) { print(913); return 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (bytebuf_get(&dec, i) != bytebuf_get(&rb, i)) { bad = 1; }
+        i = i + 1;
+    }
+    print(bad);
+    print(n);
+    return 0;
+}
+fn main() -> int {
+    check_pair("build/t5/b2_stored.gz", "build/t5/b2_raw.bin");
+    check_pair("build/t5/b2_fixed.gz", "build/t5/b2_raw.bin");
+    check_pair("build/t5/b2_empty.gz", "build/t5/b2_empty.bin");
+    return 0;
+}

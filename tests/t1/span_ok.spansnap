@@ -1,0 +1,5 @@
+fn add2 tests/t1/span_ok.ore:4:1
+  insts known=2 unknown=0
+fn main tests/t1/span_ok.ore:7:1
+  insts known=9 unknown=0
+

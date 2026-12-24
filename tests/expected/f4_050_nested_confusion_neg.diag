@@ -1,0 +1,1 @@
+type error: generic argument 0 of 'take_opt' has type generic nominal, expected generic nominal

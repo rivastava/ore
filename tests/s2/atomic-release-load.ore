@@ -1,0 +1,7 @@
+// atomic Release load - negative: Release not allowed for load
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    let v = atomic_load(a, Release);
+    print(v);
+    return 0;
+}

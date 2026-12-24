@@ -1,0 +1,11 @@
+fn make() -> closure() -> int {
+    var value = 9;
+    return fn() -> int captures[&value] {
+        return value;
+    };
+}
+
+fn main() -> int {
+    var f = make();
+    return f();
+}

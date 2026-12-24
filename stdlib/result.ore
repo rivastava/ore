@@ -1,0 +1,15 @@
+// result.ore — canonical generic Result owner (SR5).
+//
+// ONE declaration for the whole program: enum Result<T, E> { Ok, Err }.
+// string.ore, vfs.ore, and every other Result consumer include this file
+// instead of declaring their own copy. Diamond inclusion is handled by
+// the general idempotent include mechanism (each resolved file expands
+// once per compilation), so co-inclusion converges on this single
+// declaration without any token-identity comparison.
+//
+// This file includes nothing and declares nothing else: it is the leaf
+// owner every Result user shares.
+enum Result<T, E> {
+    Ok(v: T),
+    Err(e: E)
+}

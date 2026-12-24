@@ -1,0 +1,128 @@
+// r3_drop.ore — T1 R3 final-owner destruction proof (QEMU-only).
+// Explicit destroy is neither needed nor special: scope exit of the final
+// owner reclaims through the Drop hook exactly once (double-free aborts
+// loud, leaks show as residuals, so balance IS exactly-once evidence).
+// Each item runs in a callee scope so its end is observable mid-test.
+// Each block ends with pass = pass + 1; exact count pinned by t1_r3_gate.
+#include "../../stdlib/vec.ore"
+extern fn heap_live_bytes() -> int;
+
+// Item 5 shape: callee returns a Vec; nothing freed before caller owns it.
+fn mk5() -> Vec<int> {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 10);
+    vec_push_int(&mut v, 20);
+    vec_push_int(&mut v, 30);
+    vec_push_int(&mut v, 40);
+    vec_push_int(&mut v, 50);
+    return v;
+}
+
+// Item 2 shape: move A->B through a return; source scope exit frees
+// nothing, the value survives whole.
+fn mk2() -> Vec<int> {
+    var a = mk5();
+    var b = a;
+    return b;
+}
+
+// Item 3 shape: nested owning Vec through a return.
+fn mkn() -> Vec<Vec<int>> {
+    var nv = vec_new_vvec();
+    var k = 0;
+    while (k < 3) {
+        var inner = vec_new_int();
+        vec_push_int(&mut inner, k);
+        vec_push_int(&mut inner, k + 10);
+        vec_push_vvec(&mut nv, inner);
+        k = k + 1;
+    }
+    return nv;
+}
+
+fn fresh_shell() -> int {
+    var l0 = heap_live_bytes();
+    var t = vec_new_int();
+    var d = heap_live_bytes() - l0;
+    return d;
+}
+
+// Item 1: create, push, move, NO explicit destroy; scope end reclaims all.
+fn d1use() -> int {
+    var v = mk5();
+    if (vec_get_int(&v, 4) != 50) { print("FAIL d1val"); return 1; }
+    var w = v;
+    if (vec_get_int(&w, 0) != 10) { print("FAIL d1move"); return 1; }
+    return 0;
+}
+
+// Item 2: moved-through-return value intact in destination scope.
+fn d2use() -> int {
+    var m = mk2();
+    if (vec_get_int(&m, 2) != 30) { print("FAIL d2val"); return 1; }
+    return 0;
+}
+
+// Item 3: nested owning Vec intact; scope end destroys inners + backing.
+fn d3use() -> int {
+    var n = mkn();
+    if (n.len != 3) { print("FAIL d3len"); return 1; }
+    if (checked_read(n.buf, n.cap, 1) != 2) { print("FAIL d3inner"); return 1; }
+    return 0;
+}
+
+// Item 5: return transfer intact (values prove no early free).
+fn d5use() -> int {
+    var t = mk5();
+    if (vec_get_int(&t, 1) != 20) { print("FAIL d5"); return 1; }
+    if (vec_get_int(&t, 3) != 40) { print("FAIL d5b"); return 1; }
+    return 0;
+}
+
+// Item 4: reassignment destroys the old destination once before
+// replacement: live equals one fresh shell (f), then scope end frees.
+fn d4use(base: int, f: int) -> int {
+    var r = mk5();
+    r = vec_new_int();
+    if (heap_live_bytes() - base != f) { print("FAIL d4"); return 1; }
+    return 0;
+}
+
+// Item 6: ByteBuf with no explicit destroy reclaims at scope end.
+fn d6use() -> int {
+    var bb = bytebuf_new();
+    bytebuf_push(&mut bb, 65);
+    bytebuf_push(&mut bb, 66);
+    if (bytebuf_get(&bb, 1) != 66) { print("FAIL d6"); return 1; }
+    return 0;
+}
+
+fn main() -> int {
+    var pass = 0;
+    var l0 = heap_live_bytes();
+    if (d1use() != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL d1live"); return 1; }
+    pass = pass + 1;
+    if (d2use() != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL d2live"); return 1; }
+    pass = pass + 1;
+    if (d3use() != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL d3live"); return 1; }
+    pass = pass + 1;
+    // Item 4: reassignment destroys the old destination once before
+    // replacement: live equals one fresh shell (f), then scope end frees.
+    var f = fresh_shell();
+    if (d4use(l0, f) != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL d4live"); return 1; }
+    pass = pass + 1;
+    if (d5use() != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL d5live"); return 1; }
+    pass = pass + 1;
+    if (d6use() != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL d6live"); return 1; }
+    pass = pass + 1;
+    if (pass != 6) { print("FAIL count"); return 1; }
+    print("R3-DROP-OK passes=");
+    print(pass);
+    return 0;
+}

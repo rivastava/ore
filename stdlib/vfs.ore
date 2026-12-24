@@ -1,0 +1,540 @@
+// vfs.ore — canonical ORE-facing resource/file policy (T0 R6; T2 I1).
+//
+// ONE policy, two mechanisms. This file is policy: types, the slot table,
+// error mapping, range rules, partial-transfer rules, lifetime rules. It is
+// shared verbatim by hosted and freestanding binaries. Mechanism differs
+// ONLY at the vfs_*_raw leaves, vfs_buf_alloc, and auth_root:
+//   freestanding: the leaves are defined in rt.ore over SVC 16/19/20/21
+//     (offset read included); create/write deny with the frozen READONLY
+//     wire code because the boot ramdisk is served under a read-only
+//     storage authority; auth_root is SVC 23.
+//   hosted: the raw policy and auth_root come from the ORE library
+//     vfs_host_policy.ore linked with mechanical POSIX ABI leaves. The
+//     historical vfs_host.s remains an independent comparator.
+//
+// Raw wire codes (frozen; both mechanisms speak exactly these):
+//   -1 IO        mechanism failure                 -> FileError::Io
+//   -2 NOTFOUND  missing file                      -> FileError::NotFound
+//   -5 DENIED    authority/validation failure      -> FileError::Denied
+//   -6 READONLY  no writable medium/authority      -> FileError::ReadOnly
+// Out-of-domain seek targets and negative/wrapping ranges are rejected by
+// the mechanism's range rules and reported as BadRange for a validated
+// handle; raw -1 from a validated handle is reported as Io.
+//
+// T2 I1 surface: open (read mode), create (write mode, create-or-truncate),
+// read (partial; Ok(0) is EOF), read_exact (exact completion, Err(Eof) on
+// premature end), write (partial), seek, read_at, close (consuming).
+// Handles are move-only; operations borrow the Handle and close consumes
+// it, so use-after-close is a compile-time error. Slots are reused with a
+// per-allocation generation bump (see the slot table below), so sequential
+// opens are unbounded while at most 16 handles may be live at once;
+// exhaustion reports NoSlot explicitly. Handles have no implicit scope-exit
+// close: close explicitly, or the resource is reclaimed by the task-death
+// owner (R1).
+//
+// Deliberately OUT (T1 owns bytes/text layers, I2 owns time): metadata,
+// directories, memory mapping. Durability primitives (sync/truncate) are
+// IN since I3: they are the persistence boundary the I3 storage engine
+// stands on.
+//
+// Payload bytes are byte ranges: every data operation takes a Slice<u8>
+// whose length is the range length, validates the requested window
+// [off, off+n) against it, and transfers through the mechanism's
+// pointer+length ABI. No payload is NUL-terminated, no operation scans for
+// a NUL, and no byte value is special. Text is a separate boundary: see
+// stdlib/textio.ore, the only place file bytes become a str. whence
+// follows SEEK_SET=0/SEEK_CUR=1/SEEK_END=2.
+//
+// No arch includes here beyond the canonical Result owner: vfs.ore needs
+// no arch decls (its leaves are its own externs; Cap is builtin), and
+// every includer (rt/module/assembler/image) already brings its own
+// include set. Result comes from stdlib/result.ore (SR5 single owner),
+// shared verbatim by hosted and freestanding binaries.
+#include "result.ore"
+
+enum FileError {
+    NotFound,
+    Denied,
+    Stale,
+    Io,
+    NoSlot,
+    BadRange,
+    Eof,
+    ReadOnly,
+    NotText
+}
+
+// A live Handle names a slot in the table below, never a kernel/host object
+// directly. Handle is move-only by name (front is_handle_struct_ty), so
+// copying is rejected and use-after-close is a compile-time error via
+// linearity. The slot generation is bumped on every allocation (see below),
+// so a stale Handle fails closed and can never alias another file.
+struct Handle {
+    slot: int
+}
+
+// Slot table: 16 slots x {state, raw}, where state packs
+// (generation << 2) | mode with mode 0 free, 1 live-read, 2 live-write.
+// Slots ARE reused (T2 owns the handle allocator, as the T0 comment
+// anticipated): every allocation bumps the slot generation, and a Handle
+// key packs (generation << 4) | slot. A stale key fails on either a free
+// slot or a generation mismatch, so a closed Handle can never alias the
+// slot's next occupant (ABA is rejected) while sequential opens are
+// unbounded; at most 16 handles may be live at once. Authority enters
+// once, at open/create, as the presented token/id; afterwards the slot
+// identity plus (on freestanding) the kernel FD row's backing authority
+// is the validation chain. Freestanding raw ids are kernel FD handles
+// (monotonic, never reused); hosted raw ids are host fds (recycled —
+// the slot generation is what makes a recycled fd behind a stale Handle
+// unreachable).
+static vfs_live0: int = 0;
+static vfs_live1: int = 0;
+static vfs_live2: int = 0;
+static vfs_live3: int = 0;
+static vfs_live4: int = 0;
+static vfs_live5: int = 0;
+static vfs_live6: int = 0;
+static vfs_live7: int = 0;
+static vfs_live8: int = 0;
+static vfs_live9: int = 0;
+static vfs_live10: int = 0;
+static vfs_live11: int = 0;
+static vfs_live12: int = 0;
+static vfs_live13: int = 0;
+static vfs_live14: int = 0;
+static vfs_live15: int = 0;
+static vfs_raw0: int = 0;
+static vfs_raw1: int = 0;
+static vfs_raw2: int = 0;
+static vfs_raw3: int = 0;
+static vfs_raw4: int = 0;
+static vfs_raw5: int = 0;
+static vfs_raw6: int = 0;
+static vfs_raw7: int = 0;
+static vfs_raw8: int = 0;
+static vfs_raw9: int = 0;
+static vfs_raw10: int = 0;
+static vfs_raw11: int = 0;
+static vfs_raw12: int = 0;
+static vfs_raw13: int = 0;
+static vfs_raw14: int = 0;
+static vfs_raw15: int = 0;
+
+fn vfs_live_get(s: int) -> int {
+    if (s == 0) { return vfs_live0; }
+    if (s == 1) { return vfs_live1; }
+    if (s == 2) { return vfs_live2; }
+    if (s == 3) { return vfs_live3; }
+    if (s == 4) { return vfs_live4; }
+    if (s == 5) { return vfs_live5; }
+    if (s == 6) { return vfs_live6; }
+    if (s == 7) { return vfs_live7; }
+    if (s == 8) { return vfs_live8; }
+    if (s == 9) { return vfs_live9; }
+    if (s == 10) { return vfs_live10; }
+    if (s == 11) { return vfs_live11; }
+    if (s == 12) { return vfs_live12; }
+    if (s == 13) { return vfs_live13; }
+    if (s == 14) { return vfs_live14; }
+    if (s == 15) { return vfs_live15; }
+    return 0;
+}
+fn vfs_live_set(s: int, v: int) {
+    if (s == 0) { vfs_live0 = v; return; }
+    if (s == 1) { vfs_live1 = v; return; }
+    if (s == 2) { vfs_live2 = v; return; }
+    if (s == 3) { vfs_live3 = v; return; }
+    if (s == 4) { vfs_live4 = v; return; }
+    if (s == 5) { vfs_live5 = v; return; }
+    if (s == 6) { vfs_live6 = v; return; }
+    if (s == 7) { vfs_live7 = v; return; }
+    if (s == 8) { vfs_live8 = v; return; }
+    if (s == 9) { vfs_live9 = v; return; }
+    if (s == 10) { vfs_live10 = v; return; }
+    if (s == 11) { vfs_live11 = v; return; }
+    if (s == 12) { vfs_live12 = v; return; }
+    if (s == 13) { vfs_live13 = v; return; }
+    if (s == 14) { vfs_live14 = v; return; }
+    if (s == 15) { vfs_live15 = v; return; }
+}
+fn vfs_raw_get(s: int) -> int {
+    if (s == 0) { return vfs_raw0; }
+    if (s == 1) { return vfs_raw1; }
+    if (s == 2) { return vfs_raw2; }
+    if (s == 3) { return vfs_raw3; }
+    if (s == 4) { return vfs_raw4; }
+    if (s == 5) { return vfs_raw5; }
+    if (s == 6) { return vfs_raw6; }
+    if (s == 7) { return vfs_raw7; }
+    if (s == 8) { return vfs_raw8; }
+    if (s == 9) { return vfs_raw9; }
+    if (s == 10) { return vfs_raw10; }
+    if (s == 11) { return vfs_raw11; }
+    if (s == 12) { return vfs_raw12; }
+    if (s == 13) { return vfs_raw13; }
+    if (s == 14) { return vfs_raw14; }
+    if (s == 15) { return vfs_raw15; }
+    return 0;
+}
+fn vfs_raw_set(s: int, v: int) {
+    if (s == 0) { vfs_raw0 = v; return; }
+    if (s == 1) { vfs_raw1 = v; return; }
+    if (s == 2) { vfs_raw2 = v; return; }
+    if (s == 3) { vfs_raw3 = v; return; }
+    if (s == 4) { vfs_raw4 = v; return; }
+    if (s == 5) { vfs_raw5 = v; return; }
+    if (s == 6) { vfs_raw6 = v; return; }
+    if (s == 7) { vfs_raw7 = v; return; }
+    if (s == 8) { vfs_raw8 = v; return; }
+    if (s == 9) { vfs_raw9 = v; return; }
+    if (s == 10) { vfs_raw10 = v; return; }
+    if (s == 11) { vfs_raw11 = v; return; }
+    if (s == 12) { vfs_raw12 = v; return; }
+    if (s == 13) { vfs_raw13 = v; return; }
+    if (s == 14) { vfs_raw14 = v; return; }
+    if (s == 15) { vfs_raw15 = v; return; }
+}
+// Project a Handle's slot word. Handles are opaque to ORE (SOV-015:
+// fields unreadable even owned), so the word crosses here; every policy
+// check stays in ORE below. Implemented as one load in arch_aarch64.s
+// (freestanding/tasks) and the host shim (hosted). Operations borrow the
+// Handle; close consumes it.
+extern fn handle_slot(h: &Handle) -> int;
+// The Handle key packs (generation << 4) | slot; the slot state packs
+// (generation << 2) | mode. Resolve a key to its live slot, or -1: a free
+// slot, a generation mismatch (stale/ABA), or an out-of-range slot fails
+// closed.
+fn vfs_slot_of(key: int) -> int {
+    var s = key & 15;
+    var st = vfs_live_get(s);
+    if ((st & 3) == 0) { return -1; }
+    if ((st >> 2) != (key >> 4)) { return -1; }
+    return s;
+}
+fn vfs_slot_mode(s: int) -> int {
+    return vfs_live_get(s) & 3;
+}
+// Allocate a live slot in the requested mode and return its fresh key, or
+// -1 when 16 handles are already live. Generations advance on every
+// allocation; freeing keeps the generation so stale keys stay rejected.
+fn vfs_slot_alloc(mode: int) -> int {
+    var s = 0;
+    while (s < 16) {
+        var st = vfs_live_get(s);
+        if ((st & 3) == 0) {
+            var g = (st >> 2) + 1;
+            vfs_live_set(s, (g << 2) + mode);
+            return (g << 4) | s;
+        }
+        s = s + 1;
+    }
+    return -1;
+}
+fn vfs_slot_free(s: int) {
+    var st = vfs_live_get(s);
+    vfs_live_set(s, st - (st & 3));
+}
+
+// Mechanism leaves. Freestanding definitions live in rt.ore (SVC
+// 16/19/20/21 over the presented authority id, plus the read-only
+// create/write denials); hosted definitions live in the host shim over
+// POSIX with the same contract (unknown root token rejected, missing
+// reported, counts honest, wire codes identical).
+extern fn vfs_open_raw(path: str, auth: int) -> int;
+extern fn vfs_read_raw(h: int, buf: Slice<u8>, n: int) -> int;
+extern fn vfs_seek_raw(h: int, off: int, whence: int) -> int;
+extern fn vfs_close_raw(h: int) -> int;
+// Offset read: the mechanism applies buf+off before transferring, so
+// exact-completion loops write successive chunks into one buffer.
+extern fn vfs_read_off_raw(h: int, buf: Slice<u8>, off: int, n: int) -> int;
+extern fn vfs_create_raw(path: str, auth: int) -> int;
+extern fn vfs_write_raw(h: int, buf: Slice<u8>, n: int) -> int;
+// Offset write (I3): the mechanism applies buf+off before transferring,
+// so exact-completion loops persist successive chunks from one binary
+// page image (slice() cannot express subranges of NUL-containing pages).
+extern fn vfs_write_off_raw(h: int, buf: Slice<u8>, off: int, n: int) -> int;
+// I3 durability leaves. Hosted definitions live in the host shim over
+// fsync/ftruncate with the same contract; freestanding definitions live in
+// rt.ore and deny with the frozen READONLY wire code (no writable or
+// persistent medium under the read-only boot ramdisk — an explicit
+// environment fact, never a hidden fallback).
+extern fn vfs_sync_raw(h: int) -> int;
+extern fn vfs_truncate_raw(h: int, len: int) -> int;
+// I3 append/overwrite open (no create, no truncate). Hosted definition in
+// the shim over open(2) O_WRONLY; freestanding denies READONLY (no writable
+// medium). A missing file is NotFound — the caller creates explicitly.
+extern fn vfs_open_write_raw(path: str, auth: int) -> int;
+// Diagnostic sink (fd-less). Freestanding definition loops putchar to the
+// UART in rt.ore; hosted definition writes fd 2 in the host shim. Tool
+// diagnostics use this; file I/O uses VFS.
+extern fn write_bytes(s: str, n: int) -> int;
+// Fatal exit. Freestanding definition in rt.ore (SVC2, shared R1
+// abort-container owner); hosted resolves to libSystem. Returns int (never
+// observed: neither world returns) so the call never disturbs match-arm
+// return flow. Unreached code after exit still needs a return for type flow.
+extern fn exit(code: int) -> int;
+// Observe a Cap's wire id as an int (single word copy, no consumption
+// beyond the by-value parameter itself). Extraction is not manufacture:
+// the int cannot become a Cap (forge wall) or a live Handle (slot table
+// generation check), and every kernel use re-validates holder, liveness,
+// kind, rights, and range. Implemented as a two-instruction leaf in
+// arch_aarch64.s (freestanding/tasks) and the host shim (hosted) so no
+// compiler special-casing — and no self-host bootstrap cycle — is needed.
+extern fn cap_id(c: Cap) -> int;
+// Canonical open: the caller names storage authority explicitly, by value
+// (callers pass a fresh root per call; linear flow, no ambient authority).
+// The leaf validates it (kernel: live+holder+kind+rights+exact root;
+// hosted: known root token). Slot availability is checked first so
+// exhaustion reports NoSlot explicitly instead of a mechanism failure.
+fn vfs_open(path: str, cap: Cap) -> Result<Handle, FileError> {
+    var auth = cap_id(cap);
+    // A null/model token (id 0) names no authority: reject explicitly in
+    // ORE rather than letting the kernel's auto-backing path substitute
+    // the caller's own root (a fake token must never flow into a
+    // privileged operation, R5 §2 Case B).
+    if (auth == 0) { return Err(Denied); }
+    var key = vfs_slot_alloc(1);
+    if (key < 0) { return Err(NoSlot); }
+    var s = key & 15;
+    var raw = vfs_open_raw(path, auth);
+    if (raw == -2) { vfs_slot_free(s); return Err(NotFound); }
+    if (raw == -5) { vfs_slot_free(s); return Err(Denied); }
+    if (raw < 0) { vfs_slot_free(s); return Err(Io); }
+    vfs_raw_set(s, raw);
+    return Ok(Handle(key));
+}
+// create: create-or-truncate in write mode. The freestanding medium has a
+// read-only storage authority, so create reports Err(ReadOnly) there — an
+// explicit environment fact, never a hidden fallback. Hosted create is
+// real; authority, permission, range, and partial-transfer rules are the
+// same policy on both mechanisms.
+fn vfs_create(path: str, cap: Cap) -> Result<Handle, FileError> {
+    var auth = cap_id(cap);
+    if (auth == 0) { return Err(Denied); }
+    var key = vfs_slot_alloc(2);
+    if (key < 0) { return Err(NoSlot); }
+    var s = key & 15;
+    var raw = vfs_create_raw(path, auth);
+    if (raw == -2) { vfs_slot_free(s); return Err(NotFound); }
+    if (raw == -6) { vfs_slot_free(s); return Err(ReadOnly); }
+    if (raw == -5) { vfs_slot_free(s); return Err(Denied); }
+    if (raw < 0) { vfs_slot_free(s); return Err(Io); }
+    vfs_raw_set(s, raw);
+    return Ok(Handle(key));
+}
+// Payload bytes are explicit ranges (Slice<u8>; length = slice_len) and
+// every operation validates the whole requested window [off, off+n) against
+// the range BEFORE the mechanism runs: an out-of-range window is BadRange
+// and no byte outside the caller's range is ever touched. Nothing is
+// NUL-terminated, nothing is scanned, and no byte value is special: NUL,
+// 0xff, and invalid UTF-8 bytes are ordinary payload bytes.
+
+// Borrowed read into buf[off..off+n): Ok(0..n) with Ok(0) = EOF; a short
+// transfer is a real result, never an error and never silently completed.
+// Negative lengths and negative buffer offsets are BadRange.
+fn vfs_read_off(h: &Handle, buf: Slice<u8>, off: int, n: int) -> Result<int, FileError> {
+    if (off < 0 || n < 0) { return Err(BadRange); }
+    if (off > slice_len(buf)) { return Err(BadRange); }
+    if (n > slice_len(buf) - off) { return Err(BadRange); }
+    var s = vfs_slot_of(handle_slot(h));
+    if (s < 0) { return Err(Stale); }
+    if (vfs_slot_mode(s) != 1) { return Err(Denied); }
+    if (n == 0) { return Ok(0); }
+    var r = vfs_read_off_raw(vfs_raw_get(s), buf, off, n);
+    if (r < 0) { return Err(Io); }
+    return Ok(r);
+}
+fn vfs_read(h: &Handle, buf: Slice<u8>, n: int) -> Result<int, FileError> {
+    return vfs_read_off(h, buf, 0, n);
+}
+// Exact completion: loops over short transfers into one byte range. Ok(n)
+// only when exactly n bytes transferred; Err(Eof) if the source ends first
+// (the partial bytes stay in the range and the position advanced by them);
+// Err(Io) on mechanism failure.
+fn vfs_read_exact(h: &Handle, buf: Slice<u8>, n: int) -> Result<int, FileError> {
+    if (n < 0) { return Err(BadRange); }
+    if (n > slice_len(buf)) { return Err(BadRange); }
+    var got = 0;
+    while (got < n) {
+        var r = vfs_read_off(h, buf, got, n - got);
+        match (r) {
+            Ok(k) => {
+                if (k == 0) { return Err(Eof); }
+                got = got + k;
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+    return Ok(got);
+}
+// Public seek policy is independent of the transport. In particular, POSIX
+// permits positioning beyond EOF; a typed ORE handle never does. Bound the
+// signed delta before adding it. Raw seek remains ABI-compatible with
+// pre-existing materialized bootstrap images and the freestanding SVC.
+fn vfs_seek_target(cur:int,end:int,delta:int,whence:int)->int {
+    if(cur<0 || end<0 || whence<0 || whence>2){return -1;}
+    var base=0;
+    if(whence==1){base=cur;}else if(whence==2){base=end;}
+    if(delta < 0-base || delta>end-base){return -1;}
+    return base+delta;
+}
+fn vfs_seek_checked(raw:int,delta:int,whence:int)->int {
+    if(whence<0 || whence>2){return -1;}
+    // Queries whose answers are provided by the mechanism can avoid a
+    // second seek. SEEK_SET to zero is always inside [0, size].
+    if(delta==0 && (whence==0 || whence==2)){return vfs_seek_raw(raw,0,whence);}
+    var cur=vfs_seek_raw(raw,0,1);if(cur<0){return -1;}
+    var end=vfs_seek_raw(raw,0,2);
+    if(end<0){var recovered=vfs_seek_raw(raw,cur,0);return -1;}
+    var dest=vfs_seek_target(cur,end,delta,whence);
+    if(dest>=0){
+        if(dest==end){return end;}
+        var result=vfs_seek_raw(raw,dest,0);if(result==dest){return result;}
+    }
+    var restored=vfs_seek_raw(raw,cur,0);
+    return -1;
+}
+fn vfs_transfer_quantum(n:int)->int {if(n>4096){return 4096;}return n;}
+// Positional read (seek+read; not atomic, single-task flow in I1).
+fn vfs_read_at(h: &Handle, off: int, buf: Slice<u8>, n: int) -> Result<int, FileError> {
+    if (off < 0 || n < 0) { return Err(BadRange); }
+    if (n > slice_len(buf)) { return Err(BadRange); }
+    var s = vfs_slot_of(handle_slot(h));
+    if (s < 0) { return Err(Stale); }
+    if (vfs_slot_mode(s) != 1) { return Err(Denied); }
+    var p = vfs_seek_checked(vfs_raw_get(s), off, 0);
+    if (p < 0) { return Err(BadRange); }
+    var r = vfs_read_raw(vfs_raw_get(s), buf, n);
+    if (r < 0) { return Err(Io); }
+    return Ok(r);
+}
+// Borrowed offset write: the write-side mirror of vfs_read_off. Same
+// validation (negative offset/length is BadRange, an out-of-range window is
+// BadRange, stale is Stale, read-mode is Denied); Ok(0..n) reports the
+// actual transferred count.
+fn vfs_write_off(h: &Handle, buf: Slice<u8>, off: int, n: int) -> Result<int, FileError> {
+    if (off < 0 || n < 0) { return Err(BadRange); }
+    if (off > slice_len(buf)) { return Err(BadRange); }
+    if (n > slice_len(buf) - off) { return Err(BadRange); }
+    var s = vfs_slot_of(handle_slot(h));
+    if (s < 0) { return Err(Stale); }
+    if (vfs_slot_mode(s) != 2) { return Err(Denied); }
+    if (n == 0) { return Ok(0); }
+    var requested=vfs_transfer_quantum(n);
+    var r = vfs_write_off_raw(vfs_raw_get(s), buf, off, requested);
+    if (r == -6) { return Err(ReadOnly); }
+    if (r < 0 || r > requested) { return Err(Io); }
+    return Ok(r);
+}
+// Borrowed write: Ok(0..n) reports the actual transferred count; the
+// mechanism may short-write, and callers complete transfers explicitly.
+// Requires a write-mode handle (create); writing a read handle is Denied
+// by policy on both mechanisms.
+fn vfs_write(h: &Handle, buf: Slice<u8>, n: int) -> Result<int, FileError> {
+    return vfs_write_off(h, buf, 0, n);
+}
+// open_write: write-mode open without create or truncate (I3 WAL append
+// and home-page overwrite path). Same authority/slot/exhaustion rules as
+// open; a missing file is NotFound (create explicitly first); the
+// freestanding read-only medium denies with ReadOnly.
+fn vfs_open_write(path: str, cap: Cap) -> Result<Handle, FileError> {
+    var auth = cap_id(cap);
+    if (auth == 0) { return Err(Denied); }
+    var key = vfs_slot_alloc(2);
+    if (key < 0) { return Err(NoSlot); }
+    var s = key & 15;
+    var raw = vfs_open_write_raw(path, auth);
+    if (raw == -2) { vfs_slot_free(s); return Err(NotFound); }
+    if (raw == -6) { vfs_slot_free(s); return Err(ReadOnly); }
+    if (raw == -5) { vfs_slot_free(s); return Err(Denied); }
+    if (raw < 0) { vfs_slot_free(s); return Err(Io); }
+    vfs_raw_set(s, raw);
+    return Ok(Handle(key));
+}
+// Durable sync (I3 persistence boundary): push the handle's file toward
+// stable storage (hosted: real fsync). Any live handle may sync — syncing
+// changes nothing, it only orders — so there is no mode check; a stale
+// handle is Stale. A mechanism failure is Io, never success: commit
+// acknowledgement in the storage engine is downstream of this Ok.
+fn vfs_sync(h: &Handle) -> Result<int, FileError> {
+    var s = vfs_slot_of(handle_slot(h));
+    if (s < 0) { return Err(Stale); }
+    var r = vfs_sync_raw(vfs_raw_get(s));
+    if (r == -6) { return Err(ReadOnly); }
+    if (r < 0) { return Err(Io); }
+    return Ok(r);
+}
+// Truncate (I3 journal retirement): set the file size to len. Truncation
+// changes bytes, so it requires a write-mode handle (Denied otherwise,
+// same as write); a negative length is BadRange and the file is untouched.
+fn vfs_truncate(h: &Handle, len: int) -> Result<int, FileError> {
+    if (len < 0) { return Err(BadRange); }
+    var s = vfs_slot_of(handle_slot(h));
+    if (s < 0) { return Err(Stale); }
+    if (vfs_slot_mode(s) != 2) { return Err(Denied); }
+    var r = vfs_truncate_raw(vfs_raw_get(s), len);
+    if (r == -6) { return Err(ReadOnly); }
+    if (r < 0) { return Err(Io); }
+    return Ok(r);
+}
+// Explicit seek contract: whence 0/1/2 (else BadRange); the target must be
+// within [0, size] (the EOF position is legal); target < 0 or > size,
+// including any arithmetic wrap, is BadRange and the position is unchanged
+// (mechanism guarantee). Only successful operations advance state.
+fn vfs_seek(h: &Handle, off: int, whence: int) -> Result<int, FileError> {
+    if (whence < 0 || whence > 2) { return Err(BadRange); }
+    var s = vfs_slot_of(handle_slot(h));
+    if (s < 0) { return Err(Stale); }
+    var p = vfs_seek_checked(vfs_raw_get(s), off, whence);
+    if (p < 0) { return Err(BadRange); }
+    return Ok(p);
+}
+// Internal: file size measured by END, leaving the position at 0.
+fn vfs_file_size(h: &Handle) -> Result<int, FileError> {
+    var e = vfs_seek(h, 0, 2);
+    match (e) {
+        Ok(sz) => { return vfs_rewind(h, sz); }
+        Err(er) => { return vfs_err_int(er); }
+    }
+    return vfs_err_int(Io);
+}
+fn vfs_rewind(h: &Handle, sz: int) -> Result<int, FileError> {
+    var r = vfs_seek(h, 0, 0);
+    match (r) {
+        Ok(p) => { return vfs_ok_int(sz); }
+        Err(er) => { return vfs_err_int(er); }
+    }
+    return vfs_err_int(Io);
+}
+// Explicit close consumes the Handle exactly once (linearity rejects a
+// second close at compile time). The slot is freed (mode -> 0) with its
+// generation retained, so the closed Handle stays rejected while the slot
+// serves later opens under a new generation; the slot is retired before the
+// mechanism close, and a mechanism close failure reports Err(Io) while the
+// resource falls to the task-death owner (R1). There is no implicit
+// scope-exit close: unused handles are reclaimed at task death.
+// Split so the slot projection helper (a borrow of an owned Handle)
+// returns before any generic-enum construction: constructing Ok/Err after
+// an explicit `&owned` call is a documented frontend boundary.
+fn vfs_close(h: Handle) -> Result<int, FileError> {
+    var s = vfs_slot_of(handle_slot(&h));
+    return vfs_close_at(s);
+}
+fn vfs_close_at(s: int) -> Result<int, FileError> {
+    if (s < 0) { return Err(Stale); }
+    var raw = vfs_raw_get(s);
+    vfs_slot_free(s);
+    var c = vfs_close_raw(raw);
+    if (c < 0) { return Err(Io); }
+    return Ok(0);
+}
+
+// Shape-safe Result constructor for the int lane: constructing a generic
+// enum variant after an explicit `&owned` call is a documented frontend
+// boundary, so it lives in a function with no borrow-expression calls.
+fn vfs_ok_int(v: int) -> Result<int, FileError> {
+    return Ok(v);
+}
+fn vfs_err_int(e: FileError) -> Result<int, FileError> {
+    return Err(e);
+}

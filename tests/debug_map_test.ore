@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+extern fn write_bytes(s: str, n: int) -> int;
+#include "tools/debug_rules.ore"
+fn main()->int {
+    var m=DbMap(null,null,null);
+    var gold="fn add2 tests/t1/span_ok.ore:4:1\n  insts known=2 unknown=0\nfn main tests/t1/span_ok.ore:7:1\n  insts known=9 unknown=0\n";
+    if(db_parse(gold,m)!=1){return 1;}if(m.head.line!=4 || m.tail.line!=7 || m.files.next!=null){return 2;}
+    var bad=DbMap(null,null,null);
+    if(db_parse("fn x a:1:1\n",bad)!=0 || db_parse("fn x a:1:1\n  insts known=2 unknown=1\n",bad)!=-1){return 3;}
+    if(db_parse("fn x a:0:1\n  insts known=0 unknown=0\n",bad)!=0){return 4;}
+    var generic="fn grow<T>(x:T) -> T {return x;}";
+    if(db_matches(generic,0,len(generic),1,"grow__int")!=1 || db_matches(generic,0,len(generic),1,"grower__int")!=0){return 5;}
+    if(db_matches(generic,0,len(generic),2,"grow__int")!=0){return 8;}
+    var comment="// fn main()";
+    if(db_matches(comment,0,len(comment),1,"main")!=0){return 6;}
+    var fake="\"fn main()\"";if(db_matches(fake,0,len(fake),1,"main")!=0){return 7;}return 0;
+}

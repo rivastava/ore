@@ -1,0 +1,11 @@
+// r3n_mut_conflict.ore — conflicting exclusive borrows of a Vec reject.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var v = vec_new_int();
+    let a = &mut v;
+    let b = &mut v;
+    vec_push_int(a, 1);
+    vec_push_int(b, 2);
+    vec_destroy_int(v);
+    return 0;
+}

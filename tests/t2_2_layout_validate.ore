@@ -1,0 +1,137 @@
+// T2 layout validator (OPT-08 static chaining).
+//
+// White-box: hand-built CFGs through lay_try_fn (stage -> apply ->
+// validate -> verify) and lay_validate directly for corruption cases.
+// Positives prove deterministic reorder + entry pin + ret sink;
+// hostiles prove validator rejection + clean rollback.
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+
+fn l_mkfn(nm: str, b0: ptr<IBlock>, nblocks: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(8);
+    var velem = fresh_int_slice(8);
+    var locs = fresh_int_slice(8);
+    var i = 0;
+    while (i < 8) {
+        vty[i] = 0; velem[i] = 0; locs[i] = -100;
+        i = i + 1;
+    }
+    vty[0] = 2;
+    vty[1] = 2;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn(nm, 0, 0, 2, 8, 0, locs, 0, vty, velem, slty, b0, nblocks, null, 0);
+    return f;
+}
+
+// Diamond with rets early: E(0) -> A(1)/B(2) -> J(3) -> R(5)/X(4).
+// List order: E X R A B J (adversarial: join + rets early).
+fn l_build() -> ptr<IFn> {
+    var er = INode(IRet(6), null);
+    var ec = INode(IConst(6, 0, 0), er);
+    var X = IBlock(4, ec, null);
+    var rr = INode(IRet(7), null);
+    var rc = INode(IConst(7, 0, 0), rr);
+    var R = IBlock(5, rc, null);
+    var jb = INode(IBr(1, R, X), null);
+    var J = IBlock(3, jb, null);
+    var ab = INode(IBr(-1, J, J), null);
+    var A = IBlock(1, ab, null);
+    var bb = INode(IBr(-1, J, J), null);
+    var B = IBlock(2, bb, null);
+    var eb = INode(IBr(0, A, B), null);
+    var E = IBlock(0, eb, null);
+    E.next = X;
+    X.next = R;
+    R.next = A;
+    A.next = B;
+    B.next = J;
+    return l_mkfn("layloop", E, 6);
+}
+
+// Id sequence of f.blocks as a checkable sum (order-sensitive:
+// ids weighted by position).
+fn l_orderseq(f: ptr<IFn>) -> int {
+    var h = 0;
+    var k = 1;
+    var b = f.blocks;
+    while (b != null) {
+        h = h + b.id * k;
+        k = k * 8;
+        b = b.next;
+    }
+    return h;
+}
+
+fn main() -> int {
+    var bad = 0;
+    // L1: diamond reorders to DFS + ret sink: [0,1,3,2,5,4].
+    var f1 = l_build();
+    if (verify_fn(f1) != 0) { bad = bad + 1; }
+    if (lay_try_fn(f1) != 1) { bad = bad + 1; }
+    if (verify_fn(f1) != 0) { bad = bad + 1; }
+    if (f1.blocks.id != 0) { bad = bad + 1; }
+    var want = 0 + 1 * 8 + 3 * 64 + 2 * 512 + 5 * 4096 + 4 * 32768;
+    if (l_orderseq(f1) != want) { bad = bad + 1; }
+    // L2: second layout is a no-op (already ordered).
+    if (lay_try_fn(f1) != 0) { bad = bad + 1; }
+    if (verify_fn(f1) != 0) { bad = bad + 1; }
+    // L3: determinism — identical rebuild lays out identically.
+    var f3a = l_build();
+    var f3b = l_build();
+    if (lay_try_fn(f3a) != 1) { bad = bad + 1; }
+    if (lay_try_fn(f3b) != 1) { bad = bad + 1; }
+    if (l_orderseq(f3a) != l_orderseq(f3b)) { bad = bad + 1; }
+    // H1: dropped head fails entry validation, restores clean.
+    var h1 = l_build();
+    var s1 = t2_stage_fn(h1);
+    if (s1 == null) { bad = bad + 1; }
+    h1.blocks = h1.blocks.next;
+    if (lay_validate(h1, s1) != 0) { bad = bad + 1; }
+    if (t2_restore_fn(h1, s1) != 1) { bad = bad + 1; }
+    if (verify_fn(h1) != 0) { bad = bad + 1; }
+    // H2: retargeted edge fails validation, restores clean.
+    var h2 = l_build();
+    var s2 = t2_stage_fn(h2);
+    if (s2 == null) { bad = bad + 1; }
+    var eb2 = h2.blocks.insts;
+    match (eb2.i) {
+        IBr(c, _, ee) => { eb2.i = IBr(c, h2.blocks.next, ee); }
+        _ => {}
+    }
+    if (lay_validate(h2, s2) != 0) { bad = bad + 1; }
+    if (t2_restore_fn(h2, s2) != 1) { bad = bad + 1; }
+    if (verify_fn(h2) != 0) { bad = bad + 1; }
+    // H3: cond-arm swap fails validation, restores clean.
+    var h3 = l_build();
+    var s3 = t2_stage_fn(h3);
+    if (s3 == null) { bad = bad + 1; }
+    var eb3 = h3.blocks.insts;
+    match (eb3.i) {
+        IBr(c, tt, ee) => { eb3.i = IBr(c, ee, tt); }
+        _ => {}
+    }
+    if (lay_validate(h3, s3) != 0) { bad = bad + 1; }
+    if (t2_restore_fn(h3, s3) != 1) { bad = bad + 1; }
+    if (verify_fn(h3) != 0) { bad = bad + 1; }
+    // H4: open block abstains (no reorder), verifies clean. The open tail
+    // is INop (no def/use, so no single-def collision; fallthrough tails
+    // are verifier-legal).
+    var h4 = l_build();
+    var ab4 = h4.blocks.next.next.next;
+    ab4.insts = INode(INop, null);
+    if (lay_try_fn(h4) != 0) { bad = bad + 1; }
+    if (verify_fn(h4) != 0) { bad = bad + 1; }
+    if (bad != 0) {
+        print("T2-LAYOUT-VALIDATE FAIL bad=");
+        print(itoa(bad));
+        print("\n");
+        return 1;
+    }
+    print("T2-LAYOUT-VALIDATE PASS\n");
+    return 0;
+}

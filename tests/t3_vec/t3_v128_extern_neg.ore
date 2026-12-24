@@ -1,0 +1,9 @@
+// negative: extern calls have no vector ABI in T3.3.
+// Expected: RC=1.
+extern fn vec_ext(x: V128<u32>) -> int;
+fn main() -> int {
+    var a = new Arr(4);
+    var v = v128_load_u32(a);
+    print(vec_ext(v));
+    return 0;
+}

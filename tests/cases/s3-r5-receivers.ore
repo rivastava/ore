@@ -1,0 +1,47 @@
+struct Thing {
+    value: int,
+}
+
+struct Big {
+    a: int,
+    b: int,
+    c: int,
+}
+
+impl Big {
+    fn read(self: &Big) -> int {
+        return self.b;
+    }
+
+    fn bump(self: &mut Big) -> int {
+        self.a = self.a + 1;
+        return self.a;
+    }
+}
+
+impl Thing {
+    fn read(self: &Thing) -> int {
+        return self.value;
+    }
+
+    fn bump(self: &mut Thing) -> int {
+        self.value = self.value + 1;
+        return self.value;
+    }
+}
+
+fn main() -> int {
+    var t = Thing(2);
+    print(t.read());
+    print(t.bump());
+    print(t.read());
+    // Large receivers (>8B) take the same borrow representation as small
+    // ones: the call passes the receiver place, never the raw object
+    // address (regression: large &mut receivers crashed while small
+    // ones survived the size exception).
+    var b = Big(2, 20, 30);
+    print(b.read());
+    print(b.bump());
+    print(b.read());
+    return 0;
+}

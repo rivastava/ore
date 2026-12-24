@@ -1,0 +1,12 @@
+// retained runtime negative (Option A): eager evaluation reads
+// the guarded index even when the guard is false; an out-of-bounds read
+// traps loudly with `index out of range` (never silent garbage).
+// (Migrated out of s0_semantics.ore, which keeps indices in range.)
+fn main() -> int {
+    var a = new Arr(3);
+    a[0] = 10;
+    var c = -1;
+    var r1 = c >= 0 && a[c] == 20;
+    if (r1) { print(1); } else { print(0); }
+    return 0;
+}

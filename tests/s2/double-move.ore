@@ -1,0 +1,8 @@
+struct Handle { id: int }
+fn take_handle(h: Handle) -> int { return 0; }
+fn main() -> int {
+    var h = Handle(0);
+    var a = h;
+    var b = h;
+    return 0;
+}

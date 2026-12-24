@@ -1,0 +1,5 @@
+const BAD: int = ore_argc();
+
+fn main() -> int {
+    return BAD;
+}

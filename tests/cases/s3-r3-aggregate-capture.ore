@@ -1,0 +1,13 @@
+struct Pair {
+    left: int,
+    right: int,
+}
+
+fn main() -> int {
+    var p = Pair(4, 5);
+    var read = fn() -> int captures[move p] {
+        return p.left + p.right;
+    };
+    print(read());
+    return 0;
+}

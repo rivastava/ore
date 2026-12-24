@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "dev_lex.ore"
+#include "stdlib/perf_keys.ore"
+
+fn mt_line(s:str,a:int)->int {var i=a;var n=len(s);while(i<n){if(code(s,i)==10){break;}i=i+1;}return i;}
+fn mt_hash(s:str)->int {if(len(s)!=64){return 0;}var i=0;while(i<64){var c=code(s,i);if(dev_digit(c)==0 && (c<97 || c>102)){return 0;}i=i+1;}return 1;}
+fn mt_dec(s:str)->int {
+    var n=len(s);if(n==0){return -1;}var i=0;var v=0;
+    while(i<n){var c=code(s,i);if(dev_digit(c)==0){return -1;}var d=c-48;
+        if(v>922337203685477580 || (v==922337203685477580 && d>7)){return -1;}v=v*10+d;i=i+1;}return v;
+}
+fn mt_line_is(s:str,i:int,j:int,text:str)->int {
+    if(i<0 || j<i || j>len(s) || j-i!=len(text)){return 0;}
+    var k=0;while(k<j-i){if(code(s,i+k)!=code(text,k)){return 0;}k=k+1;}return 1;
+}
+// The provenance record contains exactly two lines. The second is a real
+// digest of the running seed, not merely another copy of the marker file.
+fn mt_source(fp:str,bin:str)->str {
+    if(mt_hash(bin)==0 || len(fp)!=142){return "";}
+    if(mt_line_is(fp,0,7,"source=")==0 || mt_line_is(fp,71,77,"\nseed=")==0 || code(fp,141)!=10){return "";}
+    var source=slice(fp,7,71);if(mt_hash(source)==0 || mt_line_is(fp,77,141,bin)==0){return "";}return source;
+}
+// Return the end of the full byte-for-byte PERF block or -1. In capture
+// mode a following assembly directive is required; check mode requires EOF.
+fn mt_block(s:str,a:int,assembly:int)->int {
+    var p=a;var n=len(s);var k=0;while(k<perf_keys_count()){
+        var b=mt_line(s,p);if(b>=n || mt_line_is(s,p,b,perf_key(k))==0){return -1;}
+        p=b+1;b=mt_line(s,p);if(b>=n || b==p){return -1;}
+        var v=mt_dec(slice(s,p,b));if(v<0){return -1;}p=b+1;k=k+1;
+    }
+    while(p<n){if(code(s,p)!=10){break;}p=p+1;}
+    if(assembly==1){if(p>=n){return -1;}if(code(s,p)!=46){return -1;}}
+    else {if(p!=n){return -1;}}
+    return p;
+}
+fn mt_profile_seed(source:str,bin:str)->str {return cat("seed source=",cat(source,cat(" seed=",bin)));}
+fn mt_profile_header(src:str,source:str,bin:str)->str {
+    return cat("ore-profile-v1\nsrc-sha=",cat(src,cat("\n",cat(mt_profile_seed(source,bin),"\n"))));
+}
+// 1 malformed/foreign, 2 stale, 3 wrong source, 4 recompute divergence.
+fn mt_verify(s:str,source:str,bin:str,src:str,full:str,replay:int)->int {
+    var n=len(s);var p=mt_line(s,0);if(p>=n || mt_line_is(s,0,p,"ore-profile-v1")==0){return 1;}
+    var a=p+1;var b=mt_line(s,a);if(b>=n || b-a!=72){return 1;}if(mt_line_is(s,a,a+8,"src-sha=")==0){return 1;}
+    var captured=slice(s,a+8,b);if(mt_hash(captured)==0){return 1;}
+    a=b+1;b=mt_line(s,a);if(b>=n || b-a!=146){return 1;}
+    if(mt_line_is(s,a,a+12,"seed source=")==0 || mt_line_is(s,a+76,a+82," seed=")==0){return 1;}
+    if(mt_hash(slice(s,a+12,a+76))==0 || mt_hash(slice(s,a+82,b))==0){return 1;}
+    if(mt_line_is(s,a,b,mt_profile_seed(source,bin))==0){return 2;}
+    p=b+1;if(mt_block(s,p,0)<0){return 1;}
+    if(replay==1){
+        if(dev_equal(captured,src)==0){return 3;}var end=mt_block(full,0,1);
+        if(end<0 || n-p!=end){return 4;}var i=0;while(i<end){if(code(s,p+i)!=code(full,i)){return 4;}i=i+1;}
+    }
+    return 0;
+}
+fn mt_workload(s:str)->int {var n=len(s);if(n==0){return 0;}var i=0;while(i<n){var c=code(s,i);if(c==0 || c==9 || c==10 || c==13){return 0;}i=i+1;}return 1;}
+fn mt_header()->str {return "epoch\tworkload\tinput_sha\tseed_fp\tseed_bin\truns\tmin_ms\tmed_ms\tmax_ms\tspread";}
+fn mt_unstable(lo:int,hi:int)->int {
+    if(lo==0){return 1;}
+    // floor(100*hi/lo)>125 without either product overflowing.
+    var q=lo/100;var rem=lo%100;var extra=q*26+(rem*26+99)/100;
+    if(hi-lo>=extra){return 1;}return 0;
+}
+fn mt_durations(s:str,ns:int)->str {
+    var size=len(s);if(ns<=0 || ns>size/2){return "";}
+    var xs=new Arr(ns);var i=0;var p=0;
+    while(p<size){var b=mt_line(s,p);if(b>=size || i>=ns){return "";}
+        var x=mt_dec(slice(s,p,b));if(x<0){return "";}var j=i;
+        while(j>0){var v=checked_read(xs,ns,j-1);if(v<=x){break;}checked_write(xs,ns,j,v);j=j-1;}
+        checked_write(xs,ns,j,x);i=i+1;p=b+1;}
+    if(i!=ns){return "";}var lo=checked_read(xs,ns,0);var med=checked_read(xs,ns,(ns-1)/2);var hi=checked_read(xs,ns,ns-1);
+    var state="STABLE";if(mt_unstable(lo,hi)==1){state="UNSTABLE";}
+    return cat(dev_number(lo),cat("\t",cat(dev_number(med),cat("\t",cat(dev_number(hi),cat("\t",state))))));
+}

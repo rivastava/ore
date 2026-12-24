@@ -1,0 +1,243 @@
+// r3_func.ore — T1 R3 Vec/ByteBuf functional proof (hosted + QEMU).
+// Values only (no census here; see r3_prov). Each block ends with
+// pass = pass + 1; exact count pinned both layers (program self-asserts,
+// t1_r3_gate independently requires).
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var pass = 0;
+    // P1: Vec<int> basic create/push/read.
+    var v = vec_new_int();
+    vec_push_int(&mut v, 10);
+    vec_push_int(&mut v, 20);
+    vec_push_int(&mut v, 30);
+    if (v.len != 3) { print("FAIL p1len"); return 1; }
+    if (vec_get_int(&v, 0) != 10) { print("FAIL p1a"); return 1; }
+    if (vec_get_int(&v, 1) != 20) { print("FAIL p1b"); return 1; }
+    if (vec_get_int(&v, 2) != 30) { print("FAIL p1c"); return 1; }
+    if (v.cap != 4) { print("FAIL p1cap"); return 1; }
+    vec_destroy_int(v);
+    pass = pass + 1;
+    // P2: Vec<u8> real byte stride (elements pack: word0 holds b0,b1,b2).
+    var u = vec_new_u8();
+    vec_push_u8(&mut u, 65);
+    vec_push_u8(&mut u, 66);
+    vec_push_u8(&mut u, 67);
+    if (vec_get_u8(&u, 0) != 65) { print("FAIL p2a"); return 1; }
+    if (vec_get_u8(&u, 1) != 66) { print("FAIL p2b"); return 1; }
+    if (vec_get_u8(&u, 2) != 67) { print("FAIL p2c"); return 1; }
+    if (checked_read(u.buf, (u.cap * u.stride + 7) / 8, 0) != 65 + 66 * 256 + 67 * 65536) { print("FAIL p2pack"); return 1; }
+    if (u.stride != strideof("u8")) { print("FAIL p2st"); return 1; }
+    vec_destroy_u8(u);
+    pass = pass + 1;
+    // P3: Vec<u32> real stride-4 (two lanes share word0).
+    var w = vec_new_u32();
+    vec_push_u32(&mut w, 100000);
+    vec_push_u32(&mut w, 200000);
+    if (vec_get_u32(&w, 0) != 100000) { print("FAIL p3a"); return 1; }
+    if (vec_get_u32(&w, 1) != 200000) { print("FAIL p3b"); return 1; }
+    if (checked_read(w.buf, (w.cap * w.stride + 7) / 8, 0) != 100000 + 200000 * 4294967296) { print("FAIL p3pack"); return 1; }
+    if (w.stride != strideof("u32")) { print("FAIL p3st"); return 1; }
+    vec_destroy_u32(w);
+    pass = pass + 1;
+    // P3b: i32 signed narrow roundtrip (negative preserved).
+    var si = vec_new_i32();
+    vec_push_i32(&mut si, 0 - 7);
+    vec_push_i32(&mut si, 2147483647);
+    if (vec_get_i32(&si, 0) != 0 - 7) { print("FAIL p3ba"); return 1; }
+    if (vec_get_i32(&si, 1) != 2147483647) { print("FAIL p3bb"); return 1; }
+    vec_destroy_i32(si);
+    pass = pass + 1;
+    // P4: Vec<f64>.
+    var f = vec_new_f64();
+    vec_push_f64(&mut f, 1.5);
+    vec_push_f64(&mut f, 2.5);
+    if (vec_get_f64(&f, 0) as int != 1) { print("FAIL p4a"); return 1; }
+    if (vec_get_f64(&f, 1) as int != 2) { print("FAIL p4b"); return 1; }
+    if (f.stride != strideof("f64")) { print("FAIL p4st"); return 1; }
+    vec_destroy_f64(f);
+    pass = pass + 1;
+    // P5: padded struct layout truth (size/stride/offsets from the
+    // compiler, then values through push/get).
+    if (sizeof("Padded") != 16) { print("FAIL p5sz"); return 1; }
+    if (strideof("Padded") != 16) { print("FAIL p5st"); return 1; }
+    if (field_offset("Padded", "a") != 0) { print("FAIL p5oa"); return 1; }
+    if (field_offset("Padded", "b") != 8) { print("FAIL p5ob"); return 1; }
+    var pd = vec_new_padded();
+    vec_push_padded(&mut pd, Padded(5 as u8, 70000 as u64));
+    vec_push_padded(&mut pd, Padded(6 as u8, 80000 as u64));
+    var g0 = vec_get_padded(&pd, 0);
+    if (g0.a as int != 5) { print("FAIL p5a"); return 1; }
+    if (g0.b as int != 70000) { print("FAIL p5b"); return 1; }
+    var g1 = vec_get_padded(&pd, 1);
+    if (g1.a as int != 6) { print("FAIL p5c"); return 1; }
+    if (g1.b as int != 80000) { print("FAIL p5d"); return 1; }
+    if (pd.stride != 16) { print("FAIL p5vs"); return 1; }
+    vec_destroy_padded(pd);
+    pass = pass + 1;
+    // P5b: nested aggregate (Outer of Inners).
+    if (strideof("Outer") != 40) { print("FAIL p5bsz"); return 1; }
+    var ot = vec_new_outer();
+    vec_push_outer(&mut ot, Outer(Inner(1, 2), 3, Inner(4, 5)));
+    var h0 = vec_get_outer(&ot, 0);
+    if (h0.a.x != 1) { print("FAIL p5ba"); return 1; }
+    if (h0.a.y != 2) { print("FAIL p5bb"); return 1; }
+    if (h0.b != 3) { print("FAIL p5bc"); return 1; }
+    if (h0.c.x != 4) { print("FAIL p5bd"); return 1; }
+    if (h0.c.y != 5) { print("FAIL p5be"); return 1; }
+    vec_destroy_outer(ot);
+    pass = pass + 1;
+    // P6+P7: multiple growth events preserve all prior elements.
+    var m = vec_new_int();
+    var mi = 0;
+    while (mi < 20) {
+        vec_push_int(&mut m, mi * 3);
+        mi = mi + 1;
+    }
+    if (m.len != 20) { print("FAIL p6len"); return 1; }
+    if (m.cap != 32) { print("FAIL p6cap"); return 1; }
+    var mj = 0;
+    while (mj < 20) {
+        if (vec_get_int(&m, mj) != mj * 3) { print("FAIL p7"); return 1; }
+        mj = mj + 1;
+    }
+    vec_destroy_int(m);
+    pass = pass + 1;
+    // P8: move transfers storage (buffer pointer identical, contents
+    // valid, single final destroy).
+    var mv = vec_new_int();
+    vec_push_int(&mut mv, 77);
+    var mvbuf = mv.buf;
+    var mw = mv;
+    if (mw.buf == mvbuf) { } else { print("FAIL p8ptr"); return 1; }
+    if (vec_get_int(&mw, 0) != 77) { print("FAIL p8val"); return 1; }
+    vec_destroy_int(mw);
+    pass = pass + 1;
+    // P9: owning push transfers element ownership (descriptors land).
+    var nv = vec_new_vvec();
+    var in1 = vec_new_int();
+    vec_push_int(&mut in1, 111);
+    vec_push_int(&mut in1, 222);
+    vec_push_vvec(&mut nv, in1);
+    if (nv.len != 1) { print("FAIL p9len"); return 1; }
+    if (checked_read(nv.buf, (nv.cap * nv.stride + 7) / 8, 1) != 2) { print("FAIL p9ilen"); return 1; }
+    if (checked_read(nv.buf, (nv.cap * nv.stride + 7) / 8, 2) != 4) { print("FAIL p9icap"); return 1; }
+    vec_destroy_vvec(nv);
+    pass = pass + 1;
+    // P11: Slice<int> view reflects real len/content.
+    var sv = vec_new_int();
+    vec_push_int(&mut sv, 5);
+    vec_push_int(&mut sv, 6);
+    var sl = vec_as_slice_int(&sv);
+    if (slice_len(sl) != 2) { print("FAIL p11len"); return 1; }
+    if (sl[0] != 5) { print("FAIL p11a"); return 1; }
+    if (sl[1] != 6) { print("FAIL p11b"); return 1; }
+    vec_destroy_int(sv);
+    pass = pass + 1;
+    // P11b: Slice<u8> view over packed bytes.
+    var su = vec_new_u8();
+    vec_push_u8(&mut su, 70);
+    vec_push_u8(&mut su, 71);
+    var sul = vec_as_slice_u8(&su);
+    if (slice_len(sul) != 2) { print("FAIL p11clen"); return 1; }
+    if (sul[0] as int != 70) { print("FAIL p11c"); return 1; }
+    if (sul[1] as int != 71) { print("FAIL p11d"); return 1; }
+    vec_destroy_u8(su);
+    pass = pass + 1;
+    // P12: policy explicit in the value (stride matches layout truth).
+    var pv = vec_new_int();
+    if (pv.stride != 8) { print("FAIL p12"); return 1; }
+    vec_destroy_int(pv);
+    pass = pass + 1;
+    // P13-P15: ByteBuf zero, embedded NUL, 0xFF/invalid-UTF-8 bytes.
+    var bb = bytebuf_new();
+    bytebuf_push(&mut bb, 0);
+    bytebuf_push(&mut bb, 65);
+    bytebuf_push(&mut bb, 0);
+    bytebuf_push(&mut bb, 255);
+    bytebuf_push(&mut bb, 128);
+    bytebuf_push(&mut bb, 80);
+    if (bytebuf_len(&bb) != 6) { print("FAIL p13len"); return 1; }
+    if (bytebuf_get(&bb, 0) != 0) { print("FAIL p13a"); return 1; }
+    if (bytebuf_get(&bb, 1) != 65) { print("FAIL p13b"); return 1; }
+    if (bytebuf_get(&bb, 2) != 0) { print("FAIL p14"); return 1; }
+    if (bytebuf_get(&bb, 3) != 255) { print("FAIL p15a"); return 1; }
+    if (bytebuf_get(&bb, 4) != 128) { print("FAIL p15b"); return 1; }
+    if (bytebuf_get(&bb, 5) != 80) { print("FAIL p15c"); return 1; }
+    bytebuf_destroy(bb);
+    pass = pass + 1;
+    // P16: ByteBuf growth across several doublings.
+    var bg = bytebuf_new();
+    var bi = 0;
+    while (bi < 20) {
+        bytebuf_push(&mut bg, bi);
+        bi = bi + 1;
+    }
+    if (bytebuf_len(&bg) != 20) { print("FAIL p16len"); return 1; }
+    var bj = 0;
+    while (bj < 20) {
+        if (bytebuf_get(&bg, bj) != bj) { print("FAIL p16"); return 1; }
+        bj = bj + 1;
+    }
+    bytebuf_destroy(bg);
+    pass = pass + 1;
+    // P17: ByteBuf move transfers bytes.
+    var bm = bytebuf_new();
+    bytebuf_push(&mut bm, 9);
+    var bmbuf = bm.buf;
+    var bn = bm;
+    if (bn.buf == bmbuf) { } else { print("FAIL p17ptr"); return 1; }
+    if (bytebuf_get(&bn, 0) != 9) { print("FAIL p17val"); return 1; }
+    bytebuf_destroy(bn);
+    pass = pass + 1;
+    // P16b: ByteBuf append (atomic, byte-exact). The source is a BYTE
+    // range (the byte layer copies bytes, not word lanes) and no byte value
+    // is special: 0x00 and 0xff land exactly.
+    var ba = bytebuf_new();
+    var src = bytebuf_zeroed(4);
+    var s0 = bytebuf_set(&mut src, 0, 1);
+    var s1 = bytebuf_set(&mut src, 1, 0);
+    var s2 = bytebuf_set(&mut src, 2, 255);
+    var s3 = bytebuf_set(&mut src, 3, 4);
+    if (bytebuf_append(&mut ba, src.buf, 4) != 0) { print("FAIL p16bst"); return 1; }
+    if (bytebuf_len(&ba) != 4) { print("FAIL p16blen"); return 1; }
+    if (bytebuf_get(&ba, 0) != 1) { print("FAIL p16b0"); return 1; }
+    if (bytebuf_get(&ba, 1) != 0) { print("FAIL p16bz"); return 1; }
+    if (bytebuf_get(&ba, 2) != 255) { print("FAIL p16bff"); return 1; }
+    if (bytebuf_get(&ba, 3) != 4) { print("FAIL p16b"); return 1; }
+    if (bytebuf_append(&mut ba, src.buf, 0 - 1) != -3) { print("FAIL p16bneg"); return 1; }
+    if (bytebuf_len(&ba) != 4) { print("FAIL p16bneglen"); return 1; }
+    bytebuf_destroy(ba);
+    pass = pass + 1;
+    // N4/N5-shape: overflow fails closed with the Vec intact.
+    var ov = Vec<int>(new Arr(4), 0, 4, strideof("int"), Heap);
+    ov.len = 9223372036854775807 - 1;
+    ov.cap = 9223372036854775807 - 1;
+    if (vec_push_int(&mut ov, 1) != -2) { print("FAIL n4st"); return 1; }
+    if (ov.len != 9223372036854775807 - 1) { print("FAIL n5len"); return 1; }
+    if (ov.cap != 9223372036854775807 - 1) { print("FAIL n5cap"); return 1; }
+    ov.len = 0;
+    ov.cap = 4;
+    vec_destroy_int(ov);
+    pass = pass + 1;
+    // Range rejection: out-of-range narrow values fail closed (-3).
+    var rg = vec_new_u8();
+    if (vec_push_u8(&mut rg, 256) != -3) { print("FAIL nrga"); return 1; }
+    if (vec_push_u8(&mut rg, 0 - 1) != -3) { print("FAIL nrgb"); return 1; }
+    if (rg.len != 0) { print("FAIL nrglen"); return 1; }
+    vec_destroy_u8(rg);
+    pass = pass + 1;
+    // Slice<u8> view of ByteBuf contents.
+    var bs = bytebuf_new();
+    bytebuf_push(&mut bs, 72);
+    bytebuf_push(&mut bs, 73);
+    var bsl = bytebuf_as_slice(&bs);
+    if (slice_len(bsl) != 2) { print("FAIL pbslen"); return 1; }
+    if (bsl[0] as int != 72) { print("FAIL pbsa"); return 1; }
+    if (bsl[1] as int != 73) { print("FAIL pbsb"); return 1; }
+    bytebuf_destroy(bs);
+    pass = pass + 1;
+    if (pass != 20) { print("FAIL count"); return 1; }
+    print("R3-FUNC-OK passes=");
+    print(pass);
+    return 0;
+}

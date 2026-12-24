@@ -1,0 +1,9 @@
+// space-crossalloc: cross-alloc sub
+fn main() -> int {
+    let p: ptr<int, Heap> = new Arr(3);
+    let q: ptr<int, Heap> = new Arr(3);
+    // cross-alloc
+    let d = p - q;
+    print(d);
+    return 0;
+}

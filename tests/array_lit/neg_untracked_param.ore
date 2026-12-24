@@ -1,0 +1,9 @@
+fn first(a: ptr) -> int {
+    return a[0];
+}
+
+fn main() -> int {
+    let a = [1, 2, 3];
+    print(first(a));
+    return 0;
+}

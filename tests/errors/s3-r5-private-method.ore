@@ -1,0 +1,15 @@
+pub struct P {
+    pub x: int,
+    y: int,
+}
+
+impl P {
+    fn hidden(self: ptr<P>) -> int {
+        return self.y;
+    }
+}
+
+fn main() -> int {
+    var p = P(3, 4);
+    return p.hidden();
+}

@@ -1,0 +1,10 @@
+// FI-REQ-026/027: match payload binds follow declared field order.
+// Sibling-sweep lock for the closure param-order bug (the binds path uses
+// the same prepend-built lists; verified correct, not double-reversed).
+// Expected output: 123 (RC=0).
+enum T3 { P(a: int, b: int, c: int), Q }
+fn main() -> int {
+    var t: T3 = P(1, 2, 3);
+    match (t) { P(x, y, z) => { print(x * 100 + y * 10 + z); } _ => { print(-1); } }
+    return 0;
+}

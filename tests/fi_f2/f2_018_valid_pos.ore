@@ -1,0 +1,8 @@
+// FI-REQ-018 positive: valid pre-move use must PASS and run.
+struct Handle { id: int }
+fn take_handle(h: Handle) -> int { return 0; }
+fn main() -> int {
+    var h = Handle(0);
+    take_handle(h);
+    return 0;
+}

@@ -2,9 +2,9 @@
 // The ORE-written backend. Walks the Expr/Stmt tree from the ORE frontend
 // and emits GNU-style AArch64 assembly (.s) as a string.
 //
-// Design: stack-slot codegen. Every function gets a frame of 16 + 8*nlocals
+// Design: stack-slot codegen. Every function gets a frame of 8*(nlocals+1)
 // bytes; slots (params first, then locals in declaration order) live at
-// [x29, #8*k]. Expression results are computed into x9/x10 scratch and stored
+// [sp, #8*k]. Expression results are computed into x9/x10 scratch and stored
 // to a slot. No register allocation, no optimizer: correct > clever (ore1).
 //
 // ABI (mirrors src/codegen.rs): int/ptr/str args in x0..x7, return in x0;
@@ -12,7 +12,11 @@
 //
 // Usage: emit_program(fns) -> str produces the whole .s text.
 
+#include "array.ore"
 #include "front.ore"
+#include "layout.ore"
+#include "target_aarch64.ore"
+extern fn free_raw(p: int);
 
 // ---------------- codegen state ----------------
 struct LineNode {
@@ -28,8 +32,11 @@ struct Ctx {
     nlocals: int,     // current fn slot count (params + locals)
     nparams: int,     // current fn param count
     temp_base: int,   // first free slot for expression temporaries
+    temp_words: int,  // per-function scratch words derived from the AST
     ntemp: int,       // next temp index (increments within a statement)
     mtemp: int,       // match subject/tag/bind slots (persist across arm bodies)
+    match_base: int,  // first match slot after this function's scratch region
+    match_words: int, // simultaneous match words derived from the AST
     lbreak: str,      // enclosing loop's break label ("" if none)
     lcont: str,       // enclosing loop's continue label ("" if none)
     strcount: int,    // string literal counter
@@ -37,100 +44,57 @@ struct Ctx {
     structs: ptr<StructDecl>, // struct registry for field offsets
     enums: ptr<EnumDecl>,     // enum registry for variant tags/payloads
     fns: ptr<FnSig>,          // function registry for return-type lookup
+    statics: ptr<StaticDecl>, // M11.1: static/global declarations
+    module_id: int,            // current function's semantic ModuleId, or -1
 }
 
-fn new_ctx() -> Ctx { return Ctx("", null, null, 0, 0, 0, 0, 0, 0, "", "", 0, "", null, null, null); }
+fn new_ctx() -> Ctx { return Ctx("", null, null, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", "", 0, "", null, null, null, null, -1); }
 
-// struct field byte offset: field at index k -> 8*k (fields stored reversed in
-// the registry, so find the field and count to the tail).
-fn field_offset(structs: ptr<StructDecl>, sid: int, fname: str) -> int {
-    var s = structs;
-    var i = 0;
-    while (s != null) {
-        if (5 + i == sid) {
-            var f = s.fields;
-            var idx = 0;
-            while (f != null) {
-                if (strcmp(f.name, fname) == 0) {
-                    // fields are prepended (reversed); true index = nfields-1-idx
-                    var nf = 0;
-                    var ff = s.fields;
-                    while (ff != null) { nf = nf + 1; ff = ff.next; }
-                    return 8 * (nf - 1 - idx);
-                }
-                idx = idx + 1;
-                f = f.next;
-            }
-            return -1;
-        }
-        i = i + 1;
-        s = s.next;
-    }
+// Frontend verification makes unresolved module identities unreachable in a
+// normal build. Keep the legacy backend defensive as well: its type probes
+// must not turn a missing declaration into type 0 (int), because that can
+// steer a malformed expression into plausible code. The final .fzerr marker
+// is appended by emit_program so this path fails at assembly time.
+static g_backend_identity_type_error: int = 0;
+static g_backend_type_statics: ptr<StaticDecl> = null;
+fn backend_module_identity_type_fail() -> int {
+    g_backend_identity_type_error = 1;
     return -1;
 }
 
-// search every struct for a field (offset) by name; -1 if none.
-fn field_offset_any(structs: ptr<StructDecl>, fname: str) -> int {
-    var s = structs;
-    while (s != null) {
-        var f = s.fields;
-        var idx = 0;
-        while (f != null) {
-            if (strcmp(f.name, fname) == 0) {
-                var nf = 0;
-                var ff = s.fields;
-                while (ff != null) { nf = nf + 1; ff = ff.next; }
-                return 8 * (nf - 1 - idx);
-            }
-            idx = idx + 1;
-            f = f.next;
-        }
-        s = s.next;
-    }
-    return -1;
+// struct field byte offset: canonical strideof derivation (S1.3).
+// NOTE: no user function may be named `field_offset` — that name is a
+// reserved builtin (2-arg form) in the lowerer; a definition would be
+// dead code shadowed by the builtin. Call layout_field_offset directly.
+
+// C1: reject a field name whose byte offset differs across the structs that
+// declare it. Delegates to layout for stride-aware offsets.
+fn field_offset_any_uniq(structs: ptr<StructDecl>, fname: str, enums: ptr<EnumDecl>) -> int {
+    return layout_field_offset_any_uniq(structs, fname, enums);
 }
 
 // the ptr<X> element struct type id recorded for struct sid's field fname,
 // or 0 if the field is not a pointer to a struct.
 fn field_elem_id(structs: ptr<StructDecl>, sid: int, fname: str) -> int {
-    var s = structs;
-    var i = 0;
-    while (s != null) {
-        if (5 + i == sid) {
-            var f = s.fields;
-            while (f != null) {
-                if (strcmp(f.name, fname) == 0) {
-                    return f.elem;
-                }
-                f = f.next;
-            }
-            return 0;
-        }
-        i = i + 1;
-        s = s.next;
+    var s = struct_by_type_id(structs, sid);
+    if (s == null) { return 0; }
+    var f = s.fields;
+    while (f != null) {
+        if (strcmp(f.name, fname) == 0) { return f.elem; }
+        f = f.next;
     }
     return 0;
 }
 
 // is `name` a struct? returns its pointer or null.
 fn b_struct_by_name(structs: ptr<StructDecl>, name: str) -> ptr<StructDecl> {
-    var s = structs;
-    while (s != null) {
-        if (strcmp(s.name, name) == 0) {
-            return s;
-        }
-        s = s.next;
-    }
-    return null;
+    return struct_by_name(structs, name);
 }
 
-// byte size of a struct: 8 * nfields.
-fn struct_size(s: ptr<StructDecl>) -> int {
-    var n = 0;
-    var f = s.fields;
-    while (f != null) { n = n + 1; f = f.next; }
-    return 8 * n;
-}
+// byte size of a struct: canonical strideof (S1.3) via layout.ore
+// NOTE: no struct_size(s) wrapper here — sizing must go through
+// layout_struct_size(s, structs, enums) with REAL registries; a null-registry
+// call silently counts nested struct-valued fields as one word.
 
 // ---------------- enum helpers ----------------
 // find the enum containing a variant; return its EnumDecl or null.
@@ -183,11 +147,9 @@ fn enum_max_fields(e: ptr<EnumDecl>) -> int {
     return maxf;
 }
 
-// enum value object size: 8 (tag) + 8 * max(2, maxfields)
-fn enum_size(e: ptr<EnumDecl>) -> int {
-    var m = enum_max_fields(e);
-    if (m < 2) { m = 2; }
-    return 8 + 8 * m;
+// enum value object size: canonical via layout.ore (S1.3)
+fn enum_size(e: ptr<EnumDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    return layout_enum_size(e, structs, enums);
 }
 
 // payload type of variant vname's declaration-index `declidx` field in enum e.
@@ -216,6 +178,36 @@ fn variant_payload_ty(e: ptr<EnumDecl>, vname: str, declidx: int) -> int {
     return 0;
 }
 
+// the ptr<X> element id recorded for an enum variant payload field, or 0 if
+// the payload is not a pointer to a struct. Mirrors variant_payload_ty so a
+// match binding of a `ptr<Struct>` payload keeps its element type; without it
+// the binding records ty=4 with elem=0 and the ptr-to-struct type is lost
+// (C1: the declare/match-then-assign idiom then falls back to the ambiguous
+// field_offset_any lookup when the bound value is assigned onward).
+fn variant_payload_elem(e: ptr<EnumDecl>, vname: str, declidx: int) -> int {
+    if (e == null) { return 0; }
+    var v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) {
+            var nf = 0;
+            var f = v.fields;
+            while (f != null) { nf = nf + 1; f = f.next; }
+            var i = 0;
+            f = v.fields;
+            while (f != null) {
+                if (nf - 1 - i == declidx) {
+                    return f.elem;
+                }
+                i = i + 1;
+                f = f.next;
+            }
+            return 0;
+        }
+        v = v.next;
+    }
+    return 0;
+}
+
 
 fn c_append_node(c: Ctx, n: ptr<LineNode>) -> Ctx {
     var t = c.ltail;
@@ -226,11 +218,14 @@ fn c_append_node(c: Ctx, n: ptr<LineNode>) -> Ctx {
 }
 
 fn c_emit(c: Ctx, s: str) -> Ctx {
-    return c_append_node(c, LineNode(s, null));
+    return c_append_node(c, LineNode(cat("", s), null));
 }
 
 fn c_emit_i(c: Ctx, v: int) -> Ctx {
-    return c_append_node(c, LineNode(itoa(v), null));
+    var s = itoa(v);
+    var c2 = c_emit(c, s);
+    free_raw(s as int);
+    return c2;
 }
 
 // join the line list into c.out: merge adjacent pairs in place until a single
@@ -240,9 +235,16 @@ fn c_join_pass(h: ptr<LineNode>) -> ptr<LineNode> {
     while (cur != null) {
         var nxt = cur.next;
         if (nxt != null) {
-            cur.s = cat(cur.s, nxt.s);
-            cur.next = nxt.next;
-            cur = cur.next;
+            var left = cur.s;
+            var right = nxt.s;
+            var joined = cat(left, right);
+            var after = nxt.next;
+            cur.s = joined;
+            cur.next = after;
+            free_raw(left as int);
+            free_raw(right as int);
+            free_raw(nxt as int);
+            cur = after;
         }
         if (nxt == null) { cur = null; }
     }
@@ -262,7 +264,12 @@ fn c_finish(c: Ctx) -> Ctx {
             if (h.next != null) { more = 1; }
         }
     }
-    if (h != null) { c.out = h.s; }
+    if (h != null) {
+        c.out = h.s;
+        free_raw(h as int);
+    }
+    c.lhead = null;
+    c.ltail = null;
     return c;
 }
 
@@ -284,6 +291,7 @@ fn count_locals(body: Stmt) -> int {
         SIf(c, a, b) => { tag = 2; }
         SWhile(c, b) => { tag = 3; }
         SMatch(e, arms) => { tag = 6; }
+        SBlock(_) => { tag = 4; }
         _ => { tag = 9; }
     }
     if (tag == 0) {
@@ -302,6 +310,13 @@ fn count_locals(body: Stmt) -> int {
         match (body) { SWhile(c, x) => { b = x; } _ => {} }
         return count_locals(b);
     }
+    if (tag == 4) {
+        // block-locals need frame slots like any sequential
+        // locals (sized conservatively, like if-arms).
+        var cntBlk = SNop;
+        match (body) { SBlock(x) => { cntBlk = x; } _ => {} }
+        return count_locals(cntBlk);
+    }
     if (tag == 6) {
         var arms = null;
         match (body) { SMatch(e, a) => { arms = a; } _ => {} }
@@ -318,6 +333,132 @@ fn count_arm_locals(a: ptr<MatchArm>) -> int {
         cur = cur.next;
     }
     return n;
+}
+
+// The stack emitter reserves scratch slots before it emits a function body.
+// Derive that reservation from the expression tree instead of relying on a
+// fixed window: an expression reserves its operands before lowering its
+// children, and a call reserves its argument slots before lowering each arg.
+// The returned value is the number of ntemp slots consumed from a zero base.
+fn expr_temp_need(e: Expr) -> int {
+    match (e) {
+        EFieldGet(a, _) => { return 1 + expr_temp_need(a); }
+        EArrNew(a) => { return 1 + expr_temp_need(a); }
+        EIndex(a, i) => { return 2 + expr_temp_need(a) + expr_temp_need(i); }
+        EBin(op, a, b) => {
+            if (op == 6 || op == 7 || op == 28) { return expr_temp_need(b); }
+            return 2 + expr_temp_need(a) + expr_temp_need(b);
+        }
+        ECall(_, args) => {
+            var need = count_args(args);
+            var cur = args;
+            while (true) {
+                var is_cons = 0;
+                match (cur) { ECons(_, _) => { is_cons = 1; } _ => {} }
+                if (is_cons == 0) { break; }
+                var h = ENull;
+                var t = ENull;
+                match (cur) { ECons(x, y) => { h = x; t = y; } _ => {} }
+                need = need + expr_temp_need(h);
+                cur = t;
+            }
+            // Enum/struct construction uses one result scratch slot after
+            // its arguments. Reserving it for every call is conservative but
+            // still derived from the call's actual argument tree.
+            return need + 1;
+        }
+        ECons(h, t) => { return expr_temp_need(h) + expr_temp_need(t); }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Statements reset ntemp at their own entry, so sequential statements need
+// the maximum child demand rather than the sum. Compound expressions within
+// one statement are accounted for by expr_temp_need above.
+fn stmt_temp_need(s: Stmt) -> int {
+    match (s) {
+        SSeq(h, t) => {
+            var a = stmt_temp_need(h);
+            var b = stmt_temp_need(t);
+            if (a > b) { return a; }
+            return b;
+        }
+        SLet(_, e) => { return expr_temp_need(e); }
+        SVarDecl(_, e) => { return expr_temp_need(e); }
+        SAssign(_, e) => { return expr_temp_need(e); }
+        SReturn(e) => { return 1 + expr_temp_need(e); }
+        SExpr(e) => { return 1 + expr_temp_need(e); }
+        SIf(c, a, b) => {
+            var n = 1 + expr_temp_need(c);
+            var na = stmt_temp_need(a);
+            var nb = stmt_temp_need(b);
+            if (na > n) { n = na; }
+            if (nb > n) { n = nb; }
+            return n;
+        }
+        SWhile(c, b) => {
+            var n2 = 1 + expr_temp_need(c);
+            var nb2 = stmt_temp_need(b);
+            if (nb2 > n2) { return nb2; }
+            return n2;
+        }
+        SIndexSet(a, i, v) => { return 3 + expr_temp_need(a) + expr_temp_need(i) + expr_temp_need(v); }
+        SFieldSet(a, _, v) => { return 2 + expr_temp_need(a) + expr_temp_need(v); }
+        SMatch(e, arms) => {
+            var n3 = expr_temp_need(e);
+            var cur = arms;
+            while (cur != null) {
+                var body_n = stmt_temp_need(cur.body);
+                if (body_n > n3) { n3 = body_n; }
+                cur = cur.next;
+            }
+            return n3;
+        }
+        SUnsafe(_, body) => { return stmt_temp_need(body); }
+        SRegion(_, body) => { return stmt_temp_need(body); }
+        SBlock(b) => { return stmt_temp_need(b); }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Match subjects/tags/bindings live across each arm body. Nested matches
+// reclaim their own region at their join, so the simultaneous demand is the
+// current match's subject/tag/bindings plus the largest nested-arm demand.
+fn stmt_match_need(s: Stmt) -> int {
+    match (s) {
+        SSeq(h, t) => {
+            var a = stmt_match_need(h);
+            var b = stmt_match_need(t);
+            if (a > b) { return a; }
+            return b;
+        }
+        SIf(_, a, b) => {
+            var na = stmt_match_need(a);
+            var nb = stmt_match_need(b);
+            if (na > nb) { return na; }
+            return nb;
+        }
+        SWhile(_, b) => { return stmt_match_need(b); }
+        SMatch(_, arms) => {
+            var own = 2;
+            var nested = 0;
+            var cur = arms;
+            while (cur != null) {
+                own = own + count_args(cur.binds);
+                var body_n = stmt_match_need(cur.body);
+                if (body_n > nested) { nested = body_n; }
+                cur = cur.next;
+            }
+            return own + nested;
+        }
+        SUnsafe(_, body) => { return stmt_match_need(body); }
+        SRegion(_, body) => { return stmt_match_need(body); }
+        SBlock(b) => { return stmt_match_need(b); }
+        _ => { return 0; }
+    }
+    return 0;
 }
 
 // ---------------- name -> (slot, type) environment ----------------
@@ -367,6 +508,24 @@ fn ve_lookup_elem(v: VarEnv, name: str) -> int {
         cur = cur.next;
     }
     return 0;
+}
+
+// C1: update the type recorded for an existing local in place. Assignments
+// refine a variable's type (the declare-then-assign idiom: `var x = null; x =
+// <ptr>; x.f`). ve_add prepends a NEW node, which block scopes then roll back
+// by restoring env.head — losing any type refined inside a loop. Mutating the
+// existing node instead survives scope rollback because the node stays in the
+// live list. No-op when the local is not yet declared.
+fn ve_update_ty(v: VarEnv, name: str, ty: int, elem: int) {
+    var cur = v.head;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) {
+            cur.ty = ty;
+            cur.elem = elem;
+            return;
+        }
+        cur = cur.next;
+    }
 }
 
 fn ve_add(v: VarEnv, name: str, slot: int, ty: int, elem: int) {
@@ -441,6 +600,9 @@ fn expr_is_str(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) 
         match (e) { EFieldGet(x, y) => { a2 = x; fn2 = y; } _ => {} }
         // field's type within the base's struct type, not a name-wide search
         var sid = expr_type_id(a2, env, structs, fns);
+        if (tuple_is_ty(sid) == 1) {
+            if (strcmp(fn2, "1") == 0 && tuple_elem(sid, 1) == 2) { return 1; }
+        }
         if (sid > 0) {
             if (field_type(structs, sid, fn2) == 3) { return 1; }
         } else if (field_type_any(structs, fn2) == 3) {
@@ -450,7 +612,18 @@ fn expr_is_str(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) 
     }
     if (tag == 4) {
         var fname = "";
-        match (e) { ECall(f, a) => { fname = f; } _ => {} }
+        var call_args = ENull;
+        match (e) { ECall(f, a) => { fname = f; call_args = a; } _ => {} }
+        if (strcmp(fname, "__ore_module_call") == 0) {
+            var ref = nth_arg(call_args, 0);
+            var mid = -1; var lid = -1;
+            match (ref) { EModuleRef(m, d) => { mid = m; lid = d; } _ => {} }
+            var module_sig = module_fn_by_identity(fns, mid, lid);
+            if (module_sig != null) {
+                if (module_sig.ret == 3) { return 1; }
+            }
+            return 0;
+        }
         if (strcmp(fname, "cat") == 0) { return 1; }
         if (strcmp(fname, "slice") == 0) { return 1; }
         if (strcmp(fname, "itoa") == 0) { return 1; }
@@ -465,7 +638,7 @@ fn expr_is_str(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) 
 }
 
 // FZ-FRONT-010: does evaluating e produce a bool? Mirrors expr_is_str.
-fn expr_is_bool(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) -> int {
+fn expr_is_bool(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>, statics: ptr<StaticDecl>) -> int {
     var tag = -1;
     match (e) {
         EBool(v) => { tag = 1; }
@@ -480,12 +653,45 @@ fn expr_is_bool(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>)
         var nm = "";
         match (e) { EVar(x) => { nm = x; } _ => {} }
         if (ve_lookup_ty(env, nm) == 2) { return 1; }
+        // a bool static prints "true"/"false" like a local bool.
+        // Nested ifs: ORE && is eager, so a guard on sd0 would deref null.
+        var sd0 = static_by_name(statics, nm);
+        if (sd0 != null) {
+            if (sd0.isextern != 3) {
+                if (sd0.ty == 2) { return 1; }
+            }
+        }
+        var cd0 = const_by_name(statics, nm);
+        if (cd0 != null) {
+            if (cd0.ty == 2) { return 1; }
+        }
         return 0;
     }
     if (tag == 4) {
         // comparisons / logic return bool; user fns with bool return type too
         var fname = "";
-        match (e) { ECall(f, a) => { fname = f; } _ => {} }
+        var call_args_bool = ENull;
+        match (e) { ECall(f, a) => { fname = f; call_args_bool = a; } _ => {} }
+        if (strcmp(fname, "__ore_module_call") == 0) {
+            var ref_bool = nth_arg(call_args_bool, 0);
+            var mid_bool = -1; var lid_bool = -1;
+            match (ref_bool) { EModuleRef(mb, db) => { mid_bool = mb; lid_bool = db; } _ => {} }
+            var module_sig_bool = module_fn_by_identity(fns, mid_bool, lid_bool);
+            if (module_sig_bool != null) {
+                if (module_sig_bool.ret == 2) { return 1; }
+            }
+            return 0;
+        }
+        if (strcmp(fname, "__ore_module_value") == 0) {
+            var ref_bool_value = nth_arg(call_args_bool, 0);
+            var mid_bool_value = -1; var lid_bool_value = -1;
+            match (ref_bool_value) { EModuleRef(mbv, dbv) => { mid_bool_value = mbv; lid_bool_value = dbv; } _ => {} }
+            var static_bool_value = static_by_module_identity(statics, mid_bool_value, lid_bool_value);
+            if (static_bool_value != null) {
+                if (static_bool_value.ty == 2) { return 1; }
+            }
+            return 0;
+        }
         var sig = lookup_fn(fns, fname);
         if (sig == null) { return 0; }
         if (sig.ret == 2) { return 1; }
@@ -502,6 +708,10 @@ fn expr_is_bool(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>)
         var a2 = ENull; var fn2 = "";
         match (e) { EFieldGet(x, y) => { a2 = x; fn2 = y; } _ => {} }
         var sid = expr_type_id(a2, env, structs, fns);
+        if (tuple_is_ty(sid) == 1) {
+            if (strcmp(fn2, "0") == 0 && tuple_elem(sid, 0) == 2) { return 1; }
+            if (strcmp(fn2, "1") == 0 && tuple_elem(sid, 1) == 2) { return 1; }
+        }
         if (sid > 0) {
             if (field_type(structs, sid, fn2) == 2) { return 1; }
         } else if (field_type_any(structs, fn2) == 2) {
@@ -517,36 +727,94 @@ fn expr_is_bool(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>)
 // user calls resolve their callee's return type.
 fn expr_type_id(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>) -> int {    var tag = -1;
     match (e) {
-        EVar(n) => { tag = 2; }
+        EInt(_) => { tag = 0; }
+        EBool(_) => { tag = 1; }
+        EStr(_) => { tag = 2; }
+        EVar(n) => { tag = 3; }
         ECall(f, args) => { tag = 4; }
         EFieldGet(a, f) => { tag = 9; }
         _ => { tag = 99; }
     }
+    if (tag == 0) { return 0; }
+    if (tag == 1) { return 2; }
     if (tag == 2) {
+        return 3;
+    }
+    if (tag == 3) {
         var n = "";
         match (e) { EVar(x) => { n = x; } _ => {} }
         var t = ve_lookup_ty(env, n);
-        if (t >= 5 && t < 100) { return t; }
+        if (tuple_is_ty(t) == 1) { return t; }
+        if (ty_is_struct(t) == 1) { return t; }
         if (t == 4) {
             var el = ve_lookup_elem(env, n);
-            if (el >= 5 && el < 100) { return el; }
+            if (ty_is_struct(el) == 1) { return el; }
+        }
+        // Global pointer statics are initialized outside the local VarEnv.
+        // Preserve their nominal element type when they are copied into a
+        // local, otherwise a field access falls back to the ambiguous
+        // name-only offset search and can be rejected or mislaid.
+        var static_type = static_by_name(g_backend_type_statics, n);
+        if (static_type != null) {
+            if (static_type.isextern != 3) {
+                if (static_type.ty == 4 && ty_is_struct(static_type.elem) == 1) { return static_type.elem; }
+                if (ty_is_struct(static_type.ty) == 1) { return static_type.ty; }
+            }
         }
         return 0;
     }
     if (tag == 4) {
         var fname = "";
-        match (e) { ECall(f, a) => { fname = f; } _ => {} }
+        var args4 = ENull;
+        match (e) { ECall(f, a) => { fname = f; args4 = a; } _ => {} }
+        if (strcmp(fname, "__ore_module_call") == 0) {
+            var ref_type = nth_arg(args4, 0);
+            var mid_type = -1; var lid_type = -1;
+            match (ref_type) { EModuleRef(mt, dt) => { mid_type = mt; lid_type = dt; } _ => {} }
+            var module_sig_type = module_fn_by_identity(fns, mid_type, lid_type);
+            if (module_sig_type == null) { return backend_module_identity_type_fail(); }
+            if (ty_is_struct(module_sig_type.ret) == 1) { return module_sig_type.ret; }
+            if (module_sig_type.ret == 4 && ty_is_struct(module_sig_type.retelem) == 1) { return module_sig_type.retelem; }
+            return 0;
+        }
+        if (strcmp(fname, "__ore_module_value") == 0) {
+            var ref_value_type = nth_arg(args4, 0);
+            var mid_value_type = -1; var lid_value_type = -1;
+            match (ref_value_type) { EModuleRef(mv, dv) => { mid_value_type = mv; lid_value_type = dv; } _ => {} }
+            var module_value_sig_type = module_fn_by_identity(fns, mid_value_type, lid_value_type);
+            if (module_value_sig_type != null) { return sig_to_fnptr(module_value_sig_type); }
+            var module_value_static_type = static_by_module_identity(g_backend_type_statics, mid_value_type, lid_value_type);
+            if (module_value_static_type != null) {
+                if (module_value_static_type.isextern == 3) { return backend_module_identity_type_fail(); }
+                return module_value_static_type.ty;
+            }
+            return backend_module_identity_type_fail();
+        }
+        // Typed null/pointer wrappers are represented as one-argument calls
+        // in the AST. For field layout, retain the nominal pointee identity;
+        // treating ptr<T>(null) as int would re-enter the ambiguous
+        // name-only field-offset fallback.
+        var wrapped_ty = resolve_type(fname, structs, null);
+        if (wrapped_ty == 4) {
+            var wrapped_elem = ptr_elem_from_name(fname, structs);
+            if (ty_is_struct(wrapped_elem) == 1) { return wrapped_elem; }
+        }
+        if (strcmp(fname, "__tuple2") == 0 && count_args(args4) == 2) {
+            return tuple_intern(expr_type_id(nth_arg(args4, 0), env, structs, fns), expr_type_id(nth_arg(args4, 1), env, structs, fns));
+        }
+        var tuple_named = resolve_type(fname, structs, null);
+        if (tuple_is_ty(tuple_named) == 1) { return tuple_named; }
         var sreg = b_struct_by_name(structs, fname);
         if (sreg != null) {
             return struct_type_id(structs, fname);
         }
         var sig = lookup_fn(fns, fname);
         if (sig == null) { return 0; }
-        if (sig.ret >= 5 && sig.ret < 100) {
+        if (ty_is_struct(sig.ret) == 1) {
             return sig.ret;
         }
         if (sig.ret == 4) {
-            if (sig.retelem >= 5 && sig.retelem < 100) { return sig.retelem; }
+            if (ty_is_struct(sig.retelem) == 1) { return sig.retelem; }
         }
         return 0;
     }
@@ -556,13 +824,18 @@ fn expr_type_id(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>)
         var a = ENull; var f = "";
         match (e) { EFieldGet(x, y) => { a = x; f = y; } _ => {} }
         var sid = expr_type_id(a, env, structs, fns);
+        if (tuple_is_ty(sid) == 1) {
+            if (strcmp(f, "0") == 0) { return tuple_elem(sid, 0); }
+            if (strcmp(f, "1") == 0) { return tuple_elem(sid, 1); }
+            return 0;
+        }
         if (sid > 0) {
             var ft = field_type(structs, sid, f);
             if (ft == 4) {
                 var el = field_elem_id(structs, sid, f);
-                if (el >= 5 && el < 100) { return el; }
+                if (ty_is_struct(el) == 1) { return el; }
             }
-            if (ft >= 5 && ft < 100) { return ft; }
+            if (ty_is_struct(ft) == 1) { return ft; }
         }
         return 0;
     }
@@ -573,10 +846,22 @@ fn expr_type_id(e: Expr, env: VarEnv, structs: ptr<StructDecl>, fns: ptr<FnSig>)
 
 
 // ---------------- expression codegen ----------------
-// emit_expr(e, c, slot): compute e's value into [x29, #16+8*slot].
+// emit_expr(e, c, slot): compute e's value into [sp, #16+8*slot].
 // Binop codes: 0 add 1 sub 2 mul 3 div 6 neg 7 not 10..15 cmp 20 and 21 or.
 // Slice 1: int literals, bool literals, binops. Variables/calls/strings are
 // handled by the statement emitter assigning slots; slice 2 extends this.
+
+fn backend_module_linkage(sig: ptr<FnSig>) -> str {
+    if (sig.module_id >= 0 && sig.id >= 0) {
+        if (sig.module_is_root == 1) { return sig.local_name; }
+        return module_fn_linkage(sig.module_id, sig.local_decl_id);
+    }
+    return sig.name;
+}
+
+fn backend_module_identity_fail(c: Ctx) -> Ctx {
+    return c_emit(c, ".fzerr unresolved module declaration identity\n");
+}
 
 fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
     var c2 = c;
@@ -594,36 +879,131 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         EFieldGet(a, f) => { tag = 9; }
         _ => { tag = 99; }
     }
+    if (tag == 4) {
+        var module_fname = "";
+        var module_args = ENull;
+        match (e) { ECall(f, a) => { module_fname = f; module_args = a; } _ => {} }
+        if (strcmp(module_fname, "__ore_module_value") == 0) {
+            var module_ref_value = nth_arg(module_args, 0);
+            var module_id_value = -1; var local_decl_id_value = -1;
+            match (module_ref_value) { EModuleRef(m, d) => { module_id_value = m; local_decl_id_value = d; } _ => {} }
+            var module_value_sig = module_fn_by_identity(c2.fns, module_id_value, local_decl_id_value);
+            if (module_value_sig == null) {
+                var module_value_static = static_by_module_identity(c2.statics, module_id_value, local_decl_id_value);
+                if (module_value_static == null) { return backend_module_identity_fail(c2); }
+                if (module_value_static.isextern == 3) { return backend_module_identity_fail(c2); }
+                if (module_value_static.isextern == 2) { return emit_load_int(c2, slot, module_value_static.init); }
+                var module_static_linkage = static_linkage_name(module_value_static);
+                c2 = c_emit(c2, "    adrp x9, _");
+                c2 = c_emit(c2, module_static_linkage);
+                c2 = c_emit(c2, "@PAGE\n    add x9, x9, _");
+                c2 = c_emit(c2, module_static_linkage);
+                c2 = c_emit(c2, "@PAGEOFF\n    ldr x9, [x9]\n    str x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (slot + 1));
+                c2 = c_emit(c2, "]\n");
+                return c2;
+            }
+            var module_value_linkage = backend_module_linkage(module_value_sig);
+            c2 = c_emit(c2, "    adrp x9, _");
+            c2 = c_emit(c2, module_value_linkage);
+            c2 = c_emit(c2, "@PAGE\n    add x9, x9, _");
+            c2 = c_emit(c2, module_value_linkage);
+            c2 = c_emit(c2, "@PAGEOFF\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+        if (strcmp(module_fname, "__ore_module_call") == 0) {
+            var module_ref_call = nth_arg(module_args, 0);
+            var module_id_call = -1; var local_decl_id_call = -1;
+            match (module_ref_call) { EModuleRef(m2, d2) => { module_id_call = m2; local_decl_id_call = d2; } _ => {} }
+            var module_call_sig = module_fn_by_identity(c2.fns, module_id_call, local_decl_id_call);
+            if (module_call_sig == null) { return backend_module_identity_fail(c2); }
+            var module_call_args = drop_first_arg(module_args);
+            var module_argbase = c2.temp_base + c2.ntemp;
+            var module_argc = count_args(module_call_args);
+            c2.ntemp = c2.ntemp + module_argc;
+            var module_i = 0;
+            var module_cur = module_call_args;
+            while (module_i < module_argc) {
+                var module_h = ENull; var module_t = ENull;
+                match (module_cur) { ECons(x, y) => { module_h = x; module_t = y; } _ => {} }
+                c2 = emit_expr(module_h, c2, module_argbase + module_i, env);
+                module_i = module_i + 1;
+                module_cur = module_t;
+            }
+            var module_j = 0;
+            while (module_j < module_argc) {
+                c2 = c_emit(c2, "    ldr x");
+                c2 = c_emit_i(c2, module_j);
+                c2 = c_emit(c2, ", [sp, #");
+                c2 = c_emit_i(c2, 8 * (module_argbase + module_j + 1));
+                c2 = c_emit(c2, "]\n");
+                module_j = module_j + 1;
+            }
+            c2 = c_emit(c2, "    bl _");
+            c2 = c_emit(c2, backend_module_linkage(module_call_sig));
+            c2 = c_emit(c2, "\n    str x0, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
+    }
     if (tag == 9) {
         // a.f : load [a + off] where off is the field's byte offset
         var a = ENull; var f = "";
         match (e) { EFieldGet(x, y) => { a = x; f = y; } _ => {} }
-        var off = field_offset_any(c2.structs, f);
+        // Primary: resolve the offset from the base expression's STRUCT type.
+        // Fallback: when the base type cannot be inferred, a name-only lookup
+        // is safe only if the field name maps to one byte offset everywhere;
+        // an ambiguous name is rejected loudly instead of silently picking an
+        // unrelated struct's offset (C1: VarInfo.next=32 shadowed FnSig.next=40).
+        var off = -1;
+        var sid = expr_type_id(a, env, c2.structs, c2.fns);
+        if (tuple_is_ty(sid) == 1) {
+            var tuple_index = -1;
+            if (strcmp(f, "0") == 0) { tuple_index = 0; }
+            if (strcmp(f, "1") == 0) { tuple_index = 1; }
+            if (tuple_index >= 0) {
+                var tuple_temp = c2.temp_base + c2.ntemp;
+                c2.ntemp = c2.ntemp + 1;
+                c2 = emit_expr(a, c2, tuple_temp, env);
+                c2 = c_emit(c2, "    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (tuple_temp + 1));
+                c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
+                c2 = c_emit_i(c2, tuple_index * 8);
+                c2 = c_emit(c2, "]\n    str x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (slot + 1));
+                c2 = c_emit(c2, "]\n");
+                return c2;
+            }
+        }
+        if (sid > 0) {
+            off = layout_field_offset(c2.structs, sid, f, c2.enums);
+        }
+        if (off < 0) {
+            off = field_offset_any_uniq(c2.structs, f, c2.enums);
+        }
         // The historical silent off<0 -> off=0 fallback is REMOVED.
         // Unknown fields are rejected by the frontend (parse) and by the IR
         // lowering (LOWER-FAIL) before this emitter runs; if either ever
         // regresses, emit an instruction the assembler rejects so the build
         // fails loudly instead of silently reading word 0 (FZ-FRONT-001).
         if (off < 0) {
-            c2 = c_emit(c2, ".fzerr unknown field '");
+            c2 = c_emit(c2, ".fzerr unknown field");
             c2 = c_emit(c2, f);
-            c2 = c_emit(c2, "'\n");
+            c2 = c_emit(c2, "n");
             return c2;
         }
-        var sid = expr_type_id(a, env, c2.structs, c2.fns);
-        if (sid > 0) {
-            var off2 = field_offset(c2.structs, sid, f);
-            if (off2 >= 0) { off = off2; }
-        }
-        var t0 = c2.temp_base + 8 + c2.ntemp;
+        var t0 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(a, c2, t0, env);
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t0);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t0 + 1));
         c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
         c2 = c_emit_i(c2, off);
-        c2 = c_emit(c2, "]\n    str x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "]\n    str x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (slot + 1));
         c2 = c_emit(c2, "]\n");
         return c2;
     }
@@ -631,13 +1011,13 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         // new Arr(n): malloc(n*8) bytes
         var sz = ENull;
         match (e) { EArrNew(x) => { sz = x; } _ => {} }
-        var t0 = c2.temp_base + 8 + c2.ntemp;
+        var t0 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(sz, c2, t0, env);
-        c2 = c_emit(c2, "    ldr x0, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t0);
-        c2 = c_emit(c2, "]\n    lsl x0, x0, #3\n    bl _malloc\n    str x0, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "    ldr x0, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t0 + 1));
+        c2 = c_emit(c2, "]\n    lsl x0, x0, #3\n    bl _malloc_or_die\n    str x0, [sp, #");
+        c2 = c_emit_i(c2, 8 * (slot + 1));
         c2 = c_emit(c2, "]\n");
         return c2;
     }
@@ -645,18 +1025,18 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         // a[i]: load [a + 8*i]
         var a = ENull; var i = ENull;
         match (e) { EIndex(x, y) => { a = x; i = y; } _ => {} }
-        var t0 = c2.temp_base + 8 + c2.ntemp;
+        var t0 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
-        var t1 = c2.temp_base + 8 + c2.ntemp;
+        var t1 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(a, c2, t0, env);
         c2 = emit_expr(i, c2, t1, env);
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t0);
-        c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t1);
-        c2 = c_emit(c2, "]\n    lsl x10, x10, #3\n    ldr x9, [x9, x10]\n    str x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t0 + 1));
+        c2 = c_emit(c2, "]\n    ldr x10, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t1 + 1));
+        c2 = c_emit(c2, "]\n    lsl x10, x10, #3\n    ldr x9, [x9, x10]\n    str x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (slot + 1));
         c2 = c_emit(c2, "]\n");
         return c2;
     }
@@ -675,8 +1055,8 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         c2 = c_emit(c2, l);
         c2 = c_emit(c2, "@PAGE\n    add x9, x9, ");
         c2 = c_emit(c2, l);
-        c2 = c_emit(c2, "@PAGEOFF\n    str x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "@PAGEOFF\n    str x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (slot + 1));
         c2 = c_emit(c2, "]\n");
         return c2;
     }
@@ -701,70 +1081,109 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
             // not a variable: maybe a zero-field enum variant used as a value
             var ereg = enum_with_variant(c2.enums, n);
             if (ereg != null) {
-                var sz = enum_size(ereg);
+                var sz = enum_size(ereg, c2.structs, c2.enums);
                 var tag = variant_tag(ereg, n);
-                var fb = c2.temp_base + 8 + c2.ntemp;
+                var fb = c2.temp_base + c2.ntemp;
                 c2.ntemp = c2.ntemp + 1;
                 c2 = emit_mov_imm(c2, "x0", sz);
-                c2 = c_emit(c2, "    bl _malloc\n    str x0, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * fb);
-                c2 = c_emit(c2, "]\n    ldr x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * fb);
+                c2 = c_emit(c2, "    bl _malloc_or_die\n    str x0, [sp, #");
+                c2 = c_emit_i(c2, 8 * (fb + 1));
+                c2 = c_emit(c2, "]\n    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (fb + 1));
                 c2 = c_emit(c2, "]\n");
                 c2 = emit_mov_imm(c2, "x10", tag);
-                c2 = c_emit(c2, "    str x10, [x9]\n    ldr x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * fb);
-                c2 = c_emit(c2, "]\n    str x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * slot);
+                c2 = c_emit(c2, "    str x10, [x9]\n    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (fb + 1));
+                c2 = c_emit(c2, "]\n    str x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (slot + 1));
                 c2 = c_emit(c2, "]\n");
                 return c2;
             }
+            // not a local — a static (global) read: address the slot
+            // (adrp@PAGE/add@PAGEOFF pair; a plain adr to __DATA is a Mach-O
+            // fixup the host assembler refuses) then load word 0.
+            var sd = static_by_name(c2.statics, n);
+            if (sd != null) {
+                if (sd.isextern == 3) { sd = null; }
+            }
+            if (sd != null) {
+                if (sd.isextern == 2) { return emit_load_int(c2, slot, sd.init); }
+                var static_linkage = static_linkage_name(sd);
+                c2 = c_emit(c2, "    adrp x9, _");
+                c2 = c_emit(c2, static_linkage);
+                c2 = c_emit(c2, "@PAGE\n    add x9, x9, _");
+                c2 = c_emit(c2, static_linkage);
+                c2 = c_emit(c2, "@PAGEOFF\n    ldr x9, [x9]\n    str x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (slot + 1));
+                c2 = c_emit(c2, "]\n");
+                return c2;
+            }
+            var cd = const_by_name(c2.statics, n);
+            if (cd != null) { return emit_load_int(c2, slot, cd.init); }
             // undefined variable: load zero (frontend should have caught it)
             return emit_load_int(c2, slot, 0);
         }
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * vslot);
-        c2 = c_emit(c2, "]\n    str x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (vslot + 1));
+        c2 = c_emit(c2, "]\n    str x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (slot + 1));
         c2 = c_emit(c2, "]\n");
         return c2;
     }
     if (tag == 3) {
         var op = -1; var a = ENull; var b = ENull;
         match (e) { EBin(o, x, y) => { op = o; a = x; b = y; } _ => {} }
+        if (op == 29) {
+            // M11.1 unary &: address of a static slot
+            var on = "";
+            var otag = -1;
+            match (b) { EVar(nm2) => { on = nm2; otag = 0; } _ => { otag = 99; } }
+            var sd = null;
+            if (otag == 0) { sd = static_by_name(c2.statics, on); }
+            if (sd == null) { return emit_load_int(c2, slot, 0); }
+            var static_linkage_addr = static_linkage_name(sd);
+            c2 = c_emit(c2, "    adrp x9, _");
+            c2 = c_emit(c2, static_linkage_addr);
+            c2 = c_emit(c2, "@PAGE\n    add x9, x9, _");
+            c2 = c_emit(c2, static_linkage_addr);
+            c2 = c_emit(c2, "@PAGEOFF\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n");
+            return c2;
+        }
         if (op == 6) {
             // unary minus: -b
             c2 = emit_expr(b, c2, slot, env);
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
-            c2 = c_emit(c2, "]\n    neg x9, x9\n    str x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n    neg x9, x9\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
         if (op == 7) {
             // unary not: !b
             c2 = emit_expr(b, c2, slot, env);
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
-            c2 = c_emit(c2, "]\n    eor x9, x9, #1\n    str x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n    eor x9, x9, #1\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
         if (op == 28) {
             // unary bitnot: ~b
             c2 = emit_expr(b, c2, slot, env);
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
-            c2 = c_emit(c2, "]\n    mvn x9, x9\n    str x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n    mvn x9, x9\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
-        var t1 = c2.temp_base + 8 + c2.ntemp;
+        var t1 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
-        var t2 = c2.temp_base + 8 + c2.ntemp;
+        var t2 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(a, c2, t1, env);
         c2 = emit_expr(b, c2, t2, env);
@@ -772,18 +1191,18 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         // the int result against 0 (matches the IR pipeline's lowering).
         if ((op == 12 || op == 13) && expr_is_str(a, env, c2.structs, c2.fns) == 1
             && expr_is_str(b, env, c2.structs, c2.fns) == 1) {
-            c2 = c_emit(c2, "    ldr x0, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * t1);
-            c2 = c_emit(c2, "]\n    ldr x1, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * t2);
+            c2 = c_emit(c2, "    ldr x0, [sp, #");
+            c2 = c_emit_i(c2, 8 * (t1 + 1));
+            c2 = c_emit(c2, "]\n    ldr x1, [sp, #");
+            c2 = c_emit_i(c2, 8 * (t2 + 1));
             c2 = c_emit(c2, "]\n    bl _strcmp\n    cmp x0, xzr\n    cset x0, ");
             if (op == 12) { c2 = c_emit(c2, "eq"); } else { c2 = c_emit(c2, "ne"); }
-            c2 = c_emit(c2, "\n    str x0, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "\n    str x0, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
-        return emit_int_op(c2, op, slot, t1, t2);
+        return emit_int_op(c2, op, slot, t1, t2, 0);
     }
     if (tag == 4) {
         var fname = "";
@@ -809,7 +1228,33 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
             argc = argc + 1;
             cur = t;
         }
-        var argbase = c2.temp_base + 32 + c2.ntemp;
+        // Type annotations are represented by the frontend as a one-argument
+        // wrapper call (for example ptr<Stmt>(value)). They carry no runtime
+        // operation for this source backend and must not become a symbol name
+        // such as _ptr<Stmt>, which is invalid assembly. Generic wrappers are
+        // distinguished from real struct constructors by their type syntax.
+        var is_type_wrapper = 0;
+        if (resolve_type(fname, c2.structs, c2.enums) >= 0) {
+            if (tuple_is_ty(resolve_type(fname, c2.structs, c2.enums)) == 1) { is_type_wrapper = 1; }
+            if (str_contains(fname, "<") == 1 || str_contains(fname, "[") == 1 || code(fname, 0) == 38) {
+                is_type_wrapper = 1;
+            }
+            if (strcmp(fname, "int") == 0 || strcmp(fname, "float") == 0 || strcmp(fname, "bool") == 0 || strcmp(fname, "str") == 0 || strcmp(fname, "ptr") == 0
+                || strcmp(fname, "i8") == 0 || strcmp(fname, "i16") == 0 || strcmp(fname, "i32") == 0 || strcmp(fname, "i64") == 0
+                || strcmp(fname, "u8") == 0 || strcmp(fname, "u16") == 0 || strcmp(fname, "u32") == 0 || strcmp(fname, "u64") == 0
+                || strcmp(fname, "isize") == 0 || strcmp(fname, "usize") == 0 || strcmp(fname, "char") == 0
+                || strcmp(fname, "f32") == 0 || strcmp(fname, "f64") == 0) {
+                is_type_wrapper = 1;
+            }
+        }
+        if (is_type_wrapper == 1 && argc == 1) {
+            var inner = nth_arg(args, 0);
+            var is_sentinel = 0;
+            match (inner) { ENull => { is_sentinel = 1; } _ => {} }
+            if (is_sentinel == 1) { return emit_load_int(c2, slot, 0); }
+            return emit_expr(inner, c2, slot, env);
+        }
+        var argbase = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + argc;
         ai = 0;
         cur = args;
@@ -827,18 +1272,47 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         while (j < argc) {
             c2 = c_emit(c2, "    ldr x");
             c2 = c_emit_i(c2, j);
-            c2 = c_emit(c2, ", [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * (argbase + j));
+            c2 = c_emit(c2, ", [sp, #");
+            c2 = c_emit_i(c2, 8 * (argbase + j + 1));
             c2 = c_emit(c2, "]\n");
             j = j + 1;
+        }
+        var direct_sig = lookup_fn_in_module(c2.fns, fname, c2.module_id);
+        var direct_linkage = fname;
+        if (direct_sig != null) { direct_linkage = backend_module_linkage(direct_sig); }
+        var callee_slot = ve_lookup_slot(env, fname);
+        var is_indirect = 0;
+        if (callee_slot >= 0) {
+            if (is_fnptr_ty(ve_lookup_ty(env, fname)) == 1) { is_indirect = 1; }
+        }
+        if (strcmp(fname, "__tuple2") == 0 && argc == 2) {
+            var tuple_fb = c2.temp_base + c2.ntemp;
+            c2.ntemp = c2.ntemp + 1;
+            c2 = emit_mov_imm(c2, "x0", 16);
+            c2 = c_emit(c2, "    bl _malloc_or_die\n    str x0, [sp, #");
+            c2 = c_emit_i(c2, 8 * (tuple_fb + 1));
+            c2 = c_emit(c2, "]\n    ldr x10, [sp, #");
+            c2 = c_emit_i(c2, 8 * (tuple_fb + 1));
+            c2 = c_emit(c2, "]\n    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (argbase + 1));
+            c2 = c_emit(c2, "]\n    str x9, [x10]\n    ldr x10, [sp, #");
+            c2 = c_emit_i(c2, 8 * (tuple_fb + 1));
+            c2 = c_emit(c2, "]\n    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (argbase + 2));
+            c2 = c_emit(c2, "]\n    str x9, [x10, #8]\n    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (tuple_fb + 1));
+            c2 = c_emit(c2, "]\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
+            c2 = c_emit(c2, "]\n");
+            return c2;
         }
         // int()/float() are identity casts (floats are int-backed): copy the
         // single arg slot to the result slot directly, no call emitted.
         if ((strcmp(fname, "int") == 0 || strcmp(fname, "float") == 0) && argc == 1) {
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * argbase);
-            c2 = c_emit(c2, "]\n    str x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (argbase + 1));
+            c2 = c_emit(c2, "]\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
@@ -846,64 +1320,68 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
         // str tag@0, str payloads at 8+8*i (args in source order)
         var ereg = enum_with_variant(c2.enums, fname);
         if (ereg != null) {
-            var sz = enum_size(ereg);
+            var sz = enum_size(ereg, c2.structs, c2.enums);
             var tag = variant_tag(ereg, fname);
-            var fb = c2.temp_base + 8 + c2.ntemp;
+            var fb = c2.temp_base + c2.ntemp;
             c2.ntemp = c2.ntemp + 1;
             c2 = emit_mov_imm(c2, "x0", sz);
-            c2 = c_emit(c2, "    bl _malloc\n    str x0, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * fb);
-            c2 = c_emit(c2, "]\n    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "    bl _malloc_or_die\n    str x0, [sp, #");
+            c2 = c_emit_i(c2, 8 * (fb + 1));
+            c2 = c_emit(c2, "]\n    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (fb + 1));
             c2 = c_emit(c2, "]\n");
             c2 = emit_mov_imm(c2, "x10", tag);
             c2 = c_emit(c2, "    str x10, [x9]\n");
             var ei = 0;
             while (ei < argc) {
-                c2 = c_emit(c2, "    ldr x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * fb);
-                c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * (argbase + ei));
+                c2 = c_emit(c2, "    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (fb + 1));
+                c2 = c_emit(c2, "]\n    ldr x10, [sp, #");
+                c2 = c_emit_i(c2, 8 * (argbase + ei + 1));
                 c2 = c_emit(c2, "]\n    str x10, [x9, #");
                 c2 = c_emit_i(c2, 8 + 8 * ei);
                 c2 = c_emit(c2, "]\n");
                 ei = ei + 1;
             }
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * fb);
-            c2 = c_emit(c2, "]\n    str x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (fb + 1));
+            c2 = c_emit(c2, "]\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
-        // struct construction: name is a struct; malloc size, store fields at
-        // 8*index (declaration order; args were parsed in source order)
+        // struct construction: malloc the canonical packed size and store
+        // each field at its packed offset (S1.3 layout canon). The registries
+        // must be the real ones: nested struct-valued fields resolve through
+        // them, and a null registry would silently count a nested field as
+        // one word (the flat-era constructor/accessor split).
         var sreg = b_struct_by_name(c2.structs, fname);
         if (sreg != null) {
-            var sz = struct_size(sreg);
-            var fb = c2.temp_base + 8 + c2.ntemp;
+            var sz = layout_struct_size(sreg, c2.structs, c2.enums);
+            var fb = c2.temp_base + c2.ntemp;
             c2.ntemp = c2.ntemp + 1;
             c2 = emit_mov_imm(c2, "x0", sz);
-            c2 = c_emit(c2, "    bl _malloc\n    str x0, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * fb);
+            c2 = c_emit(c2, "    bl _malloc_or_die\n    str x0, [sp, #");
+            c2 = c_emit_i(c2, 8 * (fb + 1));
             c2 = c_emit(c2, "]\n");
             var fi = 0;
             var fac = args;
             while (fi < argc) {
-                // field index fi -> byte offset 8*fi (declaration order)
-                c2 = c_emit(c2, "    ldr x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * fb);
-                c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * (argbase + fi));
+                // field fi -> canonical packed byte offset (declaration order)
+                var foff = layout_field_offset_by_index(sreg, fi, c2.structs, c2.enums);
+                c2 = c_emit(c2, "    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (fb + 1));
+                c2 = c_emit(c2, "]\n    ldr x10, [sp, #");
+                c2 = c_emit_i(c2, 8 * (argbase + fi + 1));
                 c2 = c_emit(c2, "]\n    str x10, [x9, #");
-                c2 = c_emit_i(c2, 8 * fi);
+                c2 = c_emit_i(c2, foff);
                 c2 = c_emit(c2, "]\n");
                 fi = fi + 1;
             }
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * fb);
-            c2 = c_emit(c2, "]\n    str x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * slot);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (fb + 1));
+            c2 = c_emit(c2, "]\n    str x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (slot + 1));
             c2 = c_emit(c2, "]\n");
             return c2;
         }
@@ -923,7 +1401,7 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
             }
             var isstr = expr_is_str(nth_arg(args, 0), env, c2.structs, c2.fns);
             // FZ-FRONT-010: print(bool) emits "true"/"false".
-            var isbool = expr_is_bool(nth_arg(args, 0), env, c2.structs, c2.fns);
+            var isbool = expr_is_bool(nth_arg(args, 0), env, c2.structs, c2.fns, c2.statics);
             c2 = c_emit(c2, "    mov x1, x0\n    str x1, [sp]\n");
             if (isbool == 1) {
                 // select Lstr_true/Lstr_false by the value in x1
@@ -954,15 +1432,26 @@ fn emit_expr(e: Expr, c: Ctx, slot: int, env: VarEnv) -> Ctx {
             c2 = c_emit(c2, "    ldrb w0, [x0, x1]\n");
         } else if (strcmp(fname, "slice") == 0) {
             c2 = c_emit(c2, "    bl _ore_slice\n");
+        } else if (is_indirect == 1) {
+            c2 = c_emit(c2, "    ldr x16, [sp, #");
+            c2 = c_emit_i(c2, 8 * (callee_slot + 1));
+            c2 = c_emit(c2, "]\n    blr x16\n");
         } else {
             c2 = c_emit(c2, "    bl _");
-            c2 = c_emit(c2, fname);
+            c2 = c_emit(c2, direct_linkage);
             c2 = c_emit(c2, "\n");
         }
-        c2 = c_emit(c2, "    str x0, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * slot);
+        c2 = c_emit(c2, "    str x0, [sp, #");
+        c2 = c_emit_i(c2, 8 * (slot + 1));
         c2 = c_emit(c2, "]\n");
         return c2;
+    }
+    // ENull is the zero/null sentinel used for recursive AST lists and for
+    // unary-expression placeholders. It is a null pointer at runtime, so a
+    // missing expression must still materialize a deterministic zero rather
+    // than leaving the destination slot uninitialized.
+    if (tag == 99) {
+        return emit_load_int(c2, slot, 0);
     }
     return c2;
 }
@@ -1006,22 +1495,57 @@ fn emit_mov_imm(c: Ctx, reg: str, v: int) -> Ctx {
     return c2;
 }
 
-fn emit_load_int(c: Ctx, slot: int, v: int) -> Ctx {
+// Stack-slot accesses use the AArch64 scaled-immediate form while it is
+// encodable and materialize the address otherwise. Both the direct frontend
+// backend and the IR backend share these helpers, so a large self-hosted
+// compiler frame cannot silently emit an assembler-invalid [sp,#N] access.
+// The common limit is target_mem_ldr_max_w: valid for both 32-bit and
+// 64-bit loads/stores (the latter could reach target_mem_ldr_max, but does
+// not need a second path).
+fn emit_slot_load(c: Ctx, reg: str, off: int) -> Ctx {
     var c2 = c;
-    c2 = emit_mov_imm(c2, "x9", v);
-    c2 = c_emit(c2, "    str x9, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * slot);
-    c2 = c_emit(c2, "]\n");
+    if (target_mem_ldr_ok_w(off) == 1) {
+        c2 = c_emit(c2, "    ldr ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    c2 = emit_mov_imm(c2, "x16", off);
+    c2 = c_emit(c2, "    add x16, sp, x16\n    ldr ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", [x16]\n");
     return c2;
 }
 
-fn emit_int_op(c: Ctx, op: int, slot: int, a: int, b: int) -> Ctx {
+fn emit_slot_store(c: Ctx, reg: str, off: int) -> Ctx {
     var c2 = c;
-    c2 = c_emit(c2, "    ldr x9, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * a);
-    c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * b);
-    c2 = c_emit(c2, "]\n");
+    if (target_mem_ldr_ok_w(off) == 1) {
+        c2 = c_emit(c2, "    str ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    c2 = emit_mov_imm(c2, "x16", off);
+    c2 = c_emit(c2, "    add x16, sp, x16\n    str ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", [x16]\n");
+    return c2;
+}
+
+fn emit_load_int(c: Ctx, slot: int, v: int) -> Ctx {
+    var c2 = c;
+    c2 = emit_mov_imm(c2, "x9", v);
+    return emit_slot_store(c2, "x9", 8 * (slot + 1));
+}
+
+fn emit_int_op(c: Ctx, op: int, slot: int, a: int, b: int, usign: int) -> Ctx {
+    var c2 = c;
+    c2 = emit_slot_load(c2, "x9", 8 * (a + 1));
+    c2 = emit_slot_load(c2, "x10", 8 * (b + 1));
     if (op == 0) { c2 = c_emit(c2, "    add x9, x9, x10\n"); }
     if (op == 1) { c2 = c_emit(c2, "    sub x9, x9, x10\n"); }
     if (op == 2) { c2 = c_emit(c2, "    mul x9, x9, x10\n"); }
@@ -1038,14 +1562,24 @@ fn emit_int_op(c: Ctx, op: int, slot: int, a: int, b: int) -> Ctx {
     if (op == 27) { c2 = c_emit(c2, "    sdiv x11, x9, x10\n    msub x9, x10, x11, x9\n"); }
     if (op == 12) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, eq\n"); }
     if (op == 13) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ne\n"); }
-    if (op == 10) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, lt\n"); }
-    if (op == 11) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, gt\n"); }
-    if (op == 14) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, le\n"); }
-    if (op == 15) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ge\n"); }
-    c2 = c_emit(c2, "    str x9, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * slot);
-    c2 = c_emit(c2, "]\n");
-    return c2;
+    // unsigned ordered compares select lo/hi/ls/hs (usign == 1)
+    if (op == 10) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, lo\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, lt\n"); }
+    }
+    if (op == 11) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, hi\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, gt\n"); }
+    }
+    if (op == 14) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ls\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, le\n"); }
+    }
+    if (op == 15) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, hs\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ge\n"); }
+    }
+    return emit_slot_store(c2, "x9", 8 * (slot + 1));
 }
 
 // ---------------- statement codegen ----------------
@@ -1056,7 +1590,7 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
     var c2 = c;
     // Temps are only live within a single statement: reset the per-statement
     // temp counter here so a function with many statements never overruns its
-    // temp region (nlocals + 256 frame budget). Match subject/tag/bind slots
+    // temp region. Match subject/tag/bind slots
     // live in a separate persistent region (see emit_match / mtemp).
     c2.ntemp = 0;
     var env = env;
@@ -1076,6 +1610,7 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         SBreak => { tag = 7; }
         SContinue => { tag = 8; }
         SNop => { tag = 9; }
+        SBlock(_) => { tag = 13; }
         _ => { tag = 9; }
     }
     if (tag == 0) {
@@ -1096,7 +1631,7 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         // record the local's slot and type so EVar/print can resolve it:
         // 2 = bool, 3 = str, 5+ = struct type id
         var ty = 0;
-        if (expr_is_bool(e, env, c2.structs, c2.fns) == 1) { ty = 2; }
+        if (expr_is_bool(e, env, c2.structs, c2.fns, c2.statics) == 1) { ty = 2; }
         if (expr_is_str(e, env, c2.structs, c2.fns) == 1) { ty = 3; }
         var stid = expr_type_id(e, env, c2.structs, c2.fns);
         if (stid > 0) { ty = stid; }
@@ -1108,18 +1643,49 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         var e = ENull;
         match (s) { SAssign(x, y) => { n = x; e = y; } _ => {} }
         var vslot = ve_lookup_slot(env, n);
-        if (vslot < 0) { vslot = next_slot; }
+        if (vslot < 0) {
+            // assignment to a static (global) — store to the named
+            // slot instead of dropping the value into a fresh local slot
+            var sd = static_by_name(c2.statics, n);
+            if (sd != null) {
+                var tslot = c2.temp_base + c2.ntemp;
+                c2.ntemp = c2.ntemp + 1;
+                c2 = emit_expr(e, c2, tslot, env);
+                var static_linkage_store = static_linkage_name(sd);
+                c2 = c_emit(c2, "    adrp x9, _");
+                c2 = c_emit(c2, static_linkage_store);
+                c2 = c_emit(c2, "@PAGE\n    add x9, x9, _");
+                c2 = c_emit(c2, static_linkage_store);
+                c2 = c_emit(c2, "@PAGEOFF\n    ldr x10, [sp, #");
+                c2 = c_emit_i(c2, 8 * (tslot + 1));
+                c2 = c_emit(c2, "]\n    str x10, [x9]\n");
+                return c2;
+            }
+            vslot = next_slot;
+        }
         c2 = emit_expr(e, c2, vslot, env);
+        // C1: propagate the assigned expression's type onto the local so
+        // later field access resolves against the real struct (the
+        // declare-then-assign idiom: `var x = null; x = <ptr>; x.f`). Without
+        // this, x keeps its declaration type (0 from `null`) and EFieldGet
+        // falls back to the ambiguous name-only field_offset_any lookup,
+        // silently emitting the wrong byte offset.
+        // ve_update_ty mutates the EXISTING env node so a type refined inside
+        // a loop body is not rolled back by the body's env-head restore.
+        var aty = expr_type_id(e, env, c2.structs, c2.fns);
+        if (aty > 0) {
+            ve_update_ty(env, n, aty, 0);
+        }
         return c2;
     }
     if (tag == 3) {
         var e = ENull;
         match (s) { SReturn(x) => { e = x; } _ => {} }
-        var rslot = c2.temp_base + 8 + c2.ntemp;
+        var rslot = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(e, c2, rslot, env);
-        c2 = c_emit(c2, "    ldr x0, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * rslot);
+        c2 = c_emit(c2, "    ldr x0, [sp, #");
+        c2 = c_emit_i(c2, 8 * (rslot + 1));
         c2 = c_emit(c2, "]\n    b ");
         c2 = c_emit(c2, epi);
         c2 = c_emit(c2, "\n");
@@ -1128,7 +1694,7 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
     if (tag == 4) {
         var e = ENull;
         match (s) { SExpr(x) => { e = x; } _ => {} }
-        var eslot = c2.temp_base + 8 + c2.ntemp;
+        var eslot = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         return emit_expr(e, c2, eslot, env);
     }
@@ -1138,24 +1704,26 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         var ltrue = c_fresh_label(c2);
         var lend = c_fresh_label(c2);
         // eval cond into a fresh temp slot (never a local's slot), branch
-        var cslot = c2.temp_base + 8 + c2.ntemp;
+        var cslot = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(cc, c2, cslot, env);
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * cslot);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (cslot + 1));
         c2 = c_emit(c2, "]\n    cbnz x9, ");
         c2 = c_emit(c2, ltrue);
         c2 = c_emit(c2, "\n");
         var nl = count_locals(a);
         // branch locals are scoped: restore the env head afterwards
         var saved_head5 = env.head;
-        c2 = emit_stmt(b, c2, next_slot + 1, env, epi);
+        // The condition uses the derived scratch stream, not a local slot;
+        // keep branch locals within the local count reported by count_locals.
+        c2 = emit_stmt(b, c2, next_slot, env, epi);
         c2 = c_emit(c2, "    b ");
         c2 = c_emit(c2, lend);
         c2 = c_emit(c2, "\n");
         c2 = c_emit(c2, ltrue);
         c2 = c_emit(c2, ":\n");
-        c2 = emit_stmt(a, c2, next_slot + 1, env, epi);
+        c2 = emit_stmt(a, c2, next_slot, env, epi);
         env.head = saved_head5;
         c2 = c_emit(c2, lend);
         c2 = c_emit(c2, ":\n");
@@ -1174,17 +1742,19 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         c2.lcont = ltop;
         c2 = c_emit(c2, ltop);
         c2 = c_emit(c2, ":\n");
-        var cslot = c2.temp_base + 8 + c2.ntemp;
+        var cslot = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(cc, c2, cslot, env);
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * cslot);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (cslot + 1));
         c2 = c_emit(c2, "]\n    cbz x9, ");
         c2 = c_emit(c2, lend);
         c2 = c_emit(c2, "\n");
         // body locals are scoped to the loop body: restore the env head after
         var saved_head6 = env.head;
-        c2 = emit_stmt(b, c2, next_slot + 1, env, epi);
+        // The loop condition is temporary storage, so it must not consume a
+        // local-slot index that count_locals did not reserve.
+        c2 = emit_stmt(b, c2, next_slot, env, epi);
         env.head = saved_head6;
         c2 = c_emit(c2, "    b ");
         c2 = c_emit(c2, ltop);
@@ -1213,6 +1783,18 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         }
         return c2;
     }
+    if (tag == 13) {
+        // bare block executes inline. Body locals are scoped:
+        // restore the env head afterwards like if-arms and loop bodies,
+        // with the same next_slot overlay discipline (count_locals sizes
+        // the frame for the body's demand).
+        var emitBlk = SNop;
+        match (s) { SBlock(x) => { emitBlk = x; } _ => {} }
+        var saved_head_blk = env.head;
+        c2 = emit_stmt(emitBlk, c2, next_slot, env, epi);
+        env.head = saved_head_blk;
+        return c2;
+    }
     if (tag == 10) {
         // a[i] = v : [a + 8*i] = v. The frontend stores the full postfix as
         // `a` (an EIndex node) with the index field ENull; extract base/idx.
@@ -1235,21 +1817,21 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
             base = b2;
             idx = i2;
         }
-        var t0 = c2.temp_base + 8 + c2.ntemp;
+        var t0 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
-        var t1 = c2.temp_base + 8 + c2.ntemp;
+        var t1 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
-        var t2 = c2.temp_base + 8 + c2.ntemp;
+        var t2 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(base, c2, t0, env);
         c2 = emit_expr(idx, c2, t1, env);
         c2 = emit_expr(v, c2, t2, env);
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t0);
-        c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t1);
-        c2 = c_emit(c2, "]\n    ldr x11, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t2);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t0 + 1));
+        c2 = c_emit(c2, "]\n    ldr x10, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t1 + 1));
+        c2 = c_emit(c2, "]\n    ldr x11, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t2 + 1));
         c2 = c_emit(c2, "]\n    lsl x10, x10, #3\n    str x11, [x9, x10]\n");
         return c2;
     }
@@ -1257,31 +1839,37 @@ fn emit_stmt(s: Stmt, c: Ctx, next_slot: int, env: VarEnv, epi: str) -> Ctx {
         // a.f = v : [a + off] = v
         var a = ENull; var f = ""; var v = ENull;
         match (s) { SFieldSet(x, y, z) => { a = x; f = y; v = z; } _ => {} }
-        var off = field_offset_any(c2.structs, f);
+        // Mirrors the EFieldGet resolution order: the base expression's struct
+        // type is authoritative; the name-only lookup is used only when the
+        // base type is not inferable, and is rejected if the field name is
+        // ambiguous across structs (C1).
+        var off = -1;
+        var sid = expr_type_id(a, env, c2.structs, c2.fns);
+        if (sid > 0) {
+            off = layout_field_offset(c2.structs, sid, f, c2.enums);
+        }
+        if (off < 0) {
+            off = field_offset_any_uniq(c2.structs, f, c2.enums);
+        }
         // See the EFieldGet note — the silent off=0 fallback for
         // unknown fields is removed; reject loudly if the frontend ever
         // regresses (FZ-FRONT-002).
         if (off < 0) {
-            c2 = c_emit(c2, ".fzerr unknown field '");
+            c2 = c_emit(c2, ".fzerr unknown field");
             c2 = c_emit(c2, f);
-            c2 = c_emit(c2, "'\n");
+            c2 = c_emit(c2, "n");
             return c2;
         }
-        var sid = expr_type_id(a, env, c2.structs, c2.fns);
-        if (sid > 0) {
-            var off2 = field_offset(c2.structs, sid, f);
-            if (off2 >= 0) { off = off2; }
-        }
-        var t0 = c2.temp_base + 8 + c2.ntemp;
+        var t0 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
-        var t1 = c2.temp_base + 8 + c2.ntemp;
+        var t1 = c2.temp_base + c2.ntemp;
         c2.ntemp = c2.ntemp + 1;
         c2 = emit_expr(a, c2, t0, env);
         c2 = emit_expr(v, c2, t1, env);
-        c2 = c_emit(c2, "    ldr x9, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t0);
-        c2 = c_emit(c2, "]\n    ldr x10, [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * t1);
+        c2 = c_emit(c2, "    ldr x9, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t0 + 1));
+        c2 = c_emit(c2, "]\n    ldr x10, [sp, #");
+        c2 = c_emit_i(c2, 8 * (t1 + 1));
         c2 = c_emit(c2, "]\n    str x10, [x9, #");
         c2 = c_emit_i(c2, off);
         c2 = c_emit(c2, "]\n");
@@ -1310,21 +1898,53 @@ fn count_params(p: ptr<Param>) -> int {
 // match statement codegen: arms is a typed ptr<MatchArm> so field access works.
 fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarEnv, epi: str) -> Ctx {
     var c2 = c;
+    var saved_mtemp = c2.mtemp;
     // binds are scoped to the match arms: snapshot the env head and restore it
     // at the end so arm bind names never shadow outer locals/params afterwards
     // (mirrors the Rust backend's per-arm push_scope/pop_scope).
     var saved_head = env.head;
-    // Subject, tag and payload binds must survive the arm bodies, which reset
-    // the per-statement temp counter (ntemp). Use the monotonic mtemp region.
-    var s0 = c2.temp_base + 8 + c2.mtemp;
+    var lend = c_fresh_label(c2);
+    var lbase = c_fresh_label(c2);
+    var null_label = c_fresh_label(c2);
+    var miss_label = c_fresh_label(c2);
+    var null_index = -1;
+    var scan_index = 0;
+    var scan_any_wild = 0;
+    var scan_arm = arms;
+    while (scan_arm != null) {
+        if (strcmp(scan_arm.variant, "_") == 0) {
+            scan_any_wild = 1;
+        } else {
+            if (strcmp(scan_arm.variant, "ENull") == 0 || strcmp(scan_arm.variant, "ENullPtr") == 0) {
+                null_index = scan_index;
+            }
+            scan_index = scan_index + 1;
+        }
+        scan_arm = scan_arm.next;
+    }
+    if (c2.mtemp + 2 > c2.match_words) {
+        print("COMPILE ERROR: match temp analysis under-sized: mtemp=");
+        print(itoa(c2.mtemp));
+        print(" demand=");
+        print(itoa(c2.match_words));
+        print("\n");
+        return c2;
+    }
+    // Subject, tag and binds must survive arm bodies, so mtemp starts after
+    // the per-function scratch region computed from the AST. Reusing a match
+    // binding slot while an expression still needs it corrupts the value and
+    // can turn a valid self-hosted compile into a host crash.
+    var s0 = c2.match_base + c2.mtemp;
     c2.mtemp = c2.mtemp + 1;
-    var st = c2.temp_base + 8 + c2.mtemp;
+    var st = c2.match_base + c2.mtemp;
     c2.mtemp = c2.mtemp + 1;
     c2 = emit_expr(subj, c2, s0, env);
-    c2 = c_emit(c2, "    ldr x9, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * s0);
-    c2 = c_emit(c2, "]\n    ldr x9, [x9]\n    str x9, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * st);
+    c2 = c_emit(c2, "    ldr x9, [sp, #");
+    c2 = c_emit_i(c2, 8 * (s0 + 1));
+    c2 = c_emit(c2, "]\n    cbz x9, ");
+    c2 = c_emit(c2, null_label);
+    c2 = c_emit(c2, "\n    ldr x9, [x9]\n    str x9, [sp, #");
+    c2 = c_emit_i(c2, 8 * (st + 1));
     c2 = c_emit(c2, "]\n");
     // which enum is the subject? derive from the first non-wildcard arm's variant
     var ed = null;
@@ -1335,19 +1955,20 @@ fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarE
         }
         arm = arm.next;
     }
-    var lend = c_fresh_label(c2);
     // arm labels derived deterministically from a match-unique base so any
     // number of arms works: arm ci's label is <base><ci>, recomputed identically
     // in the compare pass and the body pass.
-    var lbase = c_fresh_label(c2);
-    // first pass: compares for non-wildcard arms
+    // first pass: compare every non-wildcard tagged variant. ENull and
+    // ENullPtr are real enum constructors in the AST, not aliases for a
+    // non-null value; raw null pointers are handled by null_label below for
+    // recursive-list sentinels.
     arm = arms;
     var ci = 0;
     while (arm != null) {
         if (strcmp(arm.variant, "_") != 0) {
             var t = variant_tag(ed, arm.variant);
-            c2 = c_emit(c2, "    ldr x9, [x29, #");
-            c2 = c_emit_i(c2, 16 + 8 * st);
+            c2 = c_emit(c2, "    ldr x9, [sp, #");
+            c2 = c_emit_i(c2, 8 * (st + 1));
             c2 = c_emit(c2, "]\n    movz x10, #");
             c2 = c_emit_i(c2, t);
             c2 = c_emit(c2, "\n    cmp x9, x10\n    b.eq ");
@@ -1357,16 +1978,33 @@ fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarE
         }
         arm = arm.next;
     }
+    // A non-null subject that matches no tagged arm must not fall through to
+    // the raw-null dispatch label. Keep that path distinct from the null
+    // pointer sentinel path before emitting the wildcard body.
+    c2 = c_emit(c2, "    b ");
+    c2 = c_emit(c2, miss_label);
+    c2 = c_emit(c2, "\n");
     // second pass part 1: emit the wildcard arm body as a fallthrough (the
     // unmatched path lands here), then jump past the concrete bodies.
     // (arms are prepended, so walk the whole list; the wildcard's body runs
-    // once, unconditionally, after all compares)
+    // once on the dedicated non-match path)
     arm = arms;
-    var any_wild = 0;
     var wbody = SNop;
+    c2 = c_emit(c2, null_label);
+    c2 = c_emit(c2, ":\n");
+    if (null_index >= 0) {
+        c2 = c_emit(c2, "    b ");
+        c2 = c_emit(c2, cat(lbase, itoa(null_index)));
+        c2 = c_emit(c2, "\n");
+    } else {
+        c2 = c_emit(c2, "    b ");
+        c2 = c_emit(c2, miss_label);
+        c2 = c_emit(c2, "\n");
+    }
+    c2 = c_emit(c2, miss_label);
+    c2 = c_emit(c2, ":\n");
     while (arm != null) {
         if (strcmp(arm.variant, "_") == 0) {
-            any_wild = 1;
             // bind payloads then emit body (wildcard has none, but be safe)
             // binds were prepended while parsing (reversed): chain position i
             // maps to payload offset 8+8*(count-1-i)
@@ -1404,14 +2042,22 @@ fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarE
                 }
                 var wbn = "";
                 match (wh) { EStr(s2) => { wbn = s2; } _ => { wbn = ""; } }
-                var wslot = c2.temp_base + 8 + c2.mtemp;
+                if (c2.mtemp + 1 > c2.match_words) {
+                    print("COMPILE ERROR: match temp analysis under-sized: mtemp=");
+                    print(itoa(c2.mtemp));
+                    print(" demand=");
+                    print(itoa(c2.match_words));
+                    print("\n");
+                    return c2;
+                }
+                var wslot = c2.match_base + c2.mtemp;
                 c2.mtemp = c2.mtemp + 1;
-                c2 = c_emit(c2, "    ldr x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * s0);
+                c2 = c_emit(c2, "    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (s0 + 1));
                 c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
                 c2 = c_emit_i(c2, 8 + 8 * wfi);
-                c2 = c_emit(c2, "]\n    str x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * wslot);
+                c2 = c_emit(c2, "]\n    str x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (wslot + 1));
                 c2 = c_emit(c2, "]\n");
                 ve_add(env, wbn, wslot, 0, 0);
                 wfi = wfi - 1;
@@ -1424,8 +2070,7 @@ fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarE
         }
         arm = arm.next;
     }
-    if (any_wild == 0) {
-        // no wildcard: unmatched tags fall to the end
+    if (scan_any_wild == 0) {        // no wildcard: unmatched tags fall to the end
         c2 = c_emit(c2, "    b ");
         c2 = c_emit(c2, lend);
         c2 = c_emit(c2, "\n");
@@ -1474,16 +2119,20 @@ fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarE
                 }
                 var bn = "";
                 match (h) { EStr(s2) => { bn = s2; } _ => { bn = ""; } }
-                var bslot = c2.temp_base + 8 + c2.mtemp;
+                if (c2.mtemp + 1 > c2.match_words) {
+                    print("COMPILE ERROR: match temp analysis under-sized\n");
+                    return c2;
+                }
+                var bslot = c2.match_base + c2.mtemp;
                 c2.mtemp = c2.mtemp + 1;
-                c2 = c_emit(c2, "    ldr x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * s0);
+                c2 = c_emit(c2, "    ldr x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (s0 + 1));
                 c2 = c_emit(c2, "]\n    ldr x9, [x9, #");
                 c2 = c_emit_i(c2, 8 + 8 * fi);
-                c2 = c_emit(c2, "]\n    str x9, [x29, #");
-                c2 = c_emit_i(c2, 16 + 8 * bslot);
+                c2 = c_emit(c2, "]\n    str x9, [sp, #");
+                c2 = c_emit_i(c2, 8 * (bslot + 1));
                 c2 = c_emit(c2, "]\n");
-                ve_add(env, bn, bslot, variant_payload_ty(ed, arm.variant, fi), 0);
+                ve_add(env, bn, bslot, variant_payload_ty(ed, arm.variant, fi), variant_payload_elem(ed, arm.variant, fi));
                 fi = fi - 1;
                 binds = t;
             }
@@ -1498,30 +2147,48 @@ fn emit_match(c: Ctx, subj: Expr, arms: ptr<MatchArm>, next_slot: int, env: VarE
     c2 = c_emit(c2, lend);
     c2 = c_emit(c2, ":\n");
     env.head = saved_head;
+    // Match subject/tag/bind slots are live only until this match joins at
+    // lend. Reclaim the region so sequential and nested matches cannot make
+    // compilation depend on a function-wide monotonic counter.
+    c2.mtemp = saved_mtemp;
     return c2;
+}
+
+fn backend_fn_linkage(f: FnSig) -> str {
+    if (f.module_id >= 0 && f.id >= 0) {
+        if (f.module_is_root == 1) { return f.local_name; }
+        return module_fn_linkage(f.module_id, f.local_decl_id);
+    }
+    return f.name;
 }
 
 fn emit_fn(f: FnSig, c: Ctx) -> Ctx {
     var c2 = c;
+    c2.module_id = f.module_id;
+    g_lookup_module_id = f.module_id;
     var nparams = count_params(f.params);
     var nlocals = nparams + count_locals(f.body);
     c2.temp_base = nlocals;
+    var temp_need = stmt_temp_need(f.body);
+    // Scratch slots are allocated from one monotonically increasing per-
+    // statement stream; the required region is derived from this function's
+    // expression tree.
+    c2.temp_words = temp_need;
     c2.ntemp = 0;
     c2.mtemp = 0;
-    // Temps accumulate per statement across the whole function (ntemp is never
-    // reset between statements; slots are reused only within one expression),
-    // so budget generously: 16 + 8*(nlocals + 256). Frames stay small for the
-    // compiler itself (largest fn ~90 locals) but a deeply nested statement can
-    // use a few dozen temps.
-    var frame = 16 + 8 * (nlocals + 256);
-    // align the frame to 16 bytes (required before bl to libc); use
-    // div/mul since the ORE frontend has no % token
-    var rem = frame - (frame / 16) * 16;
-    if (rem != 0) { frame = frame + 8; }
+    c2.match_base = nlocals + c2.temp_words;
+    c2.match_words = stmt_match_need(f.body);
+    // Match temps are reclaimed when each match joins, so sequential source
+    // matches do not grow the frame's live demand. Both regions are sized by
+    // the function's actual syntax tree; no source-specific capacity is used.
+    // Frame sizing uses the target word size and alignment; the frontend
+    // backend has no callee-saved area (all temps are caller-managed).
+    var frame = target_frame_size(0, target_word_bytes() * (nlocals + c2.temp_words + c2.match_words + 1) - 16);
+    var linkage = backend_fn_linkage(f);
     c2 = c_emit(c2, ".p2align 2\n.globl _");
-    c2 = c_emit(c2, f.name);
+    c2 = c_emit(c2, linkage);
     c2 = c_emit(c2, "\n_");
-    c2 = c_emit(c2, f.name);
+    c2 = c_emit(c2, linkage);
     c2 = c_emit(c2, ":\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
     // allocate frame
     c2 = emit_mov_imm(c2, "x16", frame);
@@ -1531,8 +2198,8 @@ fn emit_fn(f: FnSig, c: Ctx) -> Ctx {
     while (i < nparams) {
         c2 = c_emit(c2, "    str x");
         c2 = c_emit_i(c2, i);
-        c2 = c_emit(c2, ", [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * i);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, 8 * (i + 1));
         c2 = c_emit(c2, "]\n");
         i = i + 1;
     }
@@ -1553,6 +2220,23 @@ fn emit_fn(f: FnSig, c: Ctx) -> Ctx {
 
 fn emit_runtime(c: Ctx) -> Ctx {
     var c2 = c;
+    // T0 D12 infallible layer (both worlds: resolves against rt.ore
+    // freestanding and libc hosted; _exit is noreturn in both). malloc
+    // itself stays nullable (RAW layer); every language-level construction
+    // goes through here so NULL can never become a live object. The OOM
+    // census line is already printed by malloc's oom_diag before the null
+    // return, so this path only selects the fatal cause code.
+    c2 = c_emit(c2, "_malloc_or_die:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    mov x29, sp\n");
+    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    cbnz x0, Lmod_ok\n");
+    c2 = c_emit(c2, "    mov x0, #134\n");
+    c2 = c_emit(c2, "    bl _exit\n");
+    c2 = c_emit(c2, "    b _malloc_or_die\n");
+    c2 = c_emit(c2, "Lmod_ok:\n");
+    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
+    c2 = c_emit(c2, "    ret\n");
     c2 = c_emit(c2, "_ore_slice:\n");
     c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
     c2 = c_emit(c2, "    mov x29, sp\n");
@@ -1579,7 +2263,7 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    sub x23, x22, x21\n");// len = b - a (>= 0 now)
     c2 = c_emit(c2, "    add x4, x23, #1\n");
     c2 = c_emit(c2, "    mov x0, x4\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    bl _malloc_or_die\n");
     c2 = c_emit(c2, "    mov x20, x0\n");
     c2 = c_emit(c2, "    mov x24, xzr\n");
     c2 = c_emit(c2, "Lslice_loop:\n");
@@ -1605,7 +2289,7 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    adrp x0, Lslice_err@PAGE\n");
     c2 = c_emit(c2, "    add x0, x0, Lslice_err@PAGEOFF\n");
     c2 = c_emit(c2, "    bl _printf\n");
-    c2 = c_emit(c2, "    mov x0, #1\n");
+    c2 = c_emit(c2, "    mov x0, #134\n");
     c2 = c_emit(c2, "    bl _exit\n");
     c2 = c_emit(c2, "    b Lslice_trap\n");
     c2 = c_emit(c2, ".p2align 2\n");
@@ -1626,7 +2310,7 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    add x4, x21, x22\n");
     c2 = c_emit(c2, "    add x4, x4, #1\n");
     c2 = c_emit(c2, "    mov x0, x4\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    bl _malloc_or_die\n");
     c2 = c_emit(c2, "    mov x23, x0\n");
     c2 = c_emit(c2, "    mov x24, xzr\n");
     c2 = c_emit(c2, "Lcat_a:\n");
@@ -1672,7 +2356,7 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    neg x19, x19\n");
     c2 = c_emit(c2, "Litoa_pos:\n");
     c2 = c_emit(c2, "    mov x0, #24\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    bl _malloc_or_die\n");
     c2 = c_emit(c2, "    mov x23, x0\n");
     c2 = c_emit(c2, "    mov x24, xzr\n");
     c2 = c_emit(c2, "Litoa_loop:\n");
@@ -1752,7 +2436,7 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    bl _strlen\n");
     c2 = c_emit(c2, "    mov x19, x0\n");
     c2 = c_emit(c2, "    add x0, x19, #1\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    bl _malloc_or_die\n");
     c2 = c_emit(c2, "    mov x20, x0\n");
     c2 = c_emit(c2, "    mov x21, xzr\n");
     c2 = c_emit(c2, "Larg_loop:\n");
@@ -1771,7 +2455,7 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    ret\n");
     c2 = c_emit(c2, "Larg_empty:\n");
     c2 = c_emit(c2, "    mov x0, #1\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
+    c2 = c_emit(c2, "    bl _malloc_or_die\n");
     c2 = c_emit(c2, "    mov x20, x0\n");
     // FZ-ABI-012 (adversarial review): x19 still holds the out-of-range
     // index here — Larg_nul's NUL store is [x20, x19], so a huge index was
@@ -1780,72 +2464,32 @@ fn emit_runtime(c: Ctx) -> Ctx {
     c2 = c_emit(c2, "    strb wzr, [x20]\n");
     c2 = c_emit(c2, "    b Larg_nul\n");
     c2 = c_emit(c2, ".p2align 2\n");
-    c2 = c_emit(c2, "_ore_read_file:\n");
-    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n");
-    c2 = c_emit(c2, "    mov x29, sp\n");
-    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n");
-    c2 = c_emit(c2, "    stp x21, x22, [sp, #-16]!\n");
-    c2 = c_emit(c2, "    mov x19, x0\n");
-    c2 = c_emit(c2, "    mov x0, x19\n");
-    c2 = c_emit(c2, "    mov x1, xzr\n");
-    c2 = c_emit(c2, "    bl _open\n");
-    c2 = c_emit(c2, "    mov x20, x0\n");
-    c2 = c_emit(c2, "    cmp x20, xzr\n");
-    c2 = c_emit(c2, "    b.lt Lrf_fail\n");
-    c2 = c_emit(c2, "    mov x0, x20\n");
-    c2 = c_emit(c2, "    mov x1, xzr\n");
-    c2 = c_emit(c2, "    mov x2, #2\n");
-    c2 = c_emit(c2, "    bl _lseek\n");
-    c2 = c_emit(c2, "    mov x21, x0\n");
-    // FZ-ABI-014: a failed size-seek (x21 < 0) must take the failure path —
-    // malloc(size+1) with size=-1 would allocate 0 bytes and the read-size
-    // check below could then pass on -1.
-    c2 = c_emit(c2, "    cmp x21, xzr\n");
-    c2 = c_emit(c2, "    b.lt Lrf_fail\n");
-    c2 = c_emit(c2, "    mov x0, x20\n");
-    c2 = c_emit(c2, "    mov x1, xzr\n");
-    c2 = c_emit(c2, "    mov x2, xzr\n");
-    c2 = c_emit(c2, "    bl _lseek\n");
-    c2 = c_emit(c2, "    add x0, x21, #1\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
-    c2 = c_emit(c2, "    mov x22, x0\n");
-    c2 = c_emit(c2, "    mov x0, x20\n");
-    c2 = c_emit(c2, "    mov x1, x22\n");
-    c2 = c_emit(c2, "    mov x2, x21\n");
-    c2 = c_emit(c2, "    bl _read\n");
-    // FZ-ABI-014: a short/failed read would leave garbage before the NUL —
-    // treat it as the documented failure contract (empty string) instead of
-    // returning a partially-initialized buffer.
-    c2 = c_emit(c2, "    cmp x0, x21\n");
-    c2 = c_emit(c2, "    b.ne Lrf_fail\n");
-    c2 = c_emit(c2, "    strb wzr, [x22, x21]\n");
-    c2 = c_emit(c2, "    mov x0, x20\n");
-    c2 = c_emit(c2, "    bl _close\n");
-    c2 = c_emit(c2, "    mov x0, x22\n");
-    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
-    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
-    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
-    c2 = c_emit(c2, "    ret\n");
-    c2 = c_emit(c2, "Lrf_fail:\n");
-    c2 = c_emit(c2, "    mov x0, #1\n");
-    c2 = c_emit(c2, "    bl _malloc\n");
-    c2 = c_emit(c2, "    strb wzr, [x0]\n");
-    c2 = c_emit(c2, "    ldp x21, x22, [sp], #16\n");
-    c2 = c_emit(c2, "    ldp x19, x20, [sp], #16\n");
-    c2 = c_emit(c2, "    ldp x29, x30, [sp], #16\n");
-    c2 = c_emit(c2, "    ret\n");
-    c2 = c_emit(c2, ".p2align 2\n");
-    c2 = c_emit(c2, ".section __DATA,__data\n");
+    // T2 I1: the compiler no longer emits a whole-file read helper.
+    // The whole-file semantic is owned by stdlib/vfs.ore (open ->
+    // size -> exact read -> close over the same native API).
+    // W^X task-image separation (I1): every writable byte the runtime emits
+    // (_ore_argc_data/_ore_argv_data) lives on page-aligned trailing pages
+    // below the `ore_data_zone:` marker, with nothing executable after
+    // it. The machine model splits the task guard table at a boundary
+    // DERIVED FROM THE BUILT ARTIFACT (the _ore_argc_data symbol address),
+    // so this placement is load-bearing. It lives in the SHARED runtime
+    // emitter so every backend (and the previous-generation seed during
+    // self-rebuild) emits the identical zone.
+    c2 = c_emit(c2, ".p2align 12\nore_data_zone:\n.section __DATA,__data\n");
     c2 = c_emit(c2, "_ore_argc_data: .quad 0\n");
     c2 = c_emit(c2, "_ore_argv_data: .quad 0\n");
+    c2 = c_emit(c2, ".text\n");
     return c2;
 }
 
-fn emit_program(fns: ptr<FnSig>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> str {
+fn emit_program(fns: ptr<FnSig>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>, statics: ptr<StaticDecl>) -> str {
+    g_backend_identity_type_error = 0;
+    g_backend_type_statics = statics;
     var c = new_ctx();
     c.structs = structs;
     c.enums = enums;
     c.fns = fns;
+    c.statics = statics;
     // _start stashes argc/argv for ore_argc/ore_arg, then calls main/exit.
     c = c_emit(c, ".section __TEXT,__text\n");
     c = c_emit(c, ".globl _start\n_start:\n");
@@ -1860,7 +2504,7 @@ fn emit_program(fns: ptr<FnSig>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>)
         if (cur.isextern == 1) {
             // extern fn: provided by libc, declare not define
             c = c_emit(c, ".extern _");
-            c = c_emit(c, cur.name);
+            c = c_emit(c, backend_fn_linkage(cur));
             c = c_emit(c, "\n");
         } else {
             c = emit_fn(cur, c);
@@ -1875,6 +2519,34 @@ fn emit_program(fns: ptr<FnSig>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>)
     out = cat(out, "Lstr_empty: .asciz \"\"\nLslice_err: .asciz \"slice out of range\\n\"\nLstr_true: .asciz \"true\"\nLstr_false: .asciz \"false\"\n");
     if (len(c.strdata) > 0) {
         out = cat(out, c.strdata);
+    }
+    // M11.1 static slots: deterministic layout — one 8-byte `.quad` per
+    // static (reverse declaration order). extern statics are defined
+    // elsewhere (a machine patched binding or linked assembly data).
+    // Writable placement: emit_runtime already opened the page-aligned
+    // `ore_data_zone:` zone; statics simply continue inside it.
+    var st = statics;
+    if (st != null) {
+        out = cat(out, ".section __DATA,__data\n");
+        while (st != null) {
+            if (st.isextern == 0) {
+                var static_linkage_emit = static_linkage_name(st);
+                out = cat(out, "_");
+                out = cat(out, static_linkage_emit);
+                out = cat(out, ": .quad ");
+                if (st.has_init == 1) { out = cat(out, itoa(st.init)); } else { out = cat(out, "0"); }
+                out = cat(out, "\n");
+            }
+            st = st.next;
+        }
+        // The ORE assembler tracks __DATA by line flow; leaving it active
+        // mis-classifies every later text label as data on the freestanding
+        // path (the program .s is concatenated in front of the handwritten
+        // runtime, whose labels would resolve to data addresses). Reset it.
+        out = cat(out, ".text\n");
+    }
+    if (g_backend_identity_type_error == 1) {
+        out = cat(out, ".fzerr unresolved module declaration identity\n");
     }
     return out;
 }

@@ -1,0 +1,46 @@
+// r6_c1_compose — T0 composition (both environments): authority Cap,
+// Handle open/read/defer-close across borrowed Handles, heap allocation
+// with move/destruction, Result failure flow, normal exit. h1 is read
+// (borrowed; death reclaims its slot+FD); h2 is defer-closed at scope
+// exit. Same source hosted and freestanding, identical output.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+struct CapOwn { c: Cap }
+fn mk() -> CapOwn {
+    return CapOwn(cap_create(1, 2, 3));
+}
+fn takes(o: CapOwn) -> int {
+    return 1;
+}
+// Outlined so defer runs in function-body scope (t28 shape): a defer
+// inside a match arm cannot see arm-bound values.
+fn use_and_close(h: Handle) -> int {
+    defer vfs_close(h);
+    return 1;
+}
+fn main() -> int {
+    var r1 = vfs_open("tests/r6/r6_c1_compose.ore", cap_root(2));
+    match (r1) {
+        Ok(h1) => {
+            var buf = bytebuf_zeroed(64);
+            var rr = vfs_read(&h1, bytebuf_as_slice(&buf), 12);
+            match (rr) {
+                Ok(n) => {
+                    print(n);
+                    var o = mk();
+                    print(takes(o));
+                }
+                Err(e) => { print(9500); }
+            }
+        }
+        Err(e) => { print(9501); }
+    }
+    var r2 = vfs_open("tests/r6/r6_c1_compose.ore", cap_root(2));
+    match (r2) {
+        Ok(h2) => { print(use_and_close(h2)); }
+        Err(e2) => { print(9502); }
+    }
+    print(951);
+    return 0;
+}

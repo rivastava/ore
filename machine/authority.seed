@@ -1,0 +1,39 @@
+# ORE Authority Seed — explicit initial authority (M13.3B)
+# This file is the single visible place where initial authority is decided.
+# Changing who holds what must edit this file, not machine.ore.
+# Format: one record per line, '#' comments, blank lines allowed.
+#   PRINCIPAL <id> <name>
+#   AUTHORITY <id> <kind> <base> <end> <rights> <holder> <parent> <delegate>
+# kind: kernel allocator task stack heap pt identity ram uart gic_dist gic_cpu block0 kstack0 kstack1 kstack2 priv0 priv1 early_stack exec loader image_pad
+# rights: RW RX RO DEVICE_RW DEVICE_EL1 EL1_ONLY
+# base/end: 0x-prefixed hex, holder: principal id, parent: -1 for root, delegate: 0|1 (can delegate)
+PRINCIPAL 0 kernel
+PRINCIPAL 1 task_a
+PRINCIPAL 2 task_b
+PRINCIPAL 3 compiler
+AUTHORITY 1 kernel 0x40000000 0x40030000 RX 0 -1 1
+AUTHORITY 2 allocator 0x40400000 0x40800000 RW 0 -1 1
+# M13.1R doctrine: seed records are WHOLE-RESOURCE authorities. When machine
+# geometry moves, the seed moves with it (as in every prior geometry change);
+# verification requires containment, but the recorded policy is the full
+# resource, never an attenuated window.
+AUTHORITY 3 task 0x40800000 0x40c00000 RW 3 -1 0
+AUTHORITY 4 stack 0x40c00000 0x42000000 RW 3 -1 0
+AUTHORITY 5 heap 0x43200000 0x140000000 RW 3 -1 1
+AUTHORITY 6 pt 0x40020000 0x40030000 RW 0 -1 0
+AUTHORITY 7 identity 0x40200000 0x140000000 RW 3 -1 1
+AUTHORITY 8 ram 0x40000000 0x150000000 RW 0 -1 1
+AUTHORITY 9 uart 0x09000000 0x09001000 DEVICE_RW 3 -1 0
+AUTHORITY 10 gic_dist 0x08000000 0x08001000 DEVICE_EL1 0 -1 0
+AUTHORITY 11 gic_cpu 0x08010000 0x08011000 DEVICE_EL1 0 -1 0
+AUTHORITY 12 block0 0x40000000 0x40200000 RW 0 -1 1
+AUTHORITY 13 kstack0 0x40031000 0x40031800 RW 0 -1 0
+AUTHORITY 14 kstack1 0x40032000 0x40032800 RW 0 -1 0
+AUTHORITY 15 kstack2 0x40033000 0x40033800 RW 0 -1 0
+AUTHORITY 16 priv0 0x40034000 0x40035000 RW 1 -1 0
+AUTHORITY 17 priv1 0x40035000 0x40036000 RW 2 -1 0
+AUTHORITY 18 early_stack 0x403FF000 0x40400000 RW 0 -1 0
+AUTHORITY 19 exec 0x40000000 0x40006000 RX 3 -1 0
+AUTHORITY 20 loader 0x40000000 0x40001000 RX 0 -1 0
+AUTHORITY 21 image_pad 0x40030000 0x40031000 RW 0 -1 0
+AUTHORITY 22 task 0x40800000 0x40c00000 RO 3 -1 1

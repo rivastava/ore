@@ -1,0 +1,110 @@
+// r3_generic.ore — T1 R3 generic sovereignty proof (hosted + QEMU).
+// The R3 repair removed three generic-system walls (G1/G2/G3); this file
+// pins the repaired behavior with ordinary non-Vec generics. Each block
+// ends with pass = pass + 1; exact count pinned both layers (program
+// self-asserts, t1_r3_gate independently requires).
+struct GBox<T> {
+    v: T,
+    w: int
+}
+
+// G1: generic body constructs its own instantiation.
+fn gbox_mk<T>(x: T) -> GBox<T> {
+    return GBox<T>(x, 1);
+}
+
+// Generic nominal argument and return.
+fn gbox_wrap<T>(b: GBox<T>) -> GBox<T> {
+    return b;
+}
+
+// Generic & signature.
+fn gbox_w<T>(b: &GBox<T>) -> int {
+    return b.w;
+}
+
+// Generic &mut signature with by-value T store.
+fn gbox_set<T>(b: &mut GBox<T>, x: T) -> int {
+    b.v = x;
+    b.w = 7;
+    return b.w;
+}
+
+// Nested generic call: outer T threads into inner instantiation
+// (spec-context chaining through two levels).
+fn gbox_mk2<T>(x: T) -> GBox<T> {
+    return gbox_mk<T>(x);
+}
+
+// Generic consume of a move-only argument: transfer works, value arrives.
+enum GTok {
+    GA(v: Arena),
+    GN
+}
+struct GOwn {
+    t: GTok,
+    x: int
+}
+fn gtake<T>(x: T) -> int {
+    return 1;
+}
+
+fn main() -> int {
+    var pass = 0;
+    // G1: self-instantiation with concrete and nested args.
+    var a = gbox_mk<int>(41);
+    if (a.v != 41) { print("FAIL g1a"); return 1; }
+    if (a.w != 1) { print("FAIL g1b"); return 1; }
+    var an = gbox_mk<GBox<int>>(gbox_mk<int>(5));
+    if (an.v.v != 5) { print("FAIL g1c"); return 1; }
+    pass = pass + 1;
+    // Generic nominal argument and return.
+    var b = GBox<int>(2, 20);
+    var c = gbox_wrap<int>(b);
+    if (c.v != 2) { print("FAIL g2a"); return 1; }
+    if (c.w != 20) { print("FAIL g2b"); return 1; }
+    pass = pass + 1;
+    // Generic & signature.
+    var d = GBox<int>(3, 30);
+    let rd = &d;
+    if (gbox_w<int>(rd) != 30) { print("FAIL g3"); return 1; }
+    pass = pass + 1;
+    // Generic &mut signature with by-value store.
+    var e = GBox<int>(4, 40);
+    if (gbox_set<int>(&mut e, 44) != 7) { print("FAIL g4a"); return 1; }
+    if (e.v != 44) { print("FAIL g4b"); return 1; }
+    pass = pass + 1;
+    // Nested generic call chains speculation contexts.
+    var f = gbox_mk2<int>(55);
+    if (f.v != 55) { print("FAIL g5a"); return 1; }
+    if (f.w != 1) { print("FAIL g5b"); return 1; }
+    var g = gbox_mk2<GBox<int>>(gbox_mk<int>(6));
+    if (g.v.v != 6) { print("FAIL g5c"); return 1; }
+    pass = pass + 1;
+    // Generic consume of move-only T transfers (value arrives; the
+    // use-after side is a negative, r3n_generic_moved).
+    region arena {
+        var h = GOwn(GN, 77);
+        if (gtake<GOwn>(h) != 1) { print("FAIL g6"); return 1; }
+    }
+    pass = pass + 1;
+    // Specialization identity: same instantiation shares one instance,
+    // distinct instantiations stay distinct.
+    var s1 = GBox<int>(1, 10);
+    var s2 = GBox<int>(2, 20);
+    let rs1 = &s1;
+    let rs2 = &s2;
+    if (gbox_w<int>(rs1) + gbox_w<int>(rs2) != 30) { print("FAIL g7a"); return 1; }
+    var t = GBox<bool>(true, 30);
+    let rt = &t;
+    if (gbox_w<bool>(rt) != 30) { print("FAIL g7b"); return 1; }
+    pass = pass + 1;
+    // Bare-T annotations in generic bodies resolve.
+    var u = gbox_mk<int>(66);
+    if (u.v != 66) { print("FAIL g8"); return 1; }
+    pass = pass + 1;
+    if (pass != 8) { print("FAIL count"); return 1; }
+    print("R3-GENERIC-OK passes=");
+    print(pass);
+    return 0;
+}

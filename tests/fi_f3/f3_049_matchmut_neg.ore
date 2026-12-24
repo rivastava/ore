@@ -1,0 +1,12 @@
+// FI-REQ-049 negative: mutation of a borrowed root inside a match arm while
+// the loan is live past the join must FAIL. Each arm is checked as if
+// followed by the join tail (arm bindings die with the arm: branch clone).
+enum E { A(v: int), B }
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    var o = A(1);
+    match (o) { A(v) => { x = 5; } B => {} }
+    print(*r);
+    return 0;
+}

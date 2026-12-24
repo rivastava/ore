@@ -1,0 +1,16 @@
+// Valid: an outer owner consumed per iteration and re-established before
+// the backedge; the post-loop use sees a definitely live value.
+#include "_common.inc"
+fn main() -> int {
+    var a = mk();
+    var n = 0;
+    while (n < 3) {
+        var b = eat(a);
+        a = mk();
+        n = n + 1;
+    }
+    var u = eat(a);
+    if (u != 5) { print("FAIL v5"); return 1; }
+    print("T3-ENTRY-V5-OK");
+    return 0;
+}

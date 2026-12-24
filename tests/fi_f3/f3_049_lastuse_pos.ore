@@ -1,0 +1,10 @@
+// FI-REQ-049 positive: last-use borrow discipline in straight-line code.
+// Using the borrow before mutating the root is legal and must PASS and run.
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    print(*r);
+    x = 1;
+    print(x);
+    return 0;
+}

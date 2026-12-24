@@ -1,0 +1,109 @@
+// X3 matrix: close-while-blocked. Sender fills a bound-1 channel, blocks
+// on the second send (send-edge), the peer closes, the sender's retry
+// observes Closed (never spins, never loses the unsent item — it stays in
+// sender state). Exact stream pinned.
+#include "../../../../stdlib/task.ore"
+struct StS {
+    next: int,
+    blocked: int
+}
+struct StC {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_send(t: &mut Task<StS>, ch: &Chan) -> int {
+    var sr = chan_send(ch, t.id, t.state.next);
+    match (sr) {
+        SyncOk(v) => {
+            t.state.next = t.state.next + 1;
+            var y = task_note_yield(t.id, 0, 0);
+            match (y) {
+                SyncOk(w) => { return 0; }
+                SyncErr(q) => { return 4; }
+            }
+        }
+        SyncErr(e) => {
+            match (e) {
+                ChanFull => {
+                    t.state.blocked = t.state.blocked + 1;
+                    var r = task_note_yield(t.id, 2, ch.id);
+                    match (r) {
+                        SyncOk(w) => { return 0; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                ChanClosed => {
+                    var r = task_note_done(t.id, 1);
+                    match (r) {
+                        SyncOk(w) => { return 2; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                _ => { return 4; }
+            }
+        }
+    }
+}
+fn drive_s(sid: int, id: int, t: &mut Task<StS>, ch: &Chan) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_send(t, ch); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var r1 = task_spawn<StS>(sid, StS(11, 0));
+                    match (r1) {
+                        SyncOk(ts) => {
+                            var r2 = task_spawn<StC>(sid, StC(0));
+                            match (r2) {
+                                SyncOk(tc) => {
+                                    var ids = ts.id;
+                                    var idc = tc.id;
+                                    print(drive_s(sid, ids, &mut ts, &ch));
+                                    print(drive_s(sid, ids, &mut ts, &ch));
+                                    print(ts.state.blocked);
+                                    print(showi(chan_close(&ch, idc)));
+                                    print(drive_s(sid, ids, &mut ts, &ch));
+                                    print(ts.state.next);
+                                    print(showi(sched_poll(sid, idc)));
+                                    print(showi(task_note_done(idc, 0)));
+                                    var js = task_join<StS>(&ts);
+                                    match (js) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                    var jc = task_join<StC>(&tc);
+                                    match (jc) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(902); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(903); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(904); return 1; }
+            }
+        }
+        SyncErr(e) => { print(905); return 1; }
+    }
+    return 0;
+}

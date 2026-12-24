@@ -1,0 +1,18 @@
+// N4: generic instantiation payload mismatch. GBox<int> selected by
+// context; a str payload must REJECT (never instantiate GBox<str>
+// silently, never fall back to the other enum).
+enum GBox<T> {
+    Hold(v: T),
+    Empty
+}
+enum GBox2<T> {
+    Hold(v: T),
+    Empty
+}
+fn make_g() -> GBox<int> {
+    return Hold("nope");
+}
+fn main() -> int {
+    print(0);
+    return 0;
+}

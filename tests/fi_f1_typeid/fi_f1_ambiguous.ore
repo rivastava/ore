@@ -1,0 +1,6 @@
+enum Color { Red, Green }
+enum Shape { Red, Blue }
+fn main() -> int {
+    var c = Red;
+    return 0;
+}

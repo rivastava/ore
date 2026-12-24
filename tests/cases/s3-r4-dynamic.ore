@@ -1,0 +1,20 @@
+trait Eq<T> {
+    fn eq(a: T, b: T) -> bool;
+}
+
+impl Eq for int {
+    eq: eq_int
+}
+
+fn eq_int(a: int, b: int) -> bool {
+    return a == b;
+}
+
+fn main() -> int {
+    var values = new Arr(1);
+    values[0] = 9;
+    var d: dyn<Eq, int> = dyn_make(Eq, int, values);
+    let f = d.eq;
+    print(f(values[0], values[0]));
+    return 0;
+}

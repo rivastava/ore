@@ -1,0 +1,64 @@
+// r3_arena.ore — T1 R3 arena-policy Vec proof (hosted + QEMU).
+// The arena policy is real: buffers come from the region through the
+// general alloc_words bridge, growth never crosses owners (fixed
+// capacity, loud Err on exhaustion), Drop releases nothing, and the
+// region exit reclaims every block once. Each block ends with
+// pass = pass + 1; exact count pinned both layers.
+#include "../../stdlib/vec.ore"
+
+fn main() -> int {
+    var pass = 0;
+    region arena {
+        // A1: construct with capacity, push, read back.
+        var v = vec_new_int_in(arena, 4);
+        if (v.cap != 4) { print("FAIL a1cap"); return 1; }
+        if (v.len != 0) { print("FAIL a1len"); return 1; }
+        vec_push_int(&mut v, 10);
+        vec_push_int(&mut v, 20);
+        vec_push_int(&mut v, 30);
+        vec_push_int(&mut v, 40);
+        if (vec_get_int(&v, 0) != 10) { print("FAIL a1a"); return 1; }
+        if (vec_get_int(&v, 3) != 40) { print("FAIL a1b"); return 1; }
+        pass = pass + 1;
+        // A2: over-capacity push is Err(-2), storage intact.
+        var st = vec_push_int(&mut v, 50);
+        if (st != -2) { print("FAIL a2st"); return 1; }
+        if (v.len != 4) { print("FAIL a2len"); return 1; }
+        if (vec_get_int(&v, 0) != 10) { print("FAIL a2a"); return 1; }
+        if (vec_get_int(&v, 3) != 40) { print("FAIL a2b"); return 1; }
+        pass = pass + 1;
+        // A3: in-scope Slice view reads live storage.
+        let s = vec_as_slice_int(&v);
+        if (s[1] != 20) { print("FAIL a3"); return 1; }
+        pass = pass + 1;
+        // A4: heap policy works alongside inside the same region.
+        var h = vec_new_int();
+        vec_push_int(&mut h, 1);
+        vec_push_int(&mut h, 2);
+        vec_push_int(&mut h, 3);
+        vec_push_int(&mut h, 4);
+        vec_push_int(&mut h, 5);
+        if (h.len != 5) { print("FAIL a4len"); return 1; }
+        if (vec_get_int(&h, 4) != 5) { print("FAIL a4val"); return 1; }
+        vec_destroy_int(h);
+        pass = pass + 1;
+        // A5: move transfers the arena Vec within its region; the source
+        // dies and the destination stays confined and usable.
+        var w = v;
+        if (vec_get_int(&w, 2) != 30) { print("FAIL a5"); return 1; }
+        if (w.len != 4) { print("FAIL a5len"); return 1; }
+        pass = pass + 1;
+    }
+    region arena2 {
+        // A6: zero-capacity arena Vec: pushes Err, no storage claimed.
+        var z = vec_new_int_in(arena2, 0);
+        if (z.cap != 0) { print("FAIL a6cap"); return 1; }
+        if (vec_push_int(&mut z, 1) != -2) { print("FAIL a6st"); return 1; }
+        if (z.len != 0) { print("FAIL a6len"); return 1; }
+        pass = pass + 1;
+    }
+    if (pass != 6) { print("FAIL count"); return 1; }
+    print("R3-ARENA-OK passes=");
+    print(pass);
+    return 0;
+}

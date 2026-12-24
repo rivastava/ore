@@ -1,0 +1,12 @@
+// FI-REQ-049 positive: last-use discipline across a loop join. The borrow
+// dies before the loop, so mutating the root inside the loop is legal and
+// must PASS and run (prints 0 then 3).
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    print(*r);
+    var i = 0;
+    while (i < 3) { x = x + 1; i = i + 1; }
+    print(x);
+    return 0;
+}

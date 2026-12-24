@@ -1,0 +1,10 @@
+// r3n_bytebuf_moved.ore — moved-from ByteBuf use rejects.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var b = bytebuf_new();
+    bytebuf_push(&mut b, 9);
+    var c = b;
+    print(bytebuf_len(&c));
+    print(bytebuf_len(&b));
+    return 0;
+}

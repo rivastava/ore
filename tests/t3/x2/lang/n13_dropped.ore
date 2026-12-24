@@ -1,0 +1,40 @@
+// X2 N13: a dropped (never released) Guard stays observably owned. There
+// is no implicit unlock, no destructor recovery, no silent reuse: the state
+// still names the owner and even the owner re-reports Deadlock.
+#include "../../../../stdlib/sync.ore"
+fn sink(g: Guard) -> int {
+    return 0;
+}
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var s = lock_slot(&l);
+            var rg = lock_try_acquire(&l, t1);
+            match (rg) {
+                SyncOk(g) => {
+                    print(sink(g));
+                    print(sync_lock_state(s));
+                    var r2 = lock_try_acquire(&l, t1);
+                    match (r2) {
+                        SyncOk(gx) => { print(100); }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

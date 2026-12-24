@@ -1,0 +1,12 @@
+// cap-range-expansion: child range not contained in parent
+fn main() -> int {
+    let parent: Cap = cap_create(3, 0x1000, 0x2000);
+    let child: Cap = cap_derive(parent, 1, 0x0, 0x3000);
+    unsafe(child) {
+        let v = volatile_load(child, 0x0);
+        print(v);
+    }
+    destroy(child);
+    destroy(parent);
+    return 0;
+}

@@ -1,0 +1,52 @@
+// X2 P7: release is visible to the next owner immediately.
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var r1 = lock_try_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g1) => {
+                    match (lock_release(&l, g1, t1)) {
+                        SyncOk(v) => {}
+                        SyncErr(e) => { return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            var r2 = lock_try_acquire(&l, t2);
+            match (r2) {
+                SyncOk(g2) => {
+                    print(guard_owner(&g2));
+                    match (lock_release(&l, g2, t2)) {
+                        SyncOk(v) => {}
+                        SyncErr(e) => { return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            match (lock_destroy(l)) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

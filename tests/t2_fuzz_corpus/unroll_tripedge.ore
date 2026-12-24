@@ -1,0 +1,22 @@
+// T2 unroll trip-edge regression (middle-exit staleness class).
+//
+// A factor-2 middle test that reads pre-copy state instead of
+// post-copy state executes extra iterations: f(1) printed 1 instead
+// of 0. Prints 45, 0, 0, 1. Any unroll-middle-exit regression that
+// changes trip timing fails this file's golden comparison.
+fn f(n: int) -> int {
+    var s = 0;
+    var i = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+fn main() -> int {
+    print(f(10));
+    print(f(0));
+    print(f(1));
+    print(f(2));
+    return 0;
+}

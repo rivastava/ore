@@ -1,0 +1,8 @@
+fn main() -> int {
+    var q = 0;
+    region arena {
+        let p = arena.alloc<int>(1);
+        q = p;
+    }
+    return q;
+}

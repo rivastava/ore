@@ -1,0 +1,7 @@
+// atomic invalid ordering - negative: unknown ordering
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    let v = atomic_load(a, Blah);
+    print(v);
+    return 0;
+}

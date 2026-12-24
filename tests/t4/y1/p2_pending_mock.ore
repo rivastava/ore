@@ -1,0 +1,48 @@
+// Y1 P2/P5: mock-timer computation returns Pending; spilled ints survive.
+// Blocked kind-5 edge; advance below deadline stays Blocked; advance past
+// wakes to RunMe; completion preserves every spilled field.
+#include "../../../stdlib/async.ore"
+struct St {
+    a: int,
+    b: int,
+    c: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<St>(sid, St(11, 22, 33));
+            match (ra) {
+                SyncOk(t) => {
+                    var ida = t.id;
+                    var st = t.state;
+                    print(showi(sched_poll(sid, ida)));
+                    print(showi(async_sleep_register(ida, 1000, 1)));
+                    print(async_was_genuine(ida));
+                    print(showi(sched_poll(sid, ida)));
+                    print(showi(async_mock_advance(500)));
+                    print(showi(sched_poll(sid, ida)));
+                    print(showi(async_mock_advance(500)));
+                    print(showi(sched_poll(sid, ida)));
+                    print(showi(task_note_done(ida, 0)));
+                    print(st.a + st.b + st.c);
+                    var rj = task_join<St>(&t);
+                    match (rj) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}

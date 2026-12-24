@@ -1,0 +1,81 @@
+// S5 reconciliation SIMD-03: Q-pool exhaustion witness. 13 live
+// vectors (pool = 12: Q18-Q29) held across a real call boundary —
+// caller-saved Q regs must spill/fill lane-exactly. The callee is
+// called, not inlined (gate asserts a bl in the artifact); all 13
+// values are pinned lane-exact after the call.
+// Expected: T3-VEC-PRESSURE-MATCH + RC=0.
+fn passthru(x: V128<u32>) -> V128<u32> {
+    var y = v128_add_u32(x, v128_splat_u32(100));
+    var z = v128_add_u32(y, v128_splat_u32(200));
+    return z;
+}
+fn main() -> int {
+    var bad = 0;
+    var a0 = new Arr(2);
+    var a1 = new Arr(2);
+    var a2 = new Arr(2);
+    var a3 = new Arr(2);
+    var a4 = new Arr(2);
+    var a5 = new Arr(2);
+    var a6 = new Arr(2);
+    var a7 = new Arr(2);
+    var a8 = new Arr(2);
+    var a9 = new Arr(2);
+    var a10 = new Arr(2);
+    var a11 = new Arr(2);
+    var a12 = new Arr(2);
+    var v0 = v128_splat_u32(0);
+    var v1 = v128_splat_u32(1);
+    var v2 = v128_splat_u32(2);
+    var v3 = v128_splat_u32(3);
+    var v4 = v128_splat_u32(4);
+    var v5 = v128_splat_u32(5);
+    var v6 = v128_splat_u32(6);
+    var v7 = v128_splat_u32(7);
+    var v8 = v128_splat_u32(8);
+    var v9 = v128_splat_u32(9);
+    var v10 = v128_splat_u32(10);
+    var v11 = v128_splat_u32(11);
+    var v12 = v128_splat_u32(12);
+    // Call boundary: every live vector must survive (caller-saved Q).
+    // passthru adds 300 to lane0 of v0; the rest must be untouched.
+    var r = passthru(v0);
+    v128_store_u32(a0, r);
+    v128_store_u32(a1, v1);
+    v128_store_u32(a2, v2);
+    v128_store_u32(a3, v3);
+    v128_store_u32(a4, v4);
+    v128_store_u32(a5, v5);
+    v128_store_u32(a6, v6);
+    v128_store_u32(a7, v7);
+    v128_store_u32(a8, v8);
+    v128_store_u32(a9, v9);
+    v128_store_u32(a10, v10);
+    v128_store_u32(a11, v11);
+    v128_store_u32(a12, v12);
+    // Each ai[0] holds lanes [i,i] = i * (2^32 + 1); r lanes [300,300].
+    if (a0[0] != 300 + 300 * 4294967296) {
+        print("MISMATCH p0 got ");
+        print(a0[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (a1[0] != 4294967297) { print("MISMATCH p1\n"); bad = 1; }
+    if (a2[0] != 8589934594) { print("MISMATCH p2\n"); bad = 1; }
+    if (a3[0] != 12884901891) { print("MISMATCH p3\n"); bad = 1; }
+    if (a4[0] != 17179869188) { print("MISMATCH p4\n"); bad = 1; }
+    if (a5[0] != 21474836485) { print("MISMATCH p5\n"); bad = 1; }
+    if (a6[0] != 25769803782) { print("MISMATCH p6\n"); bad = 1; }
+    if (a7[0] != 30064771079) { print("MISMATCH p7\n"); bad = 1; }
+    if (a8[0] != 34359738376) { print("MISMATCH p8\n"); bad = 1; }
+    if (a9[0] != 38654705673) { print("MISMATCH p9\n"); bad = 1; }
+    if (a10[0] != 42949672970) { print("MISMATCH p10\n"); bad = 1; }
+    if (a11[0] != 47244640267) { print("MISMATCH p11\n"); bad = 1; }
+    if (a12[0] != 51539607564) { print("MISMATCH p12\n"); bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-PRESSURE-MATCH\n");
+    } else {
+        print("T3-VEC-PRESSURE-MISMATCH\n");
+    }
+    return bad;
+}

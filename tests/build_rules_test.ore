@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tools/build_rules.ore"
+fn main() -> int {
+    var line = "  photo.bin : main.ore    types.ore ;  cp x y; echo done ";
+    var r = build_rule(line);
+    if (r.kind != 2) { return 1; }
+    if (build_equal(slice(line,r.oa,r.ob),"photo.bin") == 0) { return 2; }
+    if (build_equal(build_inputs(line,r),"main.ore types.ore") == 0) { return 3; }
+    if (build_equal(slice(line,r.ca,r.cb),"cp x y; echo done") == 0) { return 4; }
+    var p = build_rule("prod : input.ore");
+    if (p.kind != 1) { return 5; }
+    var c = build_rule("  # ignored : shell");
+    if (c.kind != 0) { return 6; }
+    var e = build_rule("  ");
+    if (e.kind != 0) { return 7; }
+    var bad = build_rule("out");
+    if (bad.kind >= 0) { return 8; }
+    var empty = build_rule("out :   ; echo no");
+    if (empty.kind >= 0) { return 9; }
+    var joined = build_rule("a b : c");
+    if (joined.kind >= 0) { return 10; }
+    var a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    if (build_current(a,a,b,b) != 1) { return 11; }
+    if (build_current(a,b,b,b) != 0) { return 12; }
+    if (build_current(a,a,a,b) != 0) { return 13; }
+    if (build_current(a,a,"","") != 0) { return 14; }
+    if (build_current("x","x",b,b) != 0) { return 15; }
+    print("build policy OK");
+    return 0;
+}

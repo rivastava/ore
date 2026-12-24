@@ -1,0 +1,1603 @@
+// task.ore — T3 X3 structured concurrency: Scope, Task, join, cancel,
+// deterministic scheduler protocol, bounded synchronous channels,
+// wait-for deadlock detection, task-death adjudication.
+//
+// Owner: ORE runtime/library (ordinary library semantics). The kernel
+// remains mechanism owner (machine context, preemption, protection,
+// PrincipalId); everything here is runtime policy over explicit tables.
+//
+// Task ownership and scheduling invariants
+// - Task bodies are ordinary step functions (`fn step(st: &mut State)`)
+//   returning poll codes; caller-owned state structs carry ownership.
+//   No dynamic dispatch exists and precise closures cannot live in
+//   int-only static tables, so the function-entry shape is the cleaner
+//   general architecture (no hidden side tables for OWNERSHIP: state
+//   travels in values; tables hold PROTOCOL state only — the X2 split).
+// - Task<S> { id, scope, seal, state } is a generic move-only handle
+//   (SyncSeal ⇒ never copyable). Generic fns take it BY VALUE only:
+//   generic borrows do not unify (probed); registry fns take plain ids.
+// - Blocking = try + yield, never spin inside steps. Steps never hold
+//   Guards across polls (callers assert sync_held == 0). Cancel lands at
+//   poll boundaries holding nothing. Lock/critical interiors are
+//   non-cancellable.
+// - Channels are X2-Lock-protected shared rings with int items: per
+//   channel one X2 lock slot + head/tail/count/closed/scope/waiters +
+//   4 int cells. No new storage authority. Items are sequence numbers;
+//   every item is produced→consumed exactly once (ledger linearity).
+// - Outcomes are int codes; richness lives in states (join returns the
+//   state for aggregation).
+// - Death = registry adjudication + poison, never silent force-unlock.
+//
+// Task states: 0 empty, 1 allocated, 2 runnable, 3 running, 4 blocked,
+//   5 completed, 6 failed, 7 cancelled, 8 joined, 9 dead.
+// Task outcomes: 0 completed, 1 failed, 2 cancelled, 3 dead, 4 ownerdead.
+// Step poll codes: 0 yield, 1 done-ok, 2 done-fail, 3 done-cancelled.
+// Wait kinds: 0 none, 1 lock(slot), 2 chan-send(ch), 3 chan-recv(ch),
+//   4 timer-real (target = absolute RAW monotonic ticks; the same source
+//   clock.ore converts to ns — the registry compares ticks to ticks, so no
+//   conversion policy lives here),
+//   5 timer-mock (target = absolute ns on the registry mock clock).
+// Timer edges are level-triggered like all other edges: the deadline fact
+// is re-evaluated on every poll, so event-before-register reads ready on
+// the first poll and register-before-event reads ready on a later poll.
+// sched_poll verdicts (Ok): 0 blocked-unready, 1 run-me, 2 cancelled-now,
+//   3 terminal-skip, 4 poisoned-reaped (Failed/OwnerDead without running).
+// sched_check Ok: 0 all-terminal, 1 progress-possible.
+// Scope states: 0 empty, 1 open, 2 finished.
+//
+// Bounds (truthful static-allocation bounds, vfs-16 doctrine; exhaustion
+// is explicit, never silent): tasks share X2's 8 ids (never reused),
+// scopes 4, channels 4, cells 4 per channel, detector walk depth 8.
+#include "sync.ore"
+
+// NOTE (SR1): clock.ore is not included here because the registry needs
+// only the raw mechanism leaves (ticks + base); ns policy/conversion
+// stays singly owned by clock.ore (clock_convert / clock_ns_to_ticks).
+// The F1 variant-resolution repair retired the old Unavailable-collision
+// language boundary, so task.ore + clock.ore now co-include cleanly
+// (see c2_task_clock); async.ore includes both and consumes the clock
+// owner for budget scaling. The registry compares ticks to ticks, so no
+// conversion policy lives here.
+extern fn clock_raw_ticks() -> int;
+extern fn clock_base_num() -> int;
+extern fn clock_base_den() -> int;
+
+// ---- task errors ------------------------------------------------------------
+enum TaskError {
+    NoScope,
+    ScopeClosed,
+    ScopeLeak,
+    ScopeGone,
+    NotReady,
+    AlreadyJoined,
+    AlreadyTerminal,
+    AlreadyCancelled,
+    BadTask,
+    BadOutcome,
+    BadChan,
+    LockBusy,
+    ChanFull,
+    ChanEmpty,
+    ChanClosed,
+    DoubleClose,
+    AlienClose,
+    Undrained,
+    ClosedRequired,
+    BadBound,
+    TaskDeadlock,
+    Starved,
+    TaskExhausted,
+    AsyncGuardHeld,
+    BadDeadline,
+    ExecOrphan
+}
+
+fn task_err_code(e: TaskError) -> int {
+    match (e) {
+        NoScope => { return 1; }
+        ScopeClosed => { return 2; }
+        ScopeLeak => { return 3; }
+        ScopeGone => { return 4; }
+        NotReady => { return 5; }
+        AlreadyJoined => { return 6; }
+        AlreadyTerminal => { return 7; }
+        AlreadyCancelled => { return 8; }
+        BadTask => { return 9; }
+        BadOutcome => { return 10; }
+        BadChan => { return 11; }
+        LockBusy => { return 12; }
+        ChanFull => { return 13; }
+        ChanEmpty => { return 14; }
+        ChanClosed => { return 15; }
+        DoubleClose => { return 16; }
+        AlienClose => { return 17; }
+        Undrained => { return 18; }
+        ClosedRequired => { return 19; }
+        BadBound => { return 20; }
+        TaskDeadlock => { return 21; }
+        Starved => { return 22; }
+        TaskExhausted => { return 23; }
+        AsyncGuardHeld => { return 24; }
+        BadDeadline => { return 25; }
+        ExecOrphan => { return 26; }
+        _ => { return 99; }
+    }
+}
+
+// ---- task values ------------------------------------------------------------
+struct Task<S> {
+    id: int,
+    scope: int,
+    seal: SyncSeal,
+    state: S
+}
+struct Scope {
+    id: int,
+    seal: SyncSeal
+}
+struct Chan {
+    id: int,
+    seal: SyncSeal
+}
+
+// ---- task table (8 rows keyed by RuntimeTaskId 1..8) ------------------------
+static T_STATE0: int = 0;
+static T_STATE1: int = 0;
+static T_STATE2: int = 0;
+static T_STATE3: int = 0;
+static T_STATE4: int = 0;
+static T_STATE5: int = 0;
+static T_STATE6: int = 0;
+static T_STATE7: int = 0;
+static T_SCOPE0: int = 0;
+static T_SCOPE1: int = 0;
+static T_SCOPE2: int = 0;
+static T_SCOPE3: int = 0;
+static T_SCOPE4: int = 0;
+static T_SCOPE5: int = 0;
+static T_SCOPE6: int = 0;
+static T_SCOPE7: int = 0;
+static T_OUT0: int = -1;
+static T_OUT1: int = -1;
+static T_OUT2: int = -1;
+static T_OUT3: int = -1;
+static T_OUT4: int = -1;
+static T_OUT5: int = -1;
+static T_OUT6: int = -1;
+static T_OUT7: int = -1;
+static T_CANCEL0: int = 0;
+static T_CANCEL1: int = 0;
+static T_CANCEL2: int = 0;
+static T_CANCEL3: int = 0;
+static T_CANCEL4: int = 0;
+static T_CANCEL5: int = 0;
+static T_CANCEL6: int = 0;
+static T_CANCEL7: int = 0;
+static T_WAITK0: int = 0;
+static T_WAITK1: int = 0;
+static T_WAITK2: int = 0;
+static T_WAITK3: int = 0;
+static T_WAITK4: int = 0;
+static T_WAITK5: int = 0;
+static T_WAITK6: int = 0;
+static T_WAITK7: int = 0;
+// Second wait edge (Y2 select/fan-in): a Blocked row may wait on TWO
+// readiness sources; the row wakes when EITHER fires (level-triggered on
+// both, same discipline as the first edge — no second wake protocol).
+// Single-edge users leave kind 0 (none). Cleared everywhere the first
+// edge is cleared; the deadlock walk unions both.
+static T_WAITK2_0: int = 0;
+static T_WAITK2_1: int = 0;
+static T_WAITK2_2: int = 0;
+static T_WAITK2_3: int = 0;
+static T_WAITK2_4: int = 0;
+static T_WAITK2_5: int = 0;
+static T_WAITK2_6: int = 0;
+static T_WAITK2_7: int = 0;
+static T_WAITT2_0: int = 0;
+static T_WAITT2_1: int = 0;
+static T_WAITT2_2: int = 0;
+static T_WAITT2_3: int = 0;
+static T_WAITT2_4: int = 0;
+static T_WAITT2_5: int = 0;
+static T_WAITT2_6: int = 0;
+static T_WAITT2_7: int = 0;
+static T_WAITT0: int = 0;
+static T_WAITT1: int = 0;
+static T_WAITT2: int = 0;
+static T_WAITT3: int = 0;
+static T_WAITT4: int = 0;
+static T_WAITT5: int = 0;
+static T_WAITT6: int = 0;
+static T_WAITT7: int = 0;
+
+fn task_at(get: int, i: int) -> int {
+    if (get == 0) {
+        if (i == 0) { return T_STATE0; }
+        if (i == 1) { return T_STATE1; }
+        if (i == 2) { return T_STATE2; }
+        if (i == 3) { return T_STATE3; }
+        if (i == 4) { return T_STATE4; }
+        if (i == 5) { return T_STATE5; }
+        if (i == 6) { return T_STATE6; }
+        if (i == 7) { return T_STATE7; }
+        return -1;
+    }
+    if (get == 1) {
+        if (i == 0) { return T_SCOPE0; }
+        if (i == 1) { return T_SCOPE1; }
+        if (i == 2) { return T_SCOPE2; }
+        if (i == 3) { return T_SCOPE3; }
+        if (i == 4) { return T_SCOPE4; }
+        if (i == 5) { return T_SCOPE5; }
+        if (i == 6) { return T_SCOPE6; }
+        if (i == 7) { return T_SCOPE7; }
+        return -1;
+    }
+    if (get == 2) {
+        if (i == 0) { return T_OUT0; }
+        if (i == 1) { return T_OUT1; }
+        if (i == 2) { return T_OUT2; }
+        if (i == 3) { return T_OUT3; }
+        if (i == 4) { return T_OUT4; }
+        if (i == 5) { return T_OUT5; }
+        if (i == 6) { return T_OUT6; }
+        if (i == 7) { return T_OUT7; }
+        return -1;
+    }
+    if (get == 3) {
+        if (i == 0) { return T_CANCEL0; }
+        if (i == 1) { return T_CANCEL1; }
+        if (i == 2) { return T_CANCEL2; }
+        if (i == 3) { return T_CANCEL3; }
+        if (i == 4) { return T_CANCEL4; }
+        if (i == 5) { return T_CANCEL5; }
+        if (i == 6) { return T_CANCEL6; }
+        if (i == 7) { return T_CANCEL7; }
+        return -1;
+    }
+    if (get == 4) {
+        if (i == 0) { return T_WAITK0; }
+        if (i == 1) { return T_WAITK1; }
+        if (i == 2) { return T_WAITK2; }
+        if (i == 3) { return T_WAITK3; }
+        if (i == 4) { return T_WAITK4; }
+        if (i == 5) { return T_WAITK5; }
+        if (i == 6) { return T_WAITK6; }
+        if (i == 7) { return T_WAITK7; }
+        return -1;
+    }
+    if (get == 6) {
+        if (i == 0) { return T_WAITK2_0; }
+        if (i == 1) { return T_WAITK2_1; }
+        if (i == 2) { return T_WAITK2_2; }
+        if (i == 3) { return T_WAITK2_3; }
+        if (i == 4) { return T_WAITK2_4; }
+        if (i == 5) { return T_WAITK2_5; }
+        if (i == 6) { return T_WAITK2_6; }
+        if (i == 7) { return T_WAITK2_7; }
+        return -1;
+    }
+    if (get == 7) {
+        if (i == 0) { return T_WAITT2_0; }
+        if (i == 1) { return T_WAITT2_1; }
+        if (i == 2) { return T_WAITT2_2; }
+        if (i == 3) { return T_WAITT2_3; }
+        if (i == 4) { return T_WAITT2_4; }
+        if (i == 5) { return T_WAITT2_5; }
+        if (i == 6) { return T_WAITT2_6; }
+        if (i == 7) { return T_WAITT2_7; }
+        return -1;
+    }
+    if (i == 0) { return T_WAITT0; }
+    if (i == 1) { return T_WAITT1; }
+    if (i == 2) { return T_WAITT2; }
+    if (i == 3) { return T_WAITT3; }
+    if (i == 4) { return T_WAITT4; }
+    if (i == 5) { return T_WAITT5; }
+    if (i == 6) { return T_WAITT6; }
+    if (i == 7) { return T_WAITT7; }
+    return -1;
+}
+
+fn task_set(get: int, i: int, v: int) {
+    if (get == 0) {
+        if (i == 0) { T_STATE0 = v; return; }
+        if (i == 1) { T_STATE1 = v; return; }
+        if (i == 2) { T_STATE2 = v; return; }
+        if (i == 3) { T_STATE3 = v; return; }
+        if (i == 4) { T_STATE4 = v; return; }
+        if (i == 5) { T_STATE5 = v; return; }
+        if (i == 6) { T_STATE6 = v; return; }
+        if (i == 7) { T_STATE7 = v; return; }
+        return;
+    }
+    if (get == 1) {
+        if (i == 0) { T_SCOPE0 = v; return; }
+        if (i == 1) { T_SCOPE1 = v; return; }
+        if (i == 2) { T_SCOPE2 = v; return; }
+        if (i == 3) { T_SCOPE3 = v; return; }
+        if (i == 4) { T_SCOPE4 = v; return; }
+        if (i == 5) { T_SCOPE5 = v; return; }
+        if (i == 6) { T_SCOPE6 = v; return; }
+        if (i == 7) { T_SCOPE7 = v; return; }
+        return;
+    }
+    if (get == 2) {
+        if (i == 0) { T_OUT0 = v; return; }
+        if (i == 1) { T_OUT1 = v; return; }
+        if (i == 2) { T_OUT2 = v; return; }
+        if (i == 3) { T_OUT3 = v; return; }
+        if (i == 4) { T_OUT4 = v; return; }
+        if (i == 5) { T_OUT5 = v; return; }
+        if (i == 6) { T_OUT6 = v; return; }
+        if (i == 7) { T_OUT7 = v; return; }
+        return;
+    }
+    if (get == 3) {
+        if (i == 0) { T_CANCEL0 = v; return; }
+        if (i == 1) { T_CANCEL1 = v; return; }
+        if (i == 2) { T_CANCEL2 = v; return; }
+        if (i == 3) { T_CANCEL3 = v; return; }
+        if (i == 4) { T_CANCEL4 = v; return; }
+        if (i == 5) { T_CANCEL5 = v; return; }
+        if (i == 6) { T_CANCEL6 = v; return; }
+        if (i == 7) { T_CANCEL7 = v; return; }
+        return;
+    }
+    if (get == 4) {
+        if (i == 0) { T_WAITK0 = v; return; }
+        if (i == 1) { T_WAITK1 = v; return; }
+        if (i == 2) { T_WAITK2 = v; return; }
+        if (i == 3) { T_WAITK3 = v; return; }
+        if (i == 4) { T_WAITK4 = v; return; }
+        if (i == 5) { T_WAITK5 = v; return; }
+        if (i == 6) { T_WAITK6 = v; return; }
+        if (i == 7) { T_WAITK7 = v; return; }
+        return;
+    }
+    if (get == 6) {
+        if (i == 0) { T_WAITK2_0 = v; return; }
+        if (i == 1) { T_WAITK2_1 = v; return; }
+        if (i == 2) { T_WAITK2_2 = v; return; }
+        if (i == 3) { T_WAITK2_3 = v; return; }
+        if (i == 4) { T_WAITK2_4 = v; return; }
+        if (i == 5) { T_WAITK2_5 = v; return; }
+        if (i == 6) { T_WAITK2_6 = v; return; }
+        if (i == 7) { T_WAITK2_7 = v; return; }
+        return;
+    }
+    if (get == 7) {
+        if (i == 0) { T_WAITT2_0 = v; return; }
+        if (i == 1) { T_WAITT2_1 = v; return; }
+        if (i == 2) { T_WAITT2_2 = v; return; }
+        if (i == 3) { T_WAITT2_3 = v; return; }
+        if (i == 4) { T_WAITT2_4 = v; return; }
+        if (i == 5) { T_WAITT2_5 = v; return; }
+        if (i == 6) { T_WAITT2_6 = v; return; }
+        if (i == 7) { T_WAITT2_7 = v; return; }
+        return;
+    }
+    if (i == 0) { T_WAITT0 = v; return; }
+    if (i == 1) { T_WAITT1 = v; return; }
+    if (i == 2) { T_WAITT2 = v; return; }
+    if (i == 3) { T_WAITT3 = v; return; }
+    if (i == 4) { T_WAITT4 = v; return; }
+    if (i == 5) { T_WAITT5 = v; return; }
+    if (i == 6) { T_WAITT6 = v; return; }
+    if (i == 7) { T_WAITT7 = v; return; }
+}
+
+// ---- registry mock clock (kind-5 timer edges only) ---------------------------
+// The real-timer edge (kind 4) reads the I2 monotonic source directly, so
+// time advances itself. Deterministic policy tests need an explicit clock:
+// ASYNC_MOCK_NOW is absolute mock ns, advanced only by async_mock_advance.
+// There is no ambient auto-advance; a mock edge fires iff now >= deadline.
+// This static is the ONLY time authority in this file; real time is never
+// stored here and mock time never leaks into kind-4 evaluation.
+static ASYNC_MOCK_NOW: int = 0;
+
+fn async_mock_now() -> int {
+    return ASYNC_MOCK_NOW;
+}
+
+// Deterministic advance: delta must be >= 0 and stay in-domain; the clock
+// is untouched on rejection. Advancing past deadlines is what wakes kind-5
+// waiters on their next poll (level-triggered, never a callback).
+fn async_mock_advance(delta: int) -> SyncResult<int, TaskError> {
+    if (delta < 0) { return SyncErr(BadDeadline); }
+    if (delta > 9223372036854775807 - ASYNC_MOCK_NOW) { return SyncErr(BadDeadline); }
+    ASYNC_MOCK_NOW = ASYNC_MOCK_NOW + delta;
+    return SyncOk(ASYNC_MOCK_NOW);
+}
+
+// Clear BOTH wait edges (single + select/fan-in). Every transition out of
+// Blocked — completion, wake, kill, cancel-direct, re-poll promotion —
+// must retire both registrations, or a cancelled/completed task would
+// leave a ghost edge behind (ablation E).
+fn task_edge_clear(id: int) {
+    task_set(4, id - 1, 0);
+    task_set(5, id - 1, 0);
+    task_set(6, id - 1, 0);
+    task_set(7, id - 1, 0);
+}
+
+// 1 iff id names a live task row (any non-empty state).
+fn task_row_live(id: int) -> int {
+    if (id < 1) { return 0; }
+    if (id > 8) { return 0; }
+    if (task_at(0, id - 1) == 0) { return 0; }
+    return 1;
+}
+
+// Read-only observers (never authority).
+fn task_state(id: int) -> int {
+    if (task_row_live(id) == 0) { return -1; }
+    return task_at(0, id - 1);
+}
+fn task_outcome(id: int) -> int {
+    if (task_row_live(id) == 0) { return -1; }
+    return task_at(2, id - 1);
+}
+fn task_own_scope(id: int) -> int {
+    if (task_row_live(id) == 0) { return -1; }
+    return task_at(1, id - 1);
+}
+
+// ---- scope table (4 rows: state, total children, joined, terminal,
+// first-failure outcome (-1 none), cancel flag) ------------------------------
+static S_STATE0: int = 0;
+static S_STATE1: int = 0;
+static S_STATE2: int = 0;
+static S_STATE3: int = 0;
+static S_TOTAL0: int = 0;
+static S_TOTAL1: int = 0;
+static S_TOTAL2: int = 0;
+static S_TOTAL3: int = 0;
+static S_JOINED0: int = 0;
+static S_JOINED1: int = 0;
+static S_JOINED2: int = 0;
+static S_JOINED3: int = 0;
+static S_TERM0: int = 0;
+static S_TERM1: int = 0;
+static S_TERM2: int = 0;
+static S_TERM3: int = 0;
+static S_FAIL0: int = -1;
+static S_FAIL1: int = -1;
+static S_FAIL2: int = -1;
+static S_FAIL3: int = -1;
+static S_CANCEL0: int = 0;
+static S_CANCEL1: int = 0;
+static S_CANCEL2: int = 0;
+static S_CANCEL3: int = 0;
+
+fn scope_at(get: int, i: int) -> int {
+    if (get == 0) {
+        if (i == 0) { return S_STATE0; }
+        if (i == 1) { return S_STATE1; }
+        if (i == 2) { return S_STATE2; }
+        if (i == 3) { return S_STATE3; }
+        return -1;
+    }
+    if (get == 1) {
+        if (i == 0) { return S_TOTAL0; }
+        if (i == 1) { return S_TOTAL1; }
+        if (i == 2) { return S_TOTAL2; }
+        if (i == 3) { return S_TOTAL3; }
+        return -1;
+    }
+    if (get == 2) {
+        if (i == 0) { return S_JOINED0; }
+        if (i == 1) { return S_JOINED1; }
+        if (i == 2) { return S_JOINED2; }
+        if (i == 3) { return S_JOINED3; }
+        return -1;
+    }
+    if (get == 3) {
+        if (i == 0) { return S_TERM0; }
+        if (i == 1) { return S_TERM1; }
+        if (i == 2) { return S_TERM2; }
+        if (i == 3) { return S_TERM3; }
+        return -1;
+    }
+    if (get == 4) {
+        if (i == 0) { return S_FAIL0; }
+        if (i == 1) { return S_FAIL1; }
+        if (i == 2) { return S_FAIL2; }
+        if (i == 3) { return S_FAIL3; }
+        return -1;
+    }
+    if (i == 0) { return S_CANCEL0; }
+    if (i == 1) { return S_CANCEL1; }
+    if (i == 2) { return S_CANCEL2; }
+    if (i == 3) { return S_CANCEL3; }
+    return -1;
+}
+
+fn scope_set(get: int, i: int, v: int) {
+    if (get == 0) {
+        if (i == 0) { S_STATE0 = v; return; }
+        if (i == 1) { S_STATE1 = v; return; }
+        if (i == 2) { S_STATE2 = v; return; }
+        if (i == 3) { S_STATE3 = v; return; }
+        return;
+    }
+    if (get == 1) {
+        if (i == 0) { S_TOTAL0 = v; return; }
+        if (i == 1) { S_TOTAL1 = v; return; }
+        if (i == 2) { S_TOTAL2 = v; return; }
+        if (i == 3) { S_TOTAL3 = v; return; }
+        return;
+    }
+    if (get == 2) {
+        if (i == 0) { S_JOINED0 = v; return; }
+        if (i == 1) { S_JOINED1 = v; return; }
+        if (i == 2) { S_JOINED2 = v; return; }
+        if (i == 3) { S_JOINED3 = v; return; }
+        return;
+    }
+    if (get == 3) {
+        if (i == 0) { S_TERM0 = v; return; }
+        if (i == 1) { S_TERM1 = v; return; }
+        if (i == 2) { S_TERM2 = v; return; }
+        if (i == 3) { S_TERM3 = v; return; }
+        return;
+    }
+    if (get == 4) {
+        if (i == 0) { S_FAIL0 = v; return; }
+        if (i == 1) { S_FAIL1 = v; return; }
+        if (i == 2) { S_FAIL2 = v; return; }
+        if (i == 3) { S_FAIL3 = v; return; }
+        return;
+    }
+    if (i == 0) { S_CANCEL0 = v; return; }
+    if (i == 1) { S_CANCEL1 = v; return; }
+    if (i == 2) { S_CANCEL2 = v; return; }
+    if (i == 3) { S_CANCEL3 = v; return; }
+}
+
+// 1 iff scope names an open scope row.
+fn scope_open(sid: int) -> int {
+    if (sid < 1) { return 0; }
+    if (sid > 4) { return 0; }
+    if (scope_at(0, sid - 1) != 1) { return 0; }
+    return 1;
+}
+
+fn scope_outcome(sid: int) -> int {
+    if (sid < 1) { return -2; }
+    if (sid > 4) { return -2; }
+    if (scope_at(0, sid - 1) == 0) { return -2; }
+    return scope_at(4, sid - 1);
+}
+
+// 1 iff every child is terminal (pump target reached).
+fn scope_pump_done(sid: int) -> int {
+    if (scope_open(sid) == 0) { return 0; }
+    if (scope_at(3, sid - 1) != scope_at(1, sid - 1)) { return 0; }
+    return 1;
+}
+
+fn scope_try_new() -> SyncResult<Scope, TaskError> {
+    var i = 0;
+    while (i < 4) {
+        if (scope_at(0, i) == 0) {
+            scope_set(0, i, 1);
+            scope_set(1, i, 0);
+            scope_set(2, i, 0);
+            scope_set(3, i, 0);
+            scope_set(4, i, -1);
+            scope_set(5, i, 0);
+            return SyncOk(Scope(i + 1, SyncSeal(atomic_new(0))));
+        }
+        i = i + 1;
+    }
+    return SyncErr(TaskExhausted);
+}
+
+// Cancel a scope and propagate to every live non-terminal child.
+// Terminal children are skipped (cancel after completion is a no-op for
+// them, observed as AlreadyTerminal on direct cancel).
+fn scope_cancel(sid: int) -> SyncResult<int, TaskError> {
+    if (scope_open(sid) == 0) { return SyncErr(NoScope); }
+    scope_set(5, sid - 1, 1);
+    var t = 1;
+    while (t <= 8) {
+        if (task_row_live(t) == 1 && task_at(1, t - 1) == sid) {
+            var st = task_at(0, t - 1);
+            if (st == 1 || st == 2 || st == 3 || st == 4) {
+                task_set(3, t - 1, 1);
+            }
+        }
+        t = t + 1;
+    }
+    return SyncOk(0);
+}
+
+// Finish borrows the Scope (a failed finish must not consume the handle,
+// or recovery by joining would be impossible); exactly-once is
+// adjudicated by the finished row (second finish reports ScopeGone).
+// Every child must be JOINED (reaped); a live unjoined child is a scope
+// leak, never silently abandoned. Returns the scope outcome: 0, or the
+// first recorded non-ok child outcome.
+fn scope_finish(s: &Scope) -> SyncResult<int, TaskError> {
+    var sid = s.id;
+    if (sid < 1) { return SyncErr(NoScope); }
+    if (sid > 4) { return SyncErr(NoScope); }
+    if (scope_at(0, sid - 1) != 1) { return SyncErr(ScopeGone); }
+    if (scope_at(2, sid - 1) != scope_at(1, sid - 1)) { return SyncErr(ScopeLeak); }
+    scope_set(0, sid - 1, 2);
+    var f = scope_at(4, sid - 1);
+    if (f < 0) { return SyncOk(0); }
+    return SyncOk(f);
+}
+
+// ---- task lifecycle ---------------------------------------------------------
+// Spawn transfers ownership: the state value moves into the returned
+// Task<S> (the parent cannot name it afterwards — linearity), the fresh
+// RuntimeTaskId comes from X2's never-reuse allocator, and the scope
+// records the child. Shared immutable state stays shared; the X1 race
+// rule is unchanged and binding.
+fn task_spawn<S>(scope_id: int, st: S) -> SyncResult<Task<S>, TaskError> {
+    if (scope_id < 1) { return SyncErr(NoScope); }
+    if (scope_id > 4) { return SyncErr(NoScope); }
+    if (scope_at(0, scope_id - 1) != 1) { return SyncErr(ScopeClosed); }
+    var ra = task_alloc();
+    var tid = 0;
+    var got = 0;
+    match (ra) {
+        SyncOk(t) => { tid = t.id; got = 1; }
+        SyncErr(e) => { got = 0; }
+    }
+    if (got == 0) { return SyncErr(TaskExhausted); }
+    task_set(0, tid - 1, 1);
+    task_set(1, tid - 1, scope_id);
+    task_set(2, tid - 1, -1);
+    task_set(3, tid - 1, 0);
+    task_edge_clear(tid);
+    scope_set(1, scope_id - 1, scope_at(1, scope_id - 1) + 1);
+    var nt = Task<S>(tid, scope_id, SyncSeal(atomic_new(0)), st);
+    return SyncOk(nt);
+}
+
+fn scope_spawn<S>(s: &Scope, st: S) -> SyncResult<Task<S>, TaskError> {
+    return task_spawn<S>(s.id, st);
+}
+
+// Record a terminal outcome for the scope: the FIRST non-ok outcome wins
+// (deterministic by completion order), and siblings are cancelled.
+fn scope_note_fail(sid: int, outcome: int) {
+    if (sid < 1) { return; }
+    if (sid > 4) { return; }
+    if (scope_at(0, sid - 1) != 1) { return; }
+    if (scope_at(4, sid - 1) < 0) {
+        scope_set(4, sid - 1, outcome);
+    }
+    var t = 1;
+    while (t <= 8) {
+        if (task_row_live(t) == 1 && task_at(1, t - 1) == sid) {
+            var st = task_at(0, t - 1);
+            if (st == 1 || st == 2 || st == 3 || st == 4) {
+                task_set(3, t - 1, 1);
+            }
+        }
+        t = t + 1;
+    }
+}
+
+// Join reaps one task exactly once and reports its outcome code. The Task
+// value is BORROWED (a failed join must not consume the handle, or recovery
+// by pumping would be impossible); exactly-once is adjudicated by the
+// Joined row state, including against forged second values. Live children
+// report NotReady (pumping is the caller's explicit loop); forged scope
+// claims report BadTask; finished scopes report ScopeGone. Rich results
+// stay in the caller's Task value (read t.state after joining).
+fn task_join<S>(t: &Task<S>) -> SyncResult<int, TaskError> {
+    var id = t.id;
+    if (id < 1) { return SyncErr(BadTask); }
+    if (id > 8) { return SyncErr(BadTask); }
+    if (task_at(0, id - 1) == 0) { return SyncErr(BadTask); }
+    if (task_at(1, id - 1) != t.scope) { return SyncErr(BadTask); }
+    if (scope_at(0, t.scope - 1) != 1) { return SyncErr(ScopeGone); }
+    var st = task_at(0, id - 1);
+    if (st == 8) { return SyncErr(AlreadyJoined); }
+    if (st == 1 || st == 2 || st == 3 || st == 4) { return SyncErr(NotReady); }
+    task_set(0, id - 1, 8);
+    var sid = task_at(1, id - 1);
+    scope_set(2, sid - 1, scope_at(2, sid - 1) + 1);
+    return SyncOk(task_at(2, id - 1));
+}
+
+// Cooperative cancel request. Terminal tasks report AlreadyTerminal;
+// already-flagged report AlreadyCancelled; live tasks are flagged and
+// observe it at their next poll (never mid-step, never mid-hold).
+fn task_cancel(id: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    var st = task_at(0, id - 1);
+    if (st == 5 || st == 6 || st == 7 || st == 8 || st == 9) { return SyncErr(AlreadyTerminal); }
+    if (task_at(3, id - 1) == 1) { return SyncErr(AlreadyCancelled); }
+    task_set(3, id - 1, 1);
+    return SyncOk(0);
+}
+
+// 1 iff a live non-terminal task has a pending cancel request.
+fn task_should_cancel(id: int) -> int {
+    if (task_row_live(id) == 0) { return 0; }
+    var st = task_at(0, id - 1);
+    if (st == 5 || st == 6 || st == 7 || st == 8 || st == 9) { return 0; }
+    return task_at(3, id - 1);
+}
+
+// Step completed: Running -> terminal + outcome + cleared edge + scope
+// terminal count. A non-ok outcome records scope failure and cancels
+// siblings (first-failure rule). Only 0/1/2 are legal step outcomes.
+// A pending cancel flag overrides completion (but never failure): a step
+// that ran despite the flag still reports Cancelled, so cancellation is
+// never silently lost. (Cancel arriving after completion is AlreadyTerminal
+// at cancel time and never reaches here.)
+fn task_note_done(id: int, outcome: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (task_at(0, id - 1) != 3) { return SyncErr(NotReady); }
+    if (outcome != 0 && outcome != 1 && outcome != 2) {
+        return SyncErr(BadOutcome);
+    }
+    var final_out = outcome;
+    if (task_at(3, id - 1) == 1 && outcome == 0) {
+        final_out = 2;
+    }
+    if (final_out == 0) {
+        task_set(0, id - 1, 5);
+    } else if (final_out == 1) {
+        task_set(0, id - 1, 6);
+    } else {
+        task_set(0, id - 1, 7);
+    }
+    task_set(2, id - 1, final_out);
+    task_edge_clear(id);
+    var sid = task_at(1, id - 1);
+    scope_set(3, sid - 1, scope_at(3, sid - 1) + 1);
+    if (final_out != 0) {
+        scope_note_fail(sid, final_out);
+    }
+    return SyncOk(0);
+}
+
+// Step yielded: Running -> Runnable (kind 0, voluntary: more work remains
+// but the quantum is released) or Running -> Blocked + wait edge (kinds
+// 1..3: lock slot, chan-send, chan-recv; kinds 4/5: timer-real/mock with an
+// absolute ns deadline as target). Every RunMe must end in exactly
+// one of note_done / note_yield: a step that made progress without
+// blocking or completing yields voluntarily, so no row stays Running
+// across polls and re-polling is always well-defined.
+fn task_note_yield(id: int, kind: int, target: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (task_at(0, id - 1) != 3) { return SyncErr(NotReady); }
+    if (kind < 0) { return SyncErr(BadTask); }
+    if (kind > 5) { return SyncErr(BadTask); }
+    if (target < 0) { return SyncErr(BadTask); }
+    if (kind == 0) {
+        task_set(0, id - 1, 2);
+        task_edge_clear(id);
+        return SyncOk(0);
+    }
+    task_set(0, id - 1, 4);
+    task_set(4, id - 1, kind);
+    task_set(5, id - 1, target);
+    task_set(6, id - 1, 0);
+    task_set(7, id - 1, 0);
+    return SyncOk(0);
+}
+
+// Dual registration (Y2 select/fan-in): Running -> Blocked on TWO
+// readiness sources. Either edge firing wakes the row (level-triggered
+// OR over the same per-kind evaluation the single edge uses). kind 0 on
+// either side means "no second source". Both edges retire together on
+// wake/complete/kill/cancel (task_edge_clear).
+fn task_note_yield2(id: int, kind1: int, target1: int, kind2: int, target2: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (task_at(0, id - 1) != 3) { return SyncErr(NotReady); }
+    if (kind1 < 0 || kind1 > 5) { return SyncErr(BadTask); }
+    if (kind2 < 0 || kind2 > 5) { return SyncErr(BadTask); }
+    if (target1 < 0 || target2 < 0) { return SyncErr(BadTask); }
+    if (kind1 == 0 && kind2 == 0) { return SyncErr(BadTask); }
+    task_set(0, id - 1, 4);
+    task_set(4, id - 1, kind1);
+    task_set(5, id - 1, target1);
+    task_set(6, id - 1, kind2);
+    task_set(7, id - 1, target2);
+    return SyncOk(0);
+}
+
+// Wake a blocked task whose wait condition holds: Blocked -> Runnable +
+// cleared edge. Strict (anything else is NotReady): waking is a protocol
+// event, not a hint.
+fn task_wake(id: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (task_at(0, id - 1) != 4) { return SyncErr(NotReady); }
+    task_set(0, id - 1, 2);
+    task_edge_clear(id);
+    return SyncOk(0);
+}
+
+// Kill (simulated fatal): any live non-terminal row -> Dead + outcome +
+// cleared edge + terminal count, then poison every X2 lock slot still
+// owned by the dead id. No destructors run (abort-container rule); nothing
+// is silently unlocked. Waiters resolve lazily to OwnerDead.
+fn task_kill(id: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    var st = task_at(0, id - 1);
+    if (st == 5 || st == 6 || st == 7 || st == 8 || st == 9) { return SyncErr(AlreadyTerminal); }
+    task_set(0, id - 1, 9);
+    task_set(2, id - 1, 3);
+    task_edge_clear(id);
+    var sid = task_at(1, id - 1);
+    scope_set(3, sid - 1, scope_at(3, sid - 1) + 1);
+    if (scope_at(4, sid - 1) < 0) {
+        scope_set(4, sid - 1, 3);
+    }
+    var s = 0;
+    while (s < 8) {
+        if (sync_lock_state(s) == id) {
+            poison_set(s, id);
+        }
+        s = s + 1;
+    }
+    return SyncOk(0);
+}
+
+// ---- owner-death poison (8 X2 lock slots: -1 clean else dead owner) -------
+static POISON0: int = -1;
+static POISON1: int = -1;
+static POISON2: int = -1;
+static POISON3: int = -1;
+static POISON4: int = -1;
+static POISON5: int = -1;
+static POISON6: int = -1;
+static POISON7: int = -1;
+
+fn poison_at(s: int) -> int {
+    if (s == 0) { return POISON0; }
+    if (s == 1) { return POISON1; }
+    if (s == 2) { return POISON2; }
+    if (s == 3) { return POISON3; }
+    if (s == 4) { return POISON4; }
+    if (s == 5) { return POISON5; }
+    if (s == 6) { return POISON6; }
+    if (s == 7) { return POISON7; }
+    return -1;
+}
+
+fn poison_set(s: int, v: int) {
+    if (s == 0) { POISON0 = v; return; }
+    if (s == 1) { POISON1 = v; return; }
+    if (s == 2) { POISON2 = v; return; }
+    if (s == 3) { POISON3 = v; return; }
+    if (s == 4) { POISON4 = v; return; }
+    if (s == 5) { POISON5 = v; return; }
+    if (s == 6) { POISON6 = v; return; }
+    if (s == 7) { POISON7 = v; return; }
+}
+
+// Observer: dead owner id for a lock slot, or -1 when clean.
+fn task_poisoned(slot: int) -> int {
+    return poison_at(slot);
+}
+
+// Timer edges are level-triggered facts, not signals: kind 4 compares the
+// absolute raw-tick deadline against the live monotonic source (a negative
+// raw read — the counter left the signed domain — reads not-ready, never a
+// faked wake); kind 5 compares against the explicit registry mock clock.
+// One edge evaluated against CURRENT state (shared by the single edge and
+// each select edge: one discipline, never two wake protocols). Returns the
+// task_wait_ready verdict for that edge alone.
+fn task_edge_ready(kind: int, target: int) -> int {
+    if (kind == 1) {
+        if (poison_at(target) != -1) { return 2; }
+        var st = sync_lock_state(target);
+        if (st == 0) { return 1; }
+        return 0;
+    }
+    if (kind == 2) {
+        if (chan_closed(target) == 1) { return 1; }
+        if (chan_count(target) < chan_bound(target)) { return 1; }
+        return 0;
+    }
+    if (kind == 3) {
+        if (chan_count(target) > 0) { return 1; }
+        if (chan_closed(target) == 1) { return 1; }
+        return 0;
+    }
+    if (kind == 4) {
+        var raw = clock_raw_ticks();
+        if (raw < 0) { return 0; }
+        if (raw >= target) { return 1; }
+        return 0;
+    }
+    if (kind == 5) {
+        if (ASYNC_MOCK_NOW >= target) { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+// Both edges ORed: either source firing wakes the row. Poison on EITHER
+// edge reports poisoned (the waiter must be failed, never spun).
+fn task_wait_ready(id: int) -> int {
+    if (task_row_live(id) == 0) { return -1; }
+    var r1 = task_edge_ready(task_at(4, id - 1), task_at(5, id - 1));
+    var r2 = task_edge_ready(task_at(6, id - 1), task_at(7, id - 1));
+    if (r1 == 2 || r2 == 2) { return 2; }
+    if (r1 == 1 || r2 == 1) { return 1; }
+    return 0;
+}
+
+// ---- deterministic scheduler protocol --------------------------------------
+// Tick accounting (replay observability: same stream + same start state
+// yields the same tick count and the same outcomes).
+static SCHED_TICKS: int = 0;
+
+fn sched_ticks() -> int {
+    return SCHED_TICKS;
+}
+
+// Unblocker enumeration for the wait-for walk: the idx-th task id that
+// can unblock t (0 when none). Lock edges are precise (the owner); channel
+// edges name every live peer (any of them can send/recv/close).
+// One edge's unblockers: count of live-peer unblockers for (kind,target),
+// then the idx-th within that edge (0 when none). Lock edges are precise
+// (the owner); channel edges name every live peer; timer edges name no
+// task (time unblocks, never a task).
+fn unblocker_edge(t: int, sid: int, kind: int, target: int, idx: int) -> int {
+    if (kind == 1) {
+        if (idx != 0) { return 0; }
+        var owner = sync_lock_state(target);
+        if (owner < 1) { return 0; }
+        if (owner > 8) { return 0; }
+        if (task_row_live(owner) == 0) { return 0; }
+        var ost = task_at(0, owner - 1);
+        if (ost == 5 || ost == 6 || ost == 7 || ost == 8 || ost == 9) { return 0; }
+        return owner;
+    }
+    if (kind == 2 || kind == 3) {
+        var seen = 0;
+        var p = 1;
+        while (p <= 8) {
+            if (p != t && task_row_live(p) == 1 && task_at(1, p - 1) == sid) {
+                var pst = task_at(0, p - 1);
+                if (pst == 1 || pst == 2 || pst == 3 || pst == 4) {
+                    if (task_at(3, p - 1) == 0) {
+                        if (seen == idx) { return p; }
+                        seen = seen + 1;
+                    }
+                }
+            }
+            p = p + 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+fn unblocker_edge_count(t: int, sid: int, kind: int, target: int) -> int {
+    if (kind == 1) {
+        if (unblocker_edge(t, sid, kind, target, 0) == 0) { return 0; }
+        return 1;
+    }
+    if (kind == 2 || kind == 3) {
+        var n = 0;
+        var p = 1;
+        while (p <= 8) {
+            if (p != t && task_row_live(p) == 1 && task_at(1, p - 1) == sid) {
+                var pst = task_at(0, p - 1);
+                if (pst == 1 || pst == 2 || pst == 3 || pst == 4) {
+                    if (task_at(3, p - 1) == 0) { n = n + 1; }
+                }
+            }
+            p = p + 1;
+        }
+        return n;
+    }
+    return 0;
+}
+
+// Union over both edges: the first edge's unblockers at idx 0..n1-1, the
+// second edge's at idx n1... A select waiter is stuck only when NEITHER
+// edge has a live unblocker (either peer can wake it).
+fn unblocker_at(t: int, sid: int, idx: int) -> int {
+    var k1 = task_at(4, t - 1);
+    var g1 = task_at(5, t - 1);
+    var k2 = task_at(6, t - 1);
+    var g2 = task_at(7, t - 1);
+    var n1 = unblocker_edge_count(t, sid, k1, g1);
+    if (idx < n1) { return unblocker_edge(t, sid, k1, g1, idx); }
+    return unblocker_edge(t, sid, k2, g2, idx - n1);
+}
+
+// Depth-bounded cycle walk: 1 iff following unblockers from cur returns
+// to start (a wait-for cycle; no timeouts, no wall clock).
+fn dead_walk(cur: int, start: int, sid: int, depth: int) -> int {
+    if (depth > 8) { return 0; }
+    var i = 0;
+    while (i < 8) {
+        var u = unblocker_at(cur, sid, i);
+        if (u == 0) { break; }
+        if (u == start) { return 1; }
+        if (dead_walk(u, start, sid, depth + 1) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Adjudicate a no-progress pass: Ok(0) all terminal, Ok(1) progress
+// possible, Err(Deadlock) on a wait-for cycle (any length over lock
+// edges, mixed lock/channel where representable), Err(Starved) when
+// blocked tasks exist but nothing can unblock them (e.g. a receiver
+// with no live peer). Poisoned waiters count as progress-capable: the
+// next poll reaps them as Failed(OwnerDead).
+fn sched_check(sid: int) -> SyncResult<int, TaskError> {
+    if (sid < 1) { return SyncErr(NoScope); }
+    if (sid > 4) { return SyncErr(NoScope); }
+    if (scope_at(0, sid - 1) == 0) { return SyncErr(NoScope); }
+    if (scope_pump_done(sid) == 1) { return SyncOk(0); }
+    var prog = new Arr(8);
+    var t = 1;
+    while (t <= 8) {
+        var pv = 0;
+        if (task_row_live(t) == 1 && task_at(1, t - 1) == sid) {
+            var st = task_at(0, t - 1);
+            if (st == 1 || st == 2) { pv = 1; }
+            if (task_at(3, t - 1) == 1) { pv = 1; }
+            if (st == 4) {
+                var wr = task_wait_ready(t);
+                if (wr == 1 || wr == 2) { pv = 1; }
+                // Timer edges (kinds 4/5) are excluded from quiescence
+                // adjudication: time is an event source outside the task
+                // set, so a timer waiter can always be woken by time
+                // passing and never participates in a wait-for cycle
+                // (unblocker_at names no task for timer kinds). Counting
+                // it as progress-capable keeps a lone timer waiter from
+                // misreporting Starved; the Y3 executor parks on this
+                // shape instead of spinning.
+                var wk = task_at(4, t - 1);
+                if (wk == 4 || wk == 5) { pv = 1; }
+            }
+        }
+        prog[t - 1] = pv;
+        t = t + 1;
+    }
+    var round = 0;
+    while (round < 8) {
+        var r = 1;
+        while (r <= 8) {
+            if (task_row_live(r) == 1 && task_at(1, r - 1) == sid && prog[r - 1] == 0) {
+                if (task_at(0, r - 1) == 4) {
+                    var i = 0;
+                    var found = 0;
+                    while (i < 8) {
+                        var u = unblocker_at(r, sid, i);
+                        if (u == 0) { break; }
+                        if (prog[u - 1] == 1) { found = 1; break; }
+                        i = i + 1;
+                    }
+                    if (found == 1) { prog[r - 1] = 1; }
+                }
+            }
+            r = r + 1;
+        }
+        round = round + 1;
+    }
+    var stuck = 0;
+    var s = 1;
+    while (s <= 8) {
+        if (task_row_live(s) == 1 && task_at(1, s - 1) == sid && prog[s - 1] == 0) {
+            var sst = task_at(0, s - 1);
+            if (sst == 4) { stuck = s; break; }
+        }
+        s = s + 1;
+    }
+    if (stuck == 0) { return SyncOk(1); }
+    var c = 1;
+    while (c <= 8) {
+        if (task_row_live(c) == 1 && task_at(1, c - 1) == sid && prog[c - 1] == 0) {
+            if (task_at(0, c - 1) == 4) {
+                if (dead_walk(c, c, sid, 0) == 1) { return SyncErr(TaskDeadlock); }
+            }
+        }
+        c = c + 1;
+    }
+    return SyncErr(Starved);
+}
+
+// ---- bounded synchronous channels ------------------------------------------
+// One channel: an X2 lock slot (mutual exclusion over the ring) + ring
+// metadata (bound/head/tail/count/closed/scope/waiters) + 4 int cells.
+// Items are sequence-numbered ints; the ledger (who may claim which cell)
+// is the linearity mechanism: no overwrite, no duplication, no silent
+// loss. Close authority is scope-local (creator scope recorded at birth).
+static H_LOCK0: int = -1;
+static H_LOCK1: int = -1;
+static H_LOCK2: int = -1;
+static H_LOCK3: int = -1;
+static H_BOUND0: int = 0;
+static H_BOUND1: int = 0;
+static H_BOUND2: int = 0;
+static H_BOUND3: int = 0;
+static H_HEAD0: int = 0;
+static H_HEAD1: int = 0;
+static H_HEAD2: int = 0;
+static H_HEAD3: int = 0;
+static H_TAIL0: int = 0;
+static H_TAIL1: int = 0;
+static H_TAIL2: int = 0;
+static H_TAIL3: int = 0;
+static H_COUNT0: int = 0;
+static H_COUNT1: int = 0;
+static H_COUNT2: int = 0;
+static H_COUNT3: int = 0;
+static H_CLOSED0: int = 0;
+static H_CLOSED1: int = 0;
+static H_CLOSED2: int = 0;
+static H_CLOSED3: int = 0;
+static H_SCOPE0: int = 0;
+static H_SCOPE1: int = 0;
+static H_SCOPE2: int = 0;
+static H_SCOPE3: int = 0;
+static H_SWAIT0: int = 0;
+static H_SWAIT1: int = 0;
+static H_SWAIT2: int = 0;
+static H_SWAIT3: int = 0;
+static H_RWAIT0: int = 0;
+static H_RWAIT1: int = 0;
+static H_RWAIT2: int = 0;
+static H_RWAIT3: int = 0;
+static H_V00: int = 0;
+static H_V01: int = 0;
+static H_V02: int = 0;
+static H_V03: int = 0;
+static H_V10: int = 0;
+static H_V11: int = 0;
+static H_V12: int = 0;
+static H_V13: int = 0;
+static H_V20: int = 0;
+static H_V21: int = 0;
+static H_V22: int = 0;
+static H_V23: int = 0;
+static H_V30: int = 0;
+static H_V31: int = 0;
+static H_V32: int = 0;
+static H_V33: int = 0;
+
+fn chan_at(get: int, i: int) -> int {
+    if (get == 0) {
+        if (i == 0) { return H_LOCK0; }
+        if (i == 1) { return H_LOCK1; }
+        if (i == 2) { return H_LOCK2; }
+        if (i == 3) { return H_LOCK3; }
+        return -1;
+    }
+    if (get == 1) {
+        if (i == 0) { return H_BOUND0; }
+        if (i == 1) { return H_BOUND1; }
+        if (i == 2) { return H_BOUND2; }
+        if (i == 3) { return H_BOUND3; }
+        return -1;
+    }
+    if (get == 2) {
+        if (i == 0) { return H_HEAD0; }
+        if (i == 1) { return H_HEAD1; }
+        if (i == 2) { return H_HEAD2; }
+        if (i == 3) { return H_HEAD3; }
+        return -1;
+    }
+    if (get == 3) {
+        if (i == 0) { return H_TAIL0; }
+        if (i == 1) { return H_TAIL1; }
+        if (i == 2) { return H_TAIL2; }
+        if (i == 3) { return H_TAIL3; }
+        return -1;
+    }
+    if (get == 4) {
+        if (i == 0) { return H_COUNT0; }
+        if (i == 1) { return H_COUNT1; }
+        if (i == 2) { return H_COUNT2; }
+        if (i == 3) { return H_COUNT3; }
+        return -1;
+    }
+    if (get == 5) {
+        if (i == 0) { return H_CLOSED0; }
+        if (i == 1) { return H_CLOSED1; }
+        if (i == 2) { return H_CLOSED2; }
+        if (i == 3) { return H_CLOSED3; }
+        return -1;
+    }
+    if (get == 6) {
+        if (i == 0) { return H_SCOPE0; }
+        if (i == 1) { return H_SCOPE1; }
+        if (i == 2) { return H_SCOPE2; }
+        if (i == 3) { return H_SCOPE3; }
+        return -1;
+    }
+    if (get == 7) {
+        if (i == 0) { return H_SWAIT0; }
+        if (i == 1) { return H_SWAIT1; }
+        if (i == 2) { return H_SWAIT2; }
+        if (i == 3) { return H_SWAIT3; }
+        return -1;
+    }
+    if (i == 0) { return H_RWAIT0; }
+    if (i == 1) { return H_RWAIT1; }
+    if (i == 2) { return H_RWAIT2; }
+    if (i == 3) { return H_RWAIT3; }
+    return -1;
+}
+
+fn chan_set(get: int, i: int, v: int) {
+    if (get == 0) {
+        if (i == 0) { H_LOCK0 = v; return; }
+        if (i == 1) { H_LOCK1 = v; return; }
+        if (i == 2) { H_LOCK2 = v; return; }
+        if (i == 3) { H_LOCK3 = v; return; }
+        return;
+    }
+    if (get == 1) {
+        if (i == 0) { H_BOUND0 = v; return; }
+        if (i == 1) { H_BOUND1 = v; return; }
+        if (i == 2) { H_BOUND2 = v; return; }
+        if (i == 3) { H_BOUND3 = v; return; }
+        return;
+    }
+    if (get == 2) {
+        if (i == 0) { H_HEAD0 = v; return; }
+        if (i == 1) { H_HEAD1 = v; return; }
+        if (i == 2) { H_HEAD2 = v; return; }
+        if (i == 3) { H_HEAD3 = v; return; }
+        return;
+    }
+    if (get == 3) {
+        if (i == 0) { H_TAIL0 = v; return; }
+        if (i == 1) { H_TAIL1 = v; return; }
+        if (i == 2) { H_TAIL2 = v; return; }
+        if (i == 3) { H_TAIL3 = v; return; }
+        return;
+    }
+    if (get == 4) {
+        if (i == 0) { H_COUNT0 = v; return; }
+        if (i == 1) { H_COUNT1 = v; return; }
+        if (i == 2) { H_COUNT2 = v; return; }
+        if (i == 3) { H_COUNT3 = v; return; }
+        return;
+    }
+    if (get == 5) {
+        if (i == 0) { H_CLOSED0 = v; return; }
+        if (i == 1) { H_CLOSED1 = v; return; }
+        if (i == 2) { H_CLOSED2 = v; return; }
+        if (i == 3) { H_CLOSED3 = v; return; }
+        return;
+    }
+    if (get == 6) {
+        if (i == 0) { H_SCOPE0 = v; return; }
+        if (i == 1) { H_SCOPE1 = v; return; }
+        if (i == 2) { H_SCOPE2 = v; return; }
+        if (i == 3) { H_SCOPE3 = v; return; }
+        return;
+    }
+    if (get == 7) {
+        if (i == 0) { H_SWAIT0 = v; return; }
+        if (i == 1) { H_SWAIT1 = v; return; }
+        if (i == 2) { H_SWAIT2 = v; return; }
+        if (i == 3) { H_SWAIT3 = v; return; }
+        return;
+    }
+    if (i == 0) { H_RWAIT0 = v; return; }
+    if (i == 1) { H_RWAIT1 = v; return; }
+    if (i == 2) { H_RWAIT2 = v; return; }
+    if (i == 3) { H_RWAIT3 = v; return; }
+}
+
+fn chan_cell(ch: int, i: int) -> int {
+    if (ch == 1) {
+        if (i == 0) { return H_V00; }
+        if (i == 1) { return H_V01; }
+        if (i == 2) { return H_V02; }
+        if (i == 3) { return H_V03; }
+        return 0;
+    }
+    if (ch == 2) {
+        if (i == 0) { return H_V10; }
+        if (i == 1) { return H_V11; }
+        if (i == 2) { return H_V12; }
+        if (i == 3) { return H_V13; }
+        return 0;
+    }
+    if (ch == 3) {
+        if (i == 0) { return H_V20; }
+        if (i == 1) { return H_V21; }
+        if (i == 2) { return H_V22; }
+        if (i == 3) { return H_V23; }
+        return 0;
+    }
+    if (ch == 4) {
+        if (i == 0) { return H_V30; }
+        if (i == 1) { return H_V31; }
+        if (i == 2) { return H_V32; }
+        if (i == 3) { return H_V33; }
+        return 0;
+    }
+    return 0;
+}
+
+fn chan_cell_set(ch: int, i: int, v: int) {
+    if (ch == 1) {
+        if (i == 0) { H_V00 = v; return; }
+        if (i == 1) { H_V01 = v; return; }
+        if (i == 2) { H_V02 = v; return; }
+        if (i == 3) { H_V03 = v; return; }
+        return;
+    }
+    if (ch == 2) {
+        if (i == 0) { H_V10 = v; return; }
+        if (i == 1) { H_V11 = v; return; }
+        if (i == 2) { H_V12 = v; return; }
+        if (i == 3) { H_V13 = v; return; }
+        return;
+    }
+    if (ch == 3) {
+        if (i == 0) { H_V20 = v; return; }
+        if (i == 1) { H_V21 = v; return; }
+        if (i == 2) { H_V22 = v; return; }
+        if (i == 3) { H_V23 = v; return; }
+        return;
+    }
+    if (ch == 4) {
+        if (i == 0) { H_V30 = v; return; }
+        if (i == 1) { H_V31 = v; return; }
+        if (i == 2) { H_V32 = v; return; }
+        if (i == 3) { H_V33 = v; return; }
+        return;
+    }
+}
+
+// 1 iff ch names a live channel row.
+fn chan_live(ch: int) -> int {
+    if (ch < 1) { return 0; }
+    if (ch > 4) { return 0; }
+    if (chan_at(0, ch - 1) < 0) { return 0; }
+    return 1;
+}
+
+// Read-only observers (never authority).
+fn chan_count(ch: int) -> int {
+    if (chan_live(ch) == 0) { return -1; }
+    return chan_at(4, ch - 1);
+}
+fn chan_bound(ch: int) -> int {
+    if (chan_live(ch) == 0) { return -1; }
+    return chan_at(1, ch - 1);
+}
+fn chan_closed(ch: int) -> int {
+    if (chan_live(ch) == 0) { return -1; }
+    return chan_at(5, ch - 1);
+}
+fn chan_lockslot(ch: int) -> int {
+    if (chan_live(ch) == 0) { return -1; }
+    return chan_at(0, ch - 1);
+}
+
+fn chan_new(scope_id: int, bound: int) -> SyncResult<Chan, TaskError> {
+    if (bound < 1) { return SyncErr(BadBound); }
+    if (bound > 4) { return SyncErr(BadBound); }
+    if (scope_open(scope_id) == 0) { return SyncErr(NoScope); }
+    var i = 0;
+    while (i < 4) {
+        if (chan_at(0, i) < 0) {
+            var rl = lock_new();
+            var slot = -1;
+            var lok = 0;
+            match (rl) {
+                SyncOk(l) => {
+                    slot = lock_slot(&l);
+                    lok = 1;
+                }
+                SyncErr(e) => { lok = 0; }
+            }
+            if (lok == 0) { return SyncErr(TaskExhausted); }
+            chan_set(0, i, slot);
+            chan_set(1, i, bound);
+            chan_set(2, i, 0);
+            chan_set(3, i, 0);
+            chan_set(4, i, 0);
+            chan_set(5, i, 0);
+            chan_set(6, i, scope_id);
+            chan_set(7, i, 0);
+            chan_set(8, i, 0);
+            return SyncOk(Chan(i + 1, SyncSeal(atomic_new(0))));
+        }
+        i = i + 1;
+    }
+    return SyncErr(TaskExhausted);
+}
+
+// Send commits one item under the channel's X2 Guard (full X2 ownership
+// path: alien/deadlock/poison all enforced; the Guard never escapes the
+// straight-line section). Closed rejects first (even when full); full
+// reports Full (the caller records a send-edge and yields); lock
+// contention reports LockBusy (caller records a lock edge and yields).
+// A failed send never moves the item: ownership stays in sender state.
+fn chan_send(ch: &Chan, me: int, item: int) -> SyncResult<int, TaskError> {
+    var c = ch.id;
+    if (chan_live(c) == 0) { return SyncErr(BadChan); }
+    if (task_row_live(me) == 0) { return SyncErr(BadTask); }
+    if (chan_at(5, c - 1) == 1) { return SyncErr(ChanClosed); }
+    var lk = Lock(chan_at(0, c - 1), SyncSeal(atomic_new(0)));
+    var rg = lock_try_acquire(&lk, RuntimeTaskId(me));
+    match (rg) {
+        SyncOk(g) => {
+            var code = 0;
+            if (chan_at(5, c - 1) == 1) {
+                code = 14;
+            } else if (chan_at(4, c - 1) >= chan_at(1, c - 1)) {
+                code = 12;
+            } else {
+                var b = chan_at(1, c - 1);
+                var ti = chan_at(3, c - 1) - (chan_at(3, c - 1) / b) * b;
+                chan_cell_set(c, ti, item);
+                chan_set(3, c - 1, chan_at(3, c - 1) + 1);
+                chan_set(4, c - 1, chan_at(4, c - 1) + 1);
+            }
+            var lk2 = Lock(chan_at(0, c - 1), SyncSeal(atomic_new(0)));
+            var relok = 0;
+            match (lock_release(&lk2, g, RuntimeTaskId(me))) {
+                SyncOk(v) => { relok = 1; }
+                SyncErr(e) => { relok = 0; }
+            }
+            if (relok == 0) { return SyncErr(BadTask); }
+            if (code == 14) { return SyncErr(ChanClosed); }
+            if (code == 12) { return SyncErr(ChanFull); }
+            return SyncOk(0);
+        }
+        SyncErr(e) => {
+            match (e) {
+                Busy => { return SyncErr(LockBusy); }
+                Deadlock => { return SyncErr(TaskDeadlock); }
+                _ => { return SyncErr(BadTask); }
+            }
+        }
+    }
+}
+
+// Receive takes one item (drain-first: buffered items survive close;
+// empty+closed reports Closed). Lock contention reports LockBusy.
+fn chan_recv(ch: &Chan, me: int) -> SyncResult<int, TaskError> {
+    var c = ch.id;
+    if (chan_live(c) == 0) { return SyncErr(BadChan); }
+    if (task_row_live(me) == 0) { return SyncErr(BadTask); }
+    var lk = Lock(chan_at(0, c - 1), SyncSeal(atomic_new(0)));
+    var rg = lock_try_acquire(&lk, RuntimeTaskId(me));
+    match (rg) {
+        SyncOk(g) => {
+            var code = 0;
+            var item = 0;
+            if (chan_at(4, c - 1) > 0) {
+                var b = chan_at(1, c - 1);
+                var hi = chan_at(2, c - 1) - (chan_at(2, c - 1) / b) * b;
+                item = chan_cell(c, hi);
+                chan_set(2, c - 1, chan_at(2, c - 1) + 1);
+                chan_set(4, c - 1, chan_at(4, c - 1) - 1);
+            } else if (chan_at(5, c - 1) == 1) {
+                code = 14;
+            } else {
+                code = 13;
+            }
+            var lk2 = Lock(chan_at(0, c - 1), SyncSeal(atomic_new(0)));
+            var relok = 0;
+            match (lock_release(&lk2, g, RuntimeTaskId(me))) {
+                SyncOk(v) => { relok = 1; }
+                SyncErr(e) => { relok = 0; }
+            }
+            if (relok == 0) { return SyncErr(BadTask); }
+            if (code == 14) { return SyncErr(ChanClosed); }
+            if (code == 13) { return SyncErr(ChanEmpty); }
+            return SyncOk(item);
+        }
+        SyncErr(e) => {
+            match (e) {
+                Busy => { return SyncErr(LockBusy); }
+                Deadlock => { return SyncErr(TaskDeadlock); }
+                _ => { return SyncErr(BadTask); }
+            }
+        }
+    }
+}
+
+// Close is scope-authoritative: only a task of the channel's scope may
+// close (AlienClose otherwise); double close is explicit. Close unblocks
+// future senders (they observe ClosedErr) and lets receivers drain.
+fn chan_close(ch: &Chan, me: int) -> SyncResult<int, TaskError> {
+    var c = ch.id;
+    if (chan_live(c) == 0) { return SyncErr(BadChan); }
+    if (task_row_live(me) == 0) { return SyncErr(BadTask); }
+    if (task_at(1, me - 1) != chan_at(6, c - 1)) { return SyncErr(AlienClose); }
+    if (chan_at(5, c - 1) == 1) { return SyncErr(DoubleClose); }
+    chan_set(5, c - 1, 1);
+    return SyncOk(0);
+}
+
+// Destroy borrows the Chan (a failed destroy must not consume the handle,
+// or recovery by draining would be impossible); exactly-once is
+// adjudicated by the freed row. The ring must be drained and closed first:
+// destroying buffered items would be silent loss, destroying an open
+// channel would strand waiters on a dead id.
+fn chan_destroy(ch: &Chan) -> SyncResult<int, TaskError> {
+    var c = ch.id;
+    if (chan_live(c) == 0) { return SyncErr(BadChan); }
+    if (chan_at(4, c - 1) != 0) { return SyncErr(Undrained); }
+    if (chan_at(5, c - 1) != 1) { return SyncErr(ClosedRequired); }
+    var lk = Lock(chan_at(0, c - 1), SyncSeal(atomic_new(0)));
+    match (lock_destroy(lk)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return SyncErr(BadTask); }
+    }
+    chan_set(0, c - 1, -1);
+    return SyncOk(0);
+}
+
+// One directed poll attempt. Verdicts (Ok): 0 blocked-unready (skip, no
+// progress), 1 run-me (row is Running; the caller invokes its concrete
+// step now), 2 cancelled-now (marked Cancelled without running; counts
+// as progress), 3 terminal-skip (benign; the body never reruns).
+// Re-polling a Running row is NotReady (re-entrant poll is a bug).
+fn sched_poll(scope_id: int, id: int) -> SyncResult<int, TaskError> {
+    SCHED_TICKS = SCHED_TICKS + 1;
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (task_at(1, id - 1) != scope_id) { return SyncErr(BadTask); }
+    var st = task_at(0, id - 1);
+    if (st == 5 || st == 6 || st == 7 || st == 8 || st == 9) { return SyncOk(3); }
+    if (st == 3) { return SyncErr(NotReady); }
+    // Cancel observation discipline: a never-started (Allocated) task is
+    // marked Cancelled without running (zero execution, nothing to clean).
+    // A Runnable or Blocked task is returned for running so its step
+    // observes the flag, runs cooperative cleanup, and reports Done; the
+    // note_done flag-override below guarantees the cancel is never lost
+    // even if the step ignores it.
+    if (task_at(3, id - 1) == 1) {
+        if (st == 1) {
+            task_set(0, id - 1, 7);
+            task_set(2, id - 1, 2);
+            task_edge_clear(id);
+            var sidc = task_at(1, id - 1);
+            scope_set(3, sidc - 1, scope_at(3, sidc - 1) + 1);
+            if (scope_at(4, sidc - 1) < 0) {
+                scope_set(4, sidc - 1, 2);
+            }
+            return SyncOk(2);
+        }
+        task_set(0, id - 1, 3);
+        return SyncOk(1);
+    }
+    if (st == 4) {
+        var r = task_wait_ready(id);
+        if (r == 2) {
+            task_set(0, id - 1, 6);
+            task_set(2, id - 1, 4);
+            task_edge_clear(id);
+            var sidp = task_at(1, id - 1);
+            scope_set(3, sidp - 1, scope_at(3, sidp - 1) + 1);
+            if (scope_at(4, sidp - 1) < 0) {
+                scope_set(4, sidp - 1, 4);
+            }
+            return SyncOk(4);
+        }
+        if (r == 1) {
+            task_set(0, id - 1, 2);
+            task_edge_clear(id);
+            task_set(0, id - 1, 3);
+            return SyncOk(1);
+        }
+        return SyncOk(0);
+    }
+    if (st == 1 || st == 2) {
+        task_set(0, id - 1, 3);
+        return SyncOk(1);
+    }
+    return SyncErr(BadTask);
+}

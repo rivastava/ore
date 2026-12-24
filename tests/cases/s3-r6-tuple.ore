@@ -1,0 +1,11 @@
+fn take(pair: (int, bool)) -> int {
+    if (pair.1) { return pair.0; }
+    return 0;
+}
+
+fn main() -> int {
+    var pair: (int, bool) = (7, true);
+    print(pair.0);
+    print(take(pair));
+    return 0;
+}

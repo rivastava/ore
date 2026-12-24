@@ -1,0 +1,54 @@
+struct Point { x: int, y: int }
+struct Triple { a: int, b: int, c: int }
+struct Wrapper { p: Point, v: int }
+
+fn dist2(p: Point, q: Point) -> int {
+    var dx = q.x - p.x;
+    var dy = q.y - p.y;
+    return dx * dx + dy * dy;
+}
+
+fn make_point(x: int, y: int) -> Point {
+    return Point(x, y);
+}
+
+fn sum_triple(t: Triple) -> int {
+    return t.a + t.b + t.c;
+}
+
+fn main() -> int {
+    var p = Point(10, 20);
+    print(p.x);
+    print(p.y);
+    p.x = 99;
+    print(p.x);
+    // nested field via struct containing Point
+    var w = Wrapper(Point(1, 2), 7);
+    print(w.p.x);
+    print(w.p.y);
+    print(w.v);
+    w.p.x = 5;
+    w.v = 42;
+    print(w.p.x);
+    print(w.v);
+    // distance check
+    print(dist2(Point(0, 0), Point(3, 4)));
+    // triple construction and field mutation
+    var t = Triple(1, 2, 3);
+    print(t.a);
+    print(t.b);
+    print(t.c);
+    t.b = 42;
+    print(t.b);
+    print(sum_triple(t));
+    // function returning struct
+    var q = make_point(7, 8);
+    print(q.x);
+    print(q.y);
+    // struct pointer semantics: alias via assignment is reference-like
+    var r = p;
+    r.x = 11;
+    print(p.x);
+    print(r.x);
+    return 0;
+}

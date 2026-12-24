@@ -1,0 +1,12 @@
+// FI-REQ-013 negative: raw deref hidden in a for-loop body without unsafe
+// authority must FAIL (deref gate must traverse SFor init/cond/step/body).
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    var sum = 0;
+    for(var i=0;i<3;i=i+1){
+        let v = *p;
+        sum = sum + v;
+    }
+    print(sum);
+    return 0;
+}

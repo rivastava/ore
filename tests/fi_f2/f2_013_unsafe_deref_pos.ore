@@ -1,0 +1,11 @@
+// FI-REQ-013 positive (unsafe): raw deref inside unsafe(Cap) must compile.
+// Verified via --asm (Cap ops need machine SVCs, not host link).
+fn deref_in_unsafe(c: Cap, p: ptr<int>) -> int {
+    unsafe(c) {
+        let v = *p;
+        return v;
+    }
+}
+fn main() -> int {
+    return 0;
+}

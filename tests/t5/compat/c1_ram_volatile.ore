@@ -1,0 +1,47 @@
+// c1_ram_volatile: freestanding-analog truthfulness on the hosted binary.
+// The RAM backend runs the same page/txn/recovery engine, but its commit
+// reports Volatile BY CONSTRUCTION (never Ok): no caller can mistake it
+// for a durable ACK. Reads still observe the work. RAM is not durable.
+#include "../../../stdlib/store.ore"
+fn main() -> int {
+    var db = sto_db_ram(16, 65536);
+    var o = sto_open_ram(&mut db);
+    match (o) {
+        StOk(a) => { print(0); }
+        StErr(e) => { print(900); return 1; }
+    }
+    var b = sto_begin(&mut db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; print(0); }
+        StErr(e) => { print(901); return 1; }
+    }
+    var ins = sto_btree_insert(&mut db, tx, 11, 1100);
+    match (ins) {
+        StOk(x) => { print(0); }
+        StErr(e) => { print(902); return 1; }
+    }
+    var cm = sto_commit_volatile(&mut db, tx);
+    match (cm) {
+        StOk(v) => { print(903); return 1; }
+        StErr(e) => {
+            match (e) {
+                TdbVolatile => { print(66); }
+                _ => { print(904); return 1; }
+            }
+        }
+    }
+    var f = sto_btree_find(&mut db, 11);
+    match (f) {
+        StOk(v) => {
+            if (v == 1100) { print(0); } else { print(905); return 1; }
+        }
+        StErr(e) => { print(906); return 1; }
+    }
+    var ig = sto_integrity(&mut db);
+    match (ig) {
+        StOk(p) => { print(p); }
+        StErr(e) => { print(907); return 1; }
+    }
+    return 0;
+}

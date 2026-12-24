@@ -1,0 +1,39 @@
+// FI-REQ-044 + S1.7: parser/type-checker agreement. Explicit casts work
+// uniformly (call form and `as` form); null arithmetic; assignment through
+// computed refs; return inside unsafe scopes; arrays with bounds.
+fn deref_in_unsafe(c: Cap, p: ptr<int>) -> int {
+    unsafe(c) {
+        let v = *p;
+        return v;
+    }
+}
+fn main() -> int {
+    var x = 3;
+    var f = float(x);
+    print(f);
+    var y = int(3.7);
+    print(y);
+    var z = x as float;
+    print(z);
+    var w = 300 as u8;
+    print(w);
+    var c = char(65);
+    print(int(c));
+    var d = int('B');
+    print(d);
+    var p = null;
+    print(p == null);
+    var q = p + 8;
+    print(q == null);
+    var local = 41;
+    let pref = &local;
+    print(*pref);
+    var a = new Arr(3);
+    var i = 1;
+    a[i] = 99;
+    print(a[1]);
+    a[0] = 7;
+    a[2] = 8;
+    print(a[0] + a[1] + a[2]);
+    return 0;
+}

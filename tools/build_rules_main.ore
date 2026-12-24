@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/sha256.ore"
+#include "build_rules.ore"
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+fn main() -> int {
+    var n = ore_argc();
+    if (n < 3) { return 2; }
+    var mode = ore_arg(1);
+    if (build_equal(mode,"manifest") == 1) {
+        // The native owner selects the schema, roles and canonical framing.
+        // argv is [kind, out, command, toolchain, compiler, (role,path,digest)*].
+        if (n < 10 || (n-7)%3 != 0) {return 2;}
+        var kind=ore_arg(2);
+        if (build_equal(kind,"ore")==0 && build_equal(kind,"shell")==0){return 2;}
+        if (build_digest(ore_arg(5))==0 || build_digest(ore_arg(6))==0){return 2;}
+        var h=sha256_hex("ORE-BUILD-MANIFEST-3");
+        var j=2;
+        while(j<n){
+            if(j>=7 && (j-7)%3==0){var role=ore_arg(j);
+                if(build_equal(role,"declared")==0 && build_equal(role,"resolved")==0){return 2;}}
+            if(j>=7 && (j-7)%3==2){if(build_digest(ore_arg(j))==0){return 2;}}
+            h=sha256_hex(cat(h,sha256_hex(ore_arg(j))));j=j+1;
+        }print(h);return 0;
+    }
+    if (build_equal(mode,"fresh") == 1) {
+        if (n != 6) { return 2; }
+        if (build_current(ore_arg(2),ore_arg(3),ore_arg(4),ore_arg(5)) == 1) { print("fresh"); }
+        else { print("rebuild"); }
+        return 0;
+    }
+    if (build_equal(mode,"plan") == 0) { return 2; }
+    var line = ore_arg(2);
+    var r = build_rule(line);
+    if (r.kind < 0) { print(build_error(r.kind)); return 1; }
+    var out = slice(line,r.oa,r.ob);
+    var use_rule = 0;
+    if (n == 3) { use_rule = 1; }
+    var i = 3;
+    while (i < n) {
+        if (build_equal(out,ore_arg(i)) == 1) { use_rule = 1; }
+        i = i + 1;
+    }
+    if (r.kind == 0 || use_rule == 0) { print("skip"); return 0; }
+    if (r.kind == 2) { print("shell"); } else { print("ore"); }
+    print(out);
+    print(build_inputs(line,r));
+    print(slice(line,r.ca,r.cb));
+    return 0;
+}

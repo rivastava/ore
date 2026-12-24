@@ -1,0 +1,85 @@
+// F-103 f32 bit-exact regression (independent Python oracle).
+fn sc74() -> f32 {
+    var s: f32 = 1.0f32;
+    var i = 0;
+    while (i < 74) { s = s * 2.0f32; i = i + 1; }
+    return s;
+}
+fn sc75() -> f32 {
+    var s: f32 = 1.0f32;
+    var i = 0;
+    while (i < 75) { s = s * 2.0f32; i = i + 1; }
+    return s;
+}
+fn main() -> int {
+    var bad = 0;
+    var s0: f32 = 1.0f32; var i0 = 0; while (i0 < 27) { s0 = s0 * 2.0f32; i0 = i0 + 1; }
+    var q0: f32 = 0.1f32 * s0;
+    if (q0 == 13421773f32) { } else { print(3000); bad = bad + 1; }
+    var s1: f32 = 1.0f32; var i1 = 0; while (i1 < 26) { s1 = s1 * 2.0f32; i1 = i1 + 1; }
+    var q1: f32 = 0.2f32 * s1;
+    if (q1 == 13421773f32) { } else { print(3001); bad = bad + 1; }
+    var s2: f32 = 1.0f32; var i2 = 0; while (i2 < 25) { s2 = s2 * 2.0f32; i2 = i2 + 1; }
+    var q2: f32 = 0.3f32 * s2;
+    if (q2 == 10066330f32) { } else { print(3002); bad = bad + 1; }
+    var s3: f32 = 1.0f32; var i3 = 0; while (i3 < 23) { s3 = s3 * 2.0f32; i3 = i3 + 1; }
+    var q3: f32 = 1.1f32 * s3;
+    if (q3 == 9227469f32) { } else { print(3003); bad = bad + 1; }
+    var s4: f32 = 1.0f32; var i4 = 0; while (i4 < 22) { s4 = s4 * 2.0f32; i4 = i4 + 1; }
+    var q4: f32 = 3.14159265f32 * s4;
+    if (q4 == 13176795f32) { } else { print(3004); bad = bad + 1; }
+    var s5: f32 = 1.0f32; var i5 = 0; while (i5 < 22) { s5 = s5 * 2.0f32; i5 = i5 + 1; }
+    var q5: f32 = 2.5f32 * s5;
+    if (q5 == 10485760f32) { } else { print(3005); bad = bad + 1; }
+    var s6: f32 = 1.0f32; var i6 = 0; while (i6 < 17) { s6 = s6 * 2.0f32; i6 = i6 + 1; }
+    var q6: f32 = 100.1f32 * s6;
+    if (q6 == 13120307f32) { } else { print(3006); bad = bad + 1; }
+    var s7: f32 = 1.0f32; var i7 = 0; while (i7 < 27) { s7 = s7 * 2.0f32; i7 = i7 + 1; }
+    var q7: f32 = 0.1234f32 * s7;
+    if (q7 == 16562468f32) { } else { print(3007); bad = bad + 1; }
+    var s8: f32 = 1.0f32; var i8 = 0; while (i8 < 10) { s8 = s8 / 2.0f32; i8 = i8 + 1; }
+    var q8: f32 = 1e10f32 * s8;
+    if (q8 == 9765625f32) { } else { print(3008); bad = bad + 1; }
+    var s9: f32 = 1.0f32; var i9 = 0; while (i9 < 57) { s9 = s9 * 2.0f32; i9 = i9 + 1; }
+    var q9: f32 = 1e-10f32 * s9;
+    if (q9 == 14411519f32) { } else { print(3009); bad = bad + 1; }
+    var s10: f32 = 1.0f32; var i10 = 0; while (i10 < 23) { s10 = s10 * 2.0f32; i10 = i10 + 1; }
+    var q10: f32 = 1.0000001f32 * s10;
+    if (q10 == 8388609f32) { } else { print(3010); bad = bad + 1; }
+    var s11: f32 = 1.0f32; var i11 = 0; while (i11 < 24) { s11 = s11 * 2.0f32; i11 = i11 + 1; }
+    var q11: f32 = 0.9999999f32 * s11;
+    if (q11 == 16777214f32) { } else { print(3011); bad = bad + 1; }
+    var s12: f32 = 1.0f32; var i12 = 0; while (i12 < 1) { s12 = s12 / 2.0f32; i12 = i12 + 1; }
+    var q12: f32 = 16777217.0f32 * s12;
+    if (q12 == 8388608f32) { } else { print(3012); bad = bad + 1; }
+    var s13: f32 = 1.0f32; var i13 = 0; while (i13 < 104) { s13 = s13 / 2.0f32; i13 = i13 + 1; }
+    var q13: f32 = 3.4028234e38f32 * s13;
+    if (q13 == 16777215f32) { } else { print(3013); bad = bad + 1; }
+    var s14a: f32 = 1.0f32; var i14a = 0; while (i14a < 74) { s14a = s14a * 2.0f32; i14a = i14a + 1; }
+    var s14b: f32 = 1.0f32; var i14b = 0; while (i14b < 75) { s14b = s14b * 2.0f32; i14b = i14b + 1; }
+    var q14: f32 = 1.1754944e-38f32 * s14a * s14b;
+    if (q14 == 8388608f32) { } else { print(3014); bad = bad + 1; }
+    var s15: f32 = 1.0f32; var i15 = 0; while (i15 < 83) { s15 = s15 * 2.0f32; i15 = i15 + 1; }
+    var q15: f32 = 1504702e-24f32 * s15;
+    if (q15 == 14552585f32) { } else { print(3015); bad = bad + 1; }
+    var s16: f32 = 1.0f32; var i16 = 0; while (i16 < 10) { s16 = s16 / 2.0f32; i16 = i16 + 1; }
+    var q16: f32 = 9384802e3f32 * s16;
+    if (q16 == 9164846f32) { } else { print(3016); bad = bad + 1; }
+    var s17: f32 = 1.0f32; var i17 = 0; while (i17 < 57) { s17 = s17 * 2.0f32; i17 = i17 + 1; }
+    var q17: f32 = 6289473e-17f32 * s17;
+    if (q17 == 9064086f32) { } else { print(3017); bad = bad + 1; }
+    var s18: f32 = 1.0f32; var i18 = 0; while (i18 < 100) { s18 = s18 * 2.0f32; i18 = i18 + 1; }
+    var q18: f32 = 9604776e-30f32 * s18;
+    if (q18 == 12175500f32) { } else { print(3018); bad = bad + 1; }
+    var s19: f32 = 1.0f32; var i19 = 0; while (i19 < 3) { s19 = s19 * 2.0f32; i19 = i19 + 1; }
+    var q19: f32 = 1499154e0f32 * s19;
+    if (q19 == 11993232f32) { } else { print(3019); bad = bad + 1; }
+    var a20: f32 = 1.4e-45f32 * sc74();
+    var b20: f32 = a20 * sc75();
+    if (b20 == 1f32) { } else { print(4020); bad = bad + 1; }
+    var a21: f32 = 4098086e-50f32 * sc74();
+    var b21: f32 = a21 * sc75();
+    if (b21 == 29f32) { } else { print(4021); bad = bad + 1; }
+    if (bad == 0) { print(778); }
+    return bad;
+}

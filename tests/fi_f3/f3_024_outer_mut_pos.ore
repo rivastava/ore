@@ -1,0 +1,11 @@
+// f3_024_outer_mut_pos: FI-REQ-024 — assignment to an outer variable
+// inside a nested block persists after the block exits.
+// Expected output: 6.
+fn main() -> int {
+    var x = 5;
+    {
+        x = x + 1;
+    }
+    print(x);
+    return 0;
+}

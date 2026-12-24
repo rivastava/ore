@@ -1,0 +1,575 @@
+// module.ore — deterministic ORE source-module boundary.
+//
+// A module is a file with an explicit `module Name;` header. Imports are
+// explicit `import "relative/path.ore" as Name;` declarations. The resolver
+// constructs stable ModuleId/local DeclId pairs first, then transports those
+// identities through the flattened source stream. The reserved marker text is
+// only a parser transport; front.ore turns it into identity-bearing AST nodes
+// before ordinary lookup. Final linkage is derived from the same identity.
+//
+// This is construction-time source organization, not a package manager.  The
+// only search root is the importing file's directory; there is no current-
+// working-directory fallback.  Module identity is the explicit header, so
+// relocating a file without changing its logical module does not change
+// declaration identity.
+
+#include "textio.ore"
+
+struct ModuleSymbol {
+    name: str,
+    is_pub: int,
+    kind: int,       // 2 fn, 4 struct, 5 enum, 6 static, 7 const, 8 type, 9 trait
+    local_decl_id: int,
+    next: ptr<ModuleSymbol>,
+}
+
+struct ModuleImport {
+    path: str,
+    alias: str,
+    resolved: str,
+    next: ptr<ModuleImport>,
+}
+
+struct ModuleRecord {
+    path: str,
+    name: str,
+    module_id: int,
+    symbols: ptr<ModuleSymbol>,
+    active: int,
+    is_root: int,
+    next: ptr<ModuleRecord>,
+}
+
+struct ModuleResult {
+    text: str,
+    err: str,
+}
+
+static g_module_records: ptr<ModuleRecord> = null;
+
+// ModuleId is a deterministic identity of the explicit module header, not a
+// path or traversal-order number. A collision is rejected during graph
+// construction instead of allowing two semantic modules to share an id.
+fn module_id_for_name(name: str) -> int {
+    var h = 5381;
+    var i = 0;
+    while (i < len(name)) {
+        h = (h * 33 + code(name, i)) % 1000000000;
+        i = i + 1;
+    }
+    if (h < 0) { h = 0 - h; }
+    return h + 1;
+}
+
+fn module_record_by_id(module_id: int) -> ptr<ModuleRecord> {
+    var cur = g_module_records;
+    while (cur != null) {
+        if (cur.module_id == module_id) { return cur; }
+        cur = cur.next;
+    }
+    return null;
+}
+
+// DEV-11 source spine: file identity for module-merged declarations.
+// Returns the registered source path for a module id, "" when unknown
+// (legacy single-module path). Line attribution inside merged bodies is
+// approximate (directive stripping shifts lines); the file is exact.
+fn module_path_by_id(module_id: int) -> str {
+    var rec = module_record_by_id(module_id);
+    if (rec == null) { return ""; }
+    return rec.path;
+}
+
+fn module_symbol_by_name(symbols: ptr<ModuleSymbol>, name: str) -> ptr<ModuleSymbol> {
+    var cur = symbols;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) { return cur; }
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn module_trim(s: str) -> str {
+    var out = s;
+    while (len(out) > 0) {
+        var c0 = code(out, 0);
+        if (c0 == 32 || c0 == 9 || c0 == 13) { out = slice(out, 1, len(out)); }
+        else { break; }
+    }
+    while (len(out) > 0) {
+        var last = len(out) - 1;
+        var c1 = code(out, last);
+        if (c1 == 32 || c1 == 9 || c1 == 13) { out = slice(out, 0, last); }
+        else { break; }
+    }
+    return out;
+}
+
+fn module_starts(s: str, prefix: str) -> int {
+    if (len(s) < len(prefix)) { return 0; }
+    if (strcmp(slice(s, 0, len(prefix)), prefix) == 0) { return 1; }
+    return 0;
+}
+
+fn module_line_end(src: str, start: int, source_bytes: int) -> int {
+    var i = start;
+    while (i < source_bytes) {
+        if (code(src, i) == 10) { break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn module_ident_end(s: str, start: int) -> int {
+    var i = start;
+    while (i < len(s)) {
+        var c = code(s, i);
+        var ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if (!ok) { break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn module_header(src: str) -> str {
+    var source_bytes = len(src);
+    var pos = 0;
+    while (pos < source_bytes) {
+        var end = module_line_end(src, pos, source_bytes);
+        var line = module_trim(slice(src, pos, end));
+        if (module_starts(line, "module ") == 1) {
+            var semi = str_index_of(line, ";", 0);
+            if (semi >= 0) { return module_trim(slice(line, 7, semi)); }
+            return "";
+        }
+        pos = end + 1;
+    }
+    return "";
+}
+
+fn module_dir(path: str) -> str {
+    var i = len(path) - 1;
+    while (i >= 0) {
+        if (code(path, i) == 47) { return slice(path, 0, i + 1); }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn module_record_by_name(name: str) -> ptr<ModuleRecord> {
+    var cur = g_module_records;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) { return cur; }
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn module_record_by_path(path: str) -> ptr<ModuleRecord> {
+    var cur = g_module_records;
+    while (cur != null) {
+        if (strcmp(cur.path, path) == 0) { return cur; }
+        cur = cur.next;
+    }
+    return null;
+}
+
+fn module_active_path(path: str) -> int {
+    var cur = g_module_records;
+    while (cur != null) {
+        if (cur.active == 1) {
+            if (strcmp(cur.path, path) == 0) { return 1; }
+        }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn module_decl_name(line: str, marker: str) -> str {
+    if (module_starts(line, marker) == 0) { return ""; }
+    var start = len(marker);
+    var end = module_ident_end(line, start);
+    if (end <= start) { return ""; }
+    return slice(line, start, end);
+}
+
+fn module_decl_kind(line: str) -> int {
+    var t = module_trim(line);
+    if (module_starts(t, "pub ") == 1) { t = module_trim(slice(t, 4, len(t))); }
+    if (module_starts(t, "fn ") == 1) { return 2; }
+    if (module_starts(t, "struct ") == 1 || module_starts(t, "newtype ") == 1) { return 4; }
+    if (module_starts(t, "enum ") == 1) { return 5; }
+    if (module_starts(t, "static ") == 1) { return 6; }
+    if (module_starts(t, "const ") == 1) { return 7; }
+    if (module_starts(t, "type ") == 1) { return 8; }
+    if (module_starts(t, "trait ") == 1) { return 9; }
+    return 0;
+}
+
+fn module_decl_local_name(line: str, kind: int) -> str {
+    var t = module_trim(line);
+    if (module_starts(t, "pub ") == 1) {
+        t = module_trim(slice(t, 4, len(t)));
+    }
+    var marker = "";
+    if (kind == 2) { marker = "fn "; }
+    if (kind == 4) {
+        if (module_starts(t, "newtype ") == 1) { marker = "newtype "; }
+        else { marker = "struct "; }
+    }
+    if (kind == 5) { marker = "enum "; }
+    if (kind == 6) { marker = "static "; }
+    if (kind == 7) { marker = "const "; }
+    if (kind == 8) { marker = "type "; }
+    if (kind == 9) { marker = "trait "; }
+    return module_decl_name(t, marker);
+}
+
+// Count only real source braces. A module body may contain braces in string
+// literals or // comments; treating those as structure changes the identity
+// assigned to later declarations.
+fn module_brace_delta(line: str) -> int {
+    var delta = 0;
+    var in_string = 0;
+    var i = 0;
+    while (i < len(line)) {
+        var c = code(line, i);
+        if (in_string == 1) {
+            if (c == 92) { i = i + 2; continue; }
+            if (c == 34) { in_string = 0; }
+            i = i + 1;
+            continue;
+        }
+        if (c == 34) { in_string = 1; i = i + 1; continue; }
+        if (c == 47) {
+            if (i + 1 < len(line)) {
+                if (code(line, i + 1) == 47) { break; }
+            }
+        }
+        if (c == 123) { delta = delta + 1; }
+        if (c == 125) { delta = delta - 1; }
+        i = i + 1;
+    }
+    return delta;
+}
+
+fn module_collect_symbols(src: str, bad: Slice<int>) -> ptr<ModuleSymbol> {
+    var source_bytes = len(src);
+    var head: ptr<ModuleSymbol> = null;
+    var pos = 0;
+    var local_decl_id = 0;
+    var brace_depth = 0;
+    while (pos < source_bytes) {
+        var end = module_line_end(src, pos, source_bytes);
+        var line = module_trim(slice(src, pos, end));
+        var kind = 0;
+        var name = "";
+        var isPublic = 0;
+        if (brace_depth == 0) {
+            kind = module_decl_kind(line);
+            name = module_decl_local_name(line, kind);
+            if (module_starts(line, "pub ") == 1) { isPublic = 1; }
+        }
+        if (len(name) > 0 && kind != 0) {
+            if (module_symbol_by_name(head, name) != null) {
+                bad[0] = 1;
+            } else {
+                head = ModuleSymbol(name, isPublic, kind, local_decl_id, head);
+                local_decl_id = local_decl_id + 1;
+            }
+        }
+        brace_depth = brace_depth + module_brace_delta(line);
+        if (brace_depth < 0) { brace_depth = 0; }
+        pos = end + 1;
+    }
+    return head;
+}
+
+fn module_parse_imports(src: str, bad: Slice<int>) -> ptr<ModuleImport> {
+    var source_bytes = len(src);
+    var head: ptr<ModuleImport> = null;
+    var tail: ptr<ModuleImport> = null;
+    var pos = 0;
+    while (pos < source_bytes) {
+        var end = module_line_end(src, pos, source_bytes);
+        var line = module_trim(slice(src, pos, end));
+        if (module_starts(line, "import") == 1) {
+            if (module_starts(line, "import ") == 0) { bad[0] = 1; return head; }
+            var rest = module_trim(slice(line, 7, len(line)));
+            if (len(rest) < 2) { bad[0] = 1; return head; }
+            if (code(rest, 0) != 34) { bad[0] = 1; return head; }
+            var close = str_index_of(rest, "\"", 1);
+            if (close < 0) { bad[0] = 1; return head; }
+            var path = slice(rest, 1, close);
+            var after = module_trim(slice(rest, close + 1, len(rest)));
+            if (module_starts(after, "as ") == 0) { bad[0] = 1; return head; }
+            var alias_end = str_index_of(after, ";", 0);
+            if (alias_end < 0) { bad[0] = 1; return head; }
+            var alias = module_trim(slice(after, 3, alias_end));
+            if (len(alias) == 0) { bad[0] = 1; return head; }
+            if (len(path) == 0) { bad[0] = 1; return head; }
+            var node = ModuleImport(path, alias, "", null);
+            if (head == null) { head = node; } else { tail.next = node; }
+            tail = node;
+        }
+        pos = end + 1;
+    }
+    return head;
+}
+
+fn module_sort_imports(head: ptr<ModuleImport>) -> ptr<ModuleImport> {
+    var changed = 1;
+    while (changed == 1) {
+        changed = 0;
+        var cur = head;
+        while (cur != null) {
+            var nxt = cur.next;
+            if (nxt != null) {
+                var swap = 0;
+                if (strcmp(cur.path, nxt.path) > 0) { swap = 1; }
+                if (strcmp(cur.path, nxt.path) == 0 && strcmp(cur.alias, nxt.alias) > 0) { swap = 1; }
+                if (swap == 1) {
+                    var path = cur.path; var alias = cur.alias;
+                    cur.path = nxt.path; cur.alias = nxt.alias;
+                    nxt.path = path; nxt.alias = alias;
+                    changed = 1;
+                }
+            }
+            cur = nxt;
+        }
+    }
+    return head;
+}
+
+fn module_strip_directives(src: str) -> str {
+    var source_bytes = len(src);
+    // TextList accumulator (R3): the old per-line cat(out, ...) retained
+    // O(L^2) garbage on the never-freeing bump heap. Chunks are stored
+    // newline-free and joined once; `trail` restores the exact original
+    // trailing newline (present iff the last kept line was terminated).
+    var acc = new_text_list();
+    var trail = 0;
+    var pos = 0;
+    while (pos < source_bytes) {
+        var end = module_line_end(src, pos, source_bytes);
+        var line = module_trim(slice(src, pos, end));
+        var drop = 0;
+        if (module_starts(line, "module ") == 1) { drop = 1; }
+        if (module_starts(line, "import ") == 1) { drop = 1; }
+        if (drop == 0) {
+            acc = text_list_add(acc, slice(src, pos, end));
+            if (end < source_bytes) { trail = 1; } else { trail = 0; }
+        }
+        pos = end + 1;
+    }
+    var out = text_list_finish(acc);
+    if (trail == 1) { out = cat(out, "\n"); }
+    return out;
+}
+
+fn module_prefix_line(line: str, rec: ptr<ModuleRecord>) -> str {
+    var t = module_trim(line);
+    var kind = module_decl_kind(t);
+    if (kind == 0) { return line; }
+    var is_pub = 0;
+    var keyword = "";
+    if (module_starts(t, "pub ") == 1) { is_pub = 1; }
+    if (kind == 2) { keyword = "fn "; }
+    if (kind == 4) {
+        if (module_starts(t, "pub newtype ") == 1 || module_starts(t, "newtype ") == 1) { keyword = "newtype "; }
+        else { keyword = "struct "; }
+    }
+    if (kind == 5) { keyword = "enum "; }
+    if (kind == 6) { keyword = "static "; }
+    if (kind == 7) { keyword = "const "; }
+    if (kind == 8) { keyword = "type "; }
+    if (kind == 9) { keyword = "trait "; }
+    var marker = keyword;
+    if (is_pub == 1) { marker = cat("pub ", keyword); }
+    var start = len(marker);
+    var end = module_ident_end(t, start);
+    if (end <= start) { return line; }
+    var lead = slice(line, 0, len(line) - len(t));
+    var local_name = slice(t, start, end);
+    var symbol = module_symbol_by_name(rec.symbols, local_name);
+    if (symbol == null) { return line; }
+    var linkage = module_decl_marker_name(rec.module_id, symbol.local_decl_id, local_name, rec.is_root, symbol.kind);
+    return cat(lead, cat(slice(t, 0, start), cat(linkage, slice(t, end, len(t)))));
+}
+
+fn module_prefix_functions(src: str, rec: ptr<ModuleRecord>) -> str {
+    var source_bytes = len(src);
+    // TextList accumulator (R3): same O(L^2) retained-garbage fix as above.
+    // Chunks here are already newline-free; finish() supplies exactly the
+    // separators the old conditional "\n" append produced, and `trail`
+    // restores the original trailing newline (present iff the last line
+    // was terminated).
+    var acc = new_text_list();
+    var trail = 0;
+    var pos = 0;
+    var brace_depth = 0;
+    while (pos < source_bytes) {
+        var end = module_line_end(src, pos, source_bytes);
+        var line = slice(src, pos, end);
+        var trimmed = module_trim(line);
+        if (brace_depth == 0) { acc = text_list_add(acc, module_prefix_line(line, rec)); }
+        else { acc = text_list_add(acc, line); }
+        if (end < source_bytes) { trail = 1; } else { trail = 0; }
+        brace_depth = brace_depth + module_brace_delta(trimmed);
+        if (brace_depth < 0) { brace_depth = 0; }
+        pos = end + 1;
+    }
+    var out = text_list_finish(acc);
+    if (trail == 1) { out = cat(out, "\n"); }
+    return out;
+}
+
+fn module_rewrite_one(src: str, alias: str, rec: ptr<ModuleRecord>, bad: Slice<int>) -> str {
+    var source_bytes = len(src);
+    var out = "";
+    var last = 0;
+    var i = 0;
+    while (i < source_bytes) {
+        if (code(src, i) == 34) {
+            var q = i + 1;
+            while (q < source_bytes) {
+                if (code(src, q) == 34) { break; }
+                q = q + 1;
+            }
+            if (q < source_bytes) { i = q + 1; } else { i = source_bytes; }
+        } else if (code(src, i) == 47) {
+            if (i + 1 < source_bytes) {
+                if (code(src, i + 1) == 47) {
+                    var c = i;
+                    while (c < source_bytes) {
+                        if (code(src, c) == 10) { break; }
+                        c = c + 1;
+                    }
+                    i = c;
+                    continue;
+                }
+            }
+            i = i + 1;
+        } else {
+            var ident = 0;
+            var c0 = code(src, i);
+            if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) { ident = 1; }
+            if (ident == 1) {
+                var e1 = module_ident_end(src, i);
+                var qualified = 0;
+                if (strcmp(slice(src, i, e1), alias) == 0) {
+                    if (e1 + 2 < source_bytes) {
+                        if (code(src, e1) == 58 && code(src, e1 + 1) == 58) { qualified = 1; }
+                    }
+                }
+                if (qualified == 1) {
+                    var s0 = e1 + 2;
+                    var s1 = module_ident_end(src, s0);
+                    if (s1 <= s0) { bad[0] = 1; return src; }
+                    var name = slice(src, s0, s1);
+                    var symbol = module_symbol_by_name(rec.symbols, name);
+                    if (symbol == null) { bad[0] = 1; return src; }
+                    out = cat(out, slice(src, last, i));
+                    // Transport the resolved identity, not a module-name
+                    // spelling. The parser converts this marker to
+                    // EModuleRef before ordinary lookup/codegen.
+                    out = cat(out, module_ref_marker_name(rec.module_id, symbol.local_decl_id, symbol.name));
+                    i = s1;
+                    last = i;
+                } else { i = e1; }
+            } else { i = i + 1; }
+        }
+    }
+    out = cat(out, slice(src, last, source_bytes));
+    return out;
+}
+
+fn module_rewrite_imports(src: str, imports: ptr<ModuleImport>, bad: Slice<int>) -> str {
+    var out = src;
+    var cur = imports;
+    while (cur != null) {
+        var rec = module_record_by_path(cur.resolved);
+        if (rec == null) {
+            bad[0] = 1;
+            return out;
+        }
+        out = module_rewrite_one(out, cur.alias, rec, bad);
+        if (bad[0] != 0) { return out; }
+        cur = cur.next;
+    }
+    return out;
+}
+
+// T0 R6: include-load failure mapping (kept beside its caller; match arms
+// stay single-return with a trailing return for the verifier).
+fn module_missing(full: str, e: FileError) -> ModuleResult {
+    match (e) {
+        NotFound => { return ModuleResult("", "imported module not found"); }
+        _ => { return ModuleResult("", "imported module unreadable"); }
+    }
+    return ModuleResult("", "unreachable");
+}
+fn module_resolve_unit(src: str, path: str, depth: int, is_root: int) -> ModuleResult {    if (depth > 32) { return ModuleResult("", "module import depth exceeded"); }
+    if (module_active_path(path) == 1) { return ModuleResult("", "module import cycle detected"); }
+    var name = module_header(src);
+    if (len(name) == 0) {
+        if (is_root == 1) { name = "main"; }
+        else { return ModuleResult("", "imported file has no module header"); }
+    }
+    if (module_record_by_name(name) != null) { return ModuleResult("", "duplicate module identity"); }
+    var module_id = module_id_for_name(name);
+    if (module_record_by_id(module_id) != null) { return ModuleResult("", "module identity hash collision"); }
+    // FI-REQ-022 T3: Slice out-param (was new Arr(1)); reads/writes below
+    // are runtime-checked against length 1.
+    var symbol_bad = fresh_int_slice(1); symbol_bad[0] = 0;
+    var symbols = module_collect_symbols(src, symbol_bad);
+    if (symbol_bad[0] != 0) { return ModuleResult("", "duplicate declaration identity"); }
+    var rec = ModuleRecord(path, name, module_id, symbols, 1, is_root, g_module_records);
+    g_module_records = rec;
+    var bad = fresh_int_slice(1); bad[0] = 0;
+    var imports = module_parse_imports(src, bad);
+    if (bad[0] != 0) { rec.active = 0; return ModuleResult("", "malformed import declaration"); }
+    imports = module_sort_imports(imports);
+    var out = "";
+    var cur = imports;
+    while (cur != null) {
+        var full = cat(module_dir(path), cur.path);
+        cur.resolved = full;
+        // T0 R6: missing vs empty includes are distinct. A missing file
+        // is "not found"; an empty file loads as empty (previously both
+        // collapsed to ""). Each include names our own storage root fresh.
+        var incr = vfs_read_text(full, cap_root(2));
+        var inc = "";
+        match (incr) {
+            Ok(s) => { inc = s; }
+            Err(e) => { return module_missing(full, e); }
+        }
+        var child = module_resolve_unit(inc, full, depth + 1, 0);
+        if (len(child.err) > 0) { rec.active = 0; return child; }
+        out = cat(out, child.text);
+        cur = cur.next;
+    }
+    var body = module_strip_directives(src);
+    body = module_rewrite_imports(body, imports, bad);
+    if (bad[0] == 1) { rec.active = 0; return ModuleResult("", "unknown imported module symbol"); }
+    body = module_prefix_functions(body, rec);
+    out = cat(out, body);
+    rec.active = 0;
+    return ModuleResult(out, "");
+}
+
+fn resolve_modules(src: str, path: str) -> ModuleResult {
+    var source_bytes = len(src);
+    g_module_records = null;
+    var has_module = 0;
+    var pos = 0;
+    while (pos < source_bytes) {
+        var end = module_line_end(src, pos, source_bytes);
+        var line = module_trim(slice(src, pos, end));
+        if (module_starts(line, "module ") == 1) { has_module = 1; }
+        if (module_starts(line, "import ") == 1) { has_module = 1; }
+        pos = end + 1;
+    }
+    if (has_module == 0) { return ModuleResult(src, ""); }
+    return module_resolve_unit(src, path, 0, 1);
+}

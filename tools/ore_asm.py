@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """ore_asm.py — minimal two-pass AArch64 assembler for the instruction subset
 the ORE register backend emits. Produces a raw freestanding image that boots
-under QEMU virt. Reference implementation in Python (the ORE port is
-stdlib/asm.ore); validation: assemble the reg-backend output of an ORE program
+under QEMU virt. Reference implementation in Python; the ORE-side encoder
+(stlib/encoder.ore) covers the core instruction families and is the eventual
+replacement. Validation: assemble the reg-backend output of an ORE program
 and boot the image under QEMU, plus tests/asm_diff.py differential vs `as`.
 
 Usage: ore_asm.py <in.s> <out.bin> [base_addr]
-  base_addr defaults to 0x40000000 (QEMU virt RAM).
 """
 import sys, re, struct
 
@@ -50,6 +50,52 @@ def strw_imm(rt, rn, imm12): return 0xB9000000 | ((imm12 & 0xFFF) << 10) | ((rn 
 def ldrsw_imm(rt, rn, imm12): return 0xB9800000 | ((imm12 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
 def ldrb_imm(rt, rn, imm12): return 0x39400000 | ((imm12 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
 def strb_imm(rt, rn, imm12): return 0x39000000 | ((imm12 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+# T3 X1 ordered/exclusive access encoders (sz in bytes: 1/2/4/8; rs is the
+# exclusive status register, always W). Differential oracle for the ORE
+# production assembler; encodings validated against `as`.
+def ldar(sz, rt, rn):
+    b = {8: 0xC8DFFC00, 4: 0x88DFFC00, 2: 0x48DFFC00, 1: 0x08DFFC00}[sz]
+    return b | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+def stlr(sz, rt, rn):
+    b = {8: 0xC89FFC00, 4: 0x889FFC00, 2: 0x489FFC00, 1: 0x089FFC00}[sz]
+    return b | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+def ldxr(sz, rt, rn):
+    b = {8: 0xC85F7C00, 4: 0x885F7C00, 2: 0x485F7C00, 1: 0x085F7C00}[sz]
+    return b | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+def ldaxr(sz, rt, rn):
+    b = {8: 0xC85FFC00, 4: 0x885FFC00, 2: 0x485FFC00, 1: 0x085FFC00}[sz]
+    return b | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+def stxr(sz, rs, rt, rn):
+    b = {8: 0xC8007C00, 4: 0x88007C00, 2: 0x48007C00, 1: 0x08007C00}[sz]
+    return b | ((rs & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+def stlxr(sz, rs, rt, rn):
+    b = {8: 0xC800FC00, 4: 0x8800FC00, 2: 0x4800FC00, 1: 0x0800FC00}[sz]
+    return b | ((rs & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+def _atomic_mem(tok):
+    """[Xn]-only memory operand for ordered/exclusive forms."""
+    kind, rn, off = mem_off(tok)
+    if kind != "off" or off != 0:
+        raise ValueError("atomic memory operand must be [Xn] (no offset/index)")
+    return rn
+
+def _atomic_width(op, is_data_x):
+    if op.endswith("b"):
+        if is_data_x:
+            raise ValueError("%s requires a W data register" % op)
+        return 1
+    if op.endswith("h"):
+        if is_data_x:
+            raise ValueError("%s requires a W data register" % op)
+        return 2
+    return 8 if is_data_x else 4
+
 def ldp_off(sf, rt, rt2, rn, off): return (0xA9400000 if sf else 0x29400000) | ((off & 0x7F) << 15) | ((rt2 & 0x1F) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
 def ldp_pre(sf, rt, rt2, rn, off): return (0xA9C00000 if sf else 0x29C00000) | ((off & 0x7F) << 15) | ((rt2 & 0x1F) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
 def ldp_post(sf, rt, rt2, rn, off): return (0xA8C00000 if sf else 0x28C00000) | ((off & 0x7F) << 15) | ((rt2 & 0x1F) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
@@ -286,6 +332,10 @@ def parse_src(path):
             line = raw.split("//")[0].strip()
             if not line:
                 continue
+            # '#' banner comments (handwritten sources use them; the
+            # production encoder skips them explicitly too).
+            if line.startswith("#"):
+                continue
             if line in ("pos", "srcpos"):
                 lines.append(("@skip", line))
                 continue
@@ -319,10 +369,10 @@ def assemble(path, base):
                        or line.startswith(".data"))
             idx += 1
             continue
-        if line.startswith(".globl") or line.startswith(".p2align") or line.startswith(".extern"):
+        if line.startswith(".globl") or line.startswith(".extern"):
             idx += 1
             continue
-        if line.startswith(".align"):
+        if line.startswith(".align") or line.startswith(".p2align"):
             # alignment: text pads with nop words; data pads with zero bytes
             n = int(line.split()[1], 0)
             if in_data:
@@ -339,6 +389,8 @@ def assemble(path, base):
             continue
         if line.startswith(".space"):
             n = int(line.split()[1], 0)
+            if n < 0:
+                raise ValueError(".space amount must be non-negative: %d" % n)
             if in_data:
                 # data-section zero fill (TCB/frame/stack regions)
                 data.append((data_off, b"\x00" * n))
@@ -360,6 +412,12 @@ def assemble(path, base):
         lm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):(?:\s*(.*))?$", line)
         if lm and (lm.group(2) is None or line == lm.group(1) + ":"):
             lab = lm.group(1)
+            if lab in symbols or lab in data_labels:
+                # duplicate definitions (text/text, data/data, or
+                # text-vs-data — one symbol namespace) are a hard error, now
+                # that statics are real system state; matches the production
+                # encoder's sym_def.
+                raise ValueError("duplicate symbol definition: %s" % lab)
             if in_data or is_data_line:
                 # A bare label followed by .quad must point at the ALIGNED
                 # offset (the .quad handler 8-aligns data_off) — otherwise the
@@ -383,6 +441,8 @@ def assemble(path, base):
         if lm and lm.group(2):
             # label + directive on one line: record label, then reprocess directive
             lab = lm.group(1)
+            if lab in symbols or lab in data_labels:
+                raise ValueError("duplicate symbol definition: %s" % lab)
             dirline = lm.group(2).strip()
             dir_is_data = dirline.startswith(".asciz") or dirline.startswith(".quad") \
                 or dirline.startswith(".byte")
@@ -435,9 +495,11 @@ def assemble(path, base):
                     data_off += len(vals)
             idx += 1
             continue
-        m = re.match(r"^([a-z.]+)(?:\s+(.*))?$", line)
+        m = re.match(r"^([a-z][a-z0-9.]*)(?:\s+(.*))?$", line)
         if not m:
-            idx += 1; continue
+            # Unknown leading token (e.g. a digit-led mnemonic): fail closed
+            # with a diagnostic rather than silently skipping the line.
+            raise ValueError("cannot parse instruction line: %s" % line)
         insn = Insn(m.group(1), m.group(2) or "")
         insn.off = cur
         insns.append(insn)
@@ -450,7 +512,10 @@ def assemble(path, base):
     # resolve data labels to absolute addresses
     for lab, off in data_labels.items():
         symbols[lab] = data_start + off
-    # patch .quad <symbol> references now that all symbols are known
+    # patch .quad <symbol> references now that all symbols are known.
+    # An unresolved .quad symbol is a build error: a missing label must not
+    # silently assemble to zero (a patched slot that vanishes would otherwise
+    # boot with a 0 value and no diagnostic).
     for doff, sym in symrefs:
         if sym in symbols:
             v = symbols[sym]
@@ -459,6 +524,8 @@ def assemble(path, base):
                 if off == doff:
                     data[i] = (off, patched)
                     break
+        else:
+            raise ValueError("unresolved .quad symbol: %s" % sym)
     # pass 2: encode
     out = bytearray(cur)
     errors = []
@@ -493,7 +560,11 @@ def split_operands(s):
         elif ch == ']':
             depth -= 1
         if ch == ',' and depth == 0:
-            if cur.rstrip().endswith("]"):
+            # post-index "[x0], #imm" must stay one operand — but only when
+            # the accumulated span is a memory operand (starts with '[').
+            # A lane destination such as "v0.d[0]" in `ins` must still split.
+            stripped = cur.strip()
+            if stripped.endswith("]") and stripped.startswith("["):
                 cur += ch
             else:
                 parts.append(cur.strip())
@@ -616,16 +687,122 @@ def _ldst_imm(is_load, sf, rt, rn, off, size):
     raise ValueError("load/store offset out of range for %s size %d: %d" % ("X" if sf else "W", size, off))
 
 
+_ARR = {"16b": 0, "8h": 1, "4s": 2, "2d": 3}
+_TS = {"b": 0, "h": 1, "s": 2, "d": 3}
+_LANE_MAX = (16, 8, 4, 2)
+def _varr(tok):
+    """Whole-vector vN.ARR -> (num, size 0..3) or None."""
+    m = re.match(r"^v(\d+)\.(16b|8h|4s|2d)$", tok.strip(), re.I)
+    if not m:
+        return None
+    n = int(m.group(1))
+    if not 0 <= n <= 31:
+        raise ValueError("vector register out of range: %s" % tok)
+    return (n, _ARR[m.group(2).lower()])
+def _vlane(tok):
+    """Lane vN.Ts[i] -> (num, ts 0..3, index) or None."""
+    m = re.match(r"^v(\d+)\.([bhsd])\[(\d+)\]$", tok.strip(), re.I)
+    if not m:
+        return None
+    n = int(m.group(1))
+    if not 0 <= n <= 31:
+        raise ValueError("vector register out of range: %s" % tok)
+    return (n, _TS[m.group(2).lower()], int(m.group(3)))
+def _lane_imm5(ts, ix):
+    return (ix << (ts + 1)) | (1 << ts)
+def _gpr(tok, ctx):
+    r = reg(tok)
+    if r is None:
+        raise ValueError("%s needs a W/X register, got: %s" % (ctx, tok))
+    return r
+def _fpreg(tok, ctx):
+    """Scalar FP s/d register -> (num, is_double) or None."""
+    m = re.match(r"^([ds])(\d+)$", tok.strip(), re.I)
+    if not m:
+        return None
+    n = int(m.group(2))
+    if not 0 <= n <= 31:
+        raise ValueError("%s FP register out of range: %s" % (ctx, tok))
+    return (n, m.group(1).lower() == "d")
+def _v3(t, op, base, fp, allow):
+    """Shared vector 3-register-same encoder (mirror vec_arith3)."""
+    if len(t) != 3:
+        raise ValueError("%s takes exactly 3 operands" % op)
+    rd = _varr(t[0]); rn = _varr(t[1]); rm = _varr(t[2])
+    if rd is None or rn is None or rm is None:
+        raise ValueError("%s needs vN.ARR operands" % op)
+    if not (rd[1] == rn[1] == rm[1]):
+        raise ValueError("%s arrangement mismatch" % op)
+    a = rd[1]
+    if fp:
+        if a not in (2, 3):
+            raise ValueError("%s needs .4s/.2d" % op)
+        sz = 0 if a == 2 else 1
+    else:
+        if a not in allow:
+            raise ValueError("%s arrangement not supported: %s" % (op, t[0]))
+        sz = a
+    return base | (1 << 30) | (sz << 22) | ((rm[0] & 0x1F) << 16) | ((rn[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+def _v2cvt(t, op, base, sz4, sz2):
+    """Shared vector 2-register conversion encoder (mirror vec_cvt2)."""
+    if len(t) != 2:
+        raise ValueError("%s takes exactly 2 operands" % op)
+    rd = _varr(t[0]); rn = _varr(t[1])
+    if rd is None or rn is None:
+        raise ValueError("%s needs vN.ARR operands" % op)
+    if rd[1] != rn[1]:
+        raise ValueError("%s arrangement mismatch" % op)
+    if rd[1] not in (2, 3):
+        raise ValueError("%s needs .4s/.2d" % op)
+    sz = sz4 if rd[1] == 2 else sz2
+    return base | (1 << 30) | (sz << 22) | ((rn[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+def _vshift_imm(t, op, base, left, allow=(0, 1, 2, 3)):
+    """Shared vector shift-immediate encoder (mirror vec_shift_imm)."""
+    if len(t) != 3:
+        raise ValueError("%s takes exactly 3 operands" % op)
+    rd = _varr(t[0]); rn = _varr(t[1])
+    if rd is None or rn is None or rd[1] != rn[1]:
+        raise ValueError("%s needs matching vN.ARR operands" % op)
+    a = rd[1]
+    if a not in allow:
+        raise ValueError("%s arrangement not supported: %s" % (op, t[0]))
+    esz = 8 << a
+    sh = imm(t[2])
+    if left:
+        if not 0 <= sh < esz:
+            raise ValueError("shl amount out of range: %s" % t[2])
+        imm7 = esz + sh
+    else:
+        if not 1 <= sh <= esz:
+            raise ValueError("sshr/ushr amount out of range: %s" % t[2])
+        imm7 = 2 * esz - sh
+    return base | (imm7 << 16) | ((rn[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+
+
 _ARITY = {
     "ret": 0, "eret": 0, "isb": 0, "nop": 0, "tlbi": 1, "ic": 1, "dsb": 1,
     "dmb": 1, "svc": 1, "br": 1, "daifclr": 1, "daifset": 1, "mrs": 2, "msr": 2,
     "adr": 2, "adrp": 2, "mov": 2, "movz": (2, 3), "movk": (2, 3), "movn": (2, 3),
     "add": (3, 4), "sub": (3, 4), "cmp": (2, 3), "cmn": (2, 3),
     "ldr": 2, "str": 2, "ldrb": 2, "strb": 2, "ldrs": 2, "ldrsw": 2, "strs": 2,
+    "ldar": 2, "ldarb": 2, "ldarh": 2, "stlr": 2, "stlrb": 2, "stlrh": 2,
+    "ldxr": 2, "ldxrb": 2, "ldxrh": 2, "ldaxr": 2, "ldaxrb": 2, "ldaxrh": 2,
+    "stxr": 3, "stxrb": 3, "stxrh": 3, "stlxr": 3, "stlxrb": 3, "stlxrh": 3,
+    "hvc": 1,
     "ldp": 3, "stp": 3, "b": 1, "bl": 1, "cbz": 2, "cbnz": 2, "cset": 2,
     "csel": 4, "and": (3, 4), "orr": (3, 4), "eor": (3, 4), "mvn": 2,
     "tst": (2, 3), "sdiv": 3, "udiv": 3, "mul": 3, "msub": 4, "madd": 4,
     "neg": 2, "lsl": 3, "lsr": 3, "asr": 3, "sxtw": 2, "uxtw": 2,
+    "sxtb": 2, "sxth": 2, "uxtb": 2, "uxth": 2,
+    "fmov": 2,
+    "ld1": 2, "st1": 2, "movi": 2, "dup": 2, "ins": 2, "tbl": 3,
+    "smov": 2, "umov": 2,
+    "cmeq": 3, "cmgt": 3, "cmge": 3, "cmhi": 3, "cmhs": 3,
+    "fcmeq": 3, "fcmgt": 3, "fcmge": 3,
+    "fadd": 3, "fsub": 3, "fmul": 3, "fdiv": 3,
+    "fmaxnm": 3, "fminnm": 3, "fcsel": 4,
+    "scvtf": 2, "ucvtf": 2, "fcvtzs": 2, "fcvtzu": 2,
+    "shl": 3, "sshr": 3, "ushr": 3, "sshl": 3, "ushl": 3, "urshl": 3, "srshl": 3,
 }
 
 
@@ -659,14 +836,21 @@ def encode(insn, sym, base):
         if not (0 <= v <= 0xFFFF):
             raise ValueError("svc immediate out of range [0, 0xFFFF]: %d" % v)
         return 0xD4000001 | (v << 5)
+    if op == "hvc":
+        v = imm(t[0])
+        if not (0 <= v <= 0xFFFF):
+            raise ValueError("hvc immediate out of range [0, 0xFFFF]: %d" % v)
+        return 0xD4000002 | (v << 5)
     if op == "msr":
         _nosp(t[1], "msr value");
         bases = {"vbar_el1": 0xD518C000, "sp_el0": 0xD5184100,
                  "elr_el1": 0xD5184020, "spsr_el1": 0xD5184000,
                  "mair_el1": 0xD518A200, "tcr_el1": 0xD5182040,
                  "ttbr0_el1": 0xD5182000, "sctlr_el1": 0xD5181000,
+                 "cpacr_el1": 0xD5181040,
                  "daif": 0xD51B4200, "cntp_ctl_el0": 0xD51BE220,
-                 "cntp_tval_el0": 0xD51BE200, "cntv_ctl_el0": 0xD51BE320}
+                 "cntp_tval_el0": 0xD51BE200, "cntv_ctl_el0": 0xD51BE320,
+                 "fpcr": 0xD51B4400}
         if t[0].lower() == "daifclr":
             v = imm(t[1])
             if not (0 <= v <= 0xF):
@@ -709,9 +893,11 @@ def encode(insn, sym, base):
                  "tcr_el1": 0xD5382040, "ttbr0_el1": 0xD5382000,
                  "sctlr_el1": 0xD5381000, "currentel": 0xD5384240,
                  "midr_el1": 0xD5380000, "far_el1": 0xD5386000,
+                 "mpidr_el1": 0xD53800A0,
                  "sp_el1": 0xD53C4100, "tpidr_el0": 0xD53BD040,
                  "cntp_ctl_el0": 0xD53BE220, "cntp_tval_el0": 0xD53BE200,
-                 "cntfrq_el0": 0xD53BE000, "cntpct_el0": 0xD53BE020}
+                 "cntfrq_el0": 0xD53BE000, "cntpct_el0": 0xD53BE020,
+                 "fpcr": 0xD53B4400}
         if not reg(t[0])[1]:
             raise ValueError("mrs destination must be an X register")
         key = t[1].lower()
@@ -817,6 +1003,8 @@ def encode(insn, sym, base):
             hw = 0
         return movn(rd[1], hw, v, rd[0])
     if op == "add":
+        if _varr(t[0]) is not None:
+            return _v3(t, op, 0x0E208400, False, (0, 1, 2, 3))
         rd = reg(t[0]); rn = reg(t[1]); src = t[2]
         if rd[1] != rn[1]:
             raise ValueError("add register width mismatch: %s vs %s" % (t[0], t[1]))
@@ -871,6 +1059,8 @@ def encode(insn, sym, base):
             return sub_imm_sf(rd[1], rn[0], rd[0], -v)
         return add_imm_sf(rd[1], rn[0], rd[0], v)
     if op == "sub":
+        if _varr(t[0]) is not None:
+            return _v3(t, op, 0x2E208400, False, (0, 1, 2, 3))
         rd = reg(t[0]); rn = reg(t[1]); src = t[2]
         if rd[1] != rn[1]:
             raise ValueError("sub register width mismatch: %s vs %s" % (t[0], t[1]))
@@ -1005,7 +1195,64 @@ def encode(insn, sym, base):
         if v < 0:
             return cmp_imm_sf(rn[1], rn[0], -v)
         return cmn_imm_sf(rn[1], rn[0], v)
+    if op == "fmov":
+        # T4.3a2: the s-forms the ORE backend emits (s/w, w/s, s/s).
+        # d-forms stay unsupported here (production-only, pre-existing).
+        m = re.match(r"^s(\d+)$", t[0], re.I); nn = re.match(r"^([wx])(\d+)$", t[1], re.I)
+        if m and nn and nn.group(1).lower() == "w":
+            rd, rm = int(m.group(1)), int(nn.group(2))
+            if not (0 <= rd <= 31 and 0 <= rm <= 30):
+                raise ValueError("fmov s,w regs out of range: %s, %s" % (t[0], t[1]))
+            return 0x1E270000 | ((rm & 0x1F) << 5) | (rd & 0x1F)
+        m = re.match(r"^([wx])(\d+)$", t[0], re.I); nn = re.match(r"^s(\d+)$", t[1], re.I)
+        if m and nn and m.group(1).lower() == "w":
+            rd, rm = int(m.group(2)), int(nn.group(1))
+            if not (0 <= rd <= 30 and 0 <= rm <= 31):
+                raise ValueError("fmov w,s regs out of range: %s, %s" % (t[0], t[1]))
+            return 0x1E260000 | ((rm & 0x1F) << 5) | (rd & 0x1F)
+        m = re.match(r"^s(\d+)$", t[0], re.I); nn = re.match(r"^s(\d+)$", t[1], re.I)
+        if m and nn:
+            rd, rm = int(m.group(1)), int(nn.group(1))
+            if not (0 <= rd <= 31 and 0 <= rm <= 31):
+                raise ValueError("fmov s,s regs out of range: %s, %s" % (t[0], t[1]))
+            return 0x1E204000 | ((rm & 0x1F) << 5) | (rd & 0x1F)
+        raise ValueError("fmov needs s/w, w/s, or s/s operands: %s, %s" % (t[0], t[1]))
+    if op in ("fmaxnm", "fminnm"):
+        # T4.3a2 scalar reduction ops (s and d forms emitted).
+        rd = _fpreg(t[0], op); rn = _fpreg(t[1], op); rm = _fpreg(t[2], op)
+        if rd is None or rn is None or rm is None:
+            raise ValueError("%s needs s/d regs" % op)
+        if not (rd[1] == rn[1] == rm[1]):
+            raise ValueError("%s requires uniform s or d regs" % op)
+        base = (0x1E606800 if op == "fmaxnm" else 0x1E607800)
+        if not rd[1]:
+            base -= 0x400000
+        return base | ((rm[0] & 0x1F) << 16) | ((rn[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+    if op == "fcsel":
+        # T4.3a2 scalar select (all-NaN tail; s and d emitted).
+        rd = _fpreg(t[0], op); rn = _fpreg(t[1], op); rm = _fpreg(t[2], op)
+        if rd is None or rn is None or rm is None:
+            raise ValueError("fcsel needs s/d regs")
+        if not (rd[1] == rn[1] == rm[1]):
+            raise ValueError("fcsel requires uniform s or d regs")
+        c = t[3].lower()
+        if c not in COND:
+            raise ValueError("unknown condition: %s" % t[3])
+        base = 0x1E600C00 if rd[1] else 0x1E200C00
+        return base | ((rm[0] & 0x1F) << 16) | ((COND[c] & 0xF) << 12) | ((rn[0] & 0x1F) << 5) | (rd[0] & 0x1F)
     if op == "ldr":
+        m = re.match(r"^s(\d+)$", t[0], re.I)
+        if m:
+            # T4.3a2 s-reg: plain scaled [base, #off] only, mirroring ldst_s.
+            rt = int(m.group(1))
+            if not 0 <= rt <= 31:
+                raise ValueError("ldr s-reg out of range: %s" % t[0])
+            mm = mem_off(t[1])
+            if not mm or mm[0] != "off":
+                raise ValueError("ldr s-reg needs plain [base, #off]: %s" % t[1])
+            if mm[2] < 0 or mm[2] % 4 != 0 or mm[2] // 4 > 0xFFF:
+                raise ValueError("ldr s-reg offset out of range/unaligned: %s" % t[1])
+            return 0xBD400000 | ((mm[2] // 4) << 10) | ((mm[1] & 0x1F) << 5) | (rt & 0x1F)
         _nosp(t[0], "ldr destination")
         rt = reg(t[0]); mm = mem_off(t[1])
         if mm:
@@ -1040,6 +1287,18 @@ def encode(insn, sym, base):
             raise ValueError("ldr=imm needs 2 words; use movz/movk in source")
         raise ValueError("ldr symbolic unsupported: %s" % t[1])
     if op == "str":
+        m = re.match(r"^s(\d+)$", t[0], re.I)
+        if m:
+            # T4.3a2 s-reg: plain scaled [base, #off] only, mirroring ldst_s.
+            rt = int(m.group(1))
+            if not 0 <= rt <= 31:
+                raise ValueError("str s-reg out of range: %s" % t[0])
+            mm = mem_off(t[1])
+            if not mm or mm[0] != "off":
+                raise ValueError("str s-reg needs plain [base, #off]: %s" % t[1])
+            if mm[2] < 0 or mm[2] % 4 != 0 or mm[2] // 4 > 0xFFF:
+                raise ValueError("str s-reg offset out of range/unaligned: %s" % t[1])
+            return 0xBD000000 | ((mm[2] // 4) << 10) | ((mm[1] & 0x1F) << 5) | (rt & 0x1F)
         _nosp(t[0], "str source")
         rt = reg(t[0]); mm = mem_off(t[1])
         if mm:
@@ -1071,6 +1330,142 @@ def encode(insn, sym, base):
                 return 0xF8000400 | ((mm[2] & 0x1FF) << 12) | ((mm[1] & 0x1F) << 5) | (rt[0] & 0x1F)
             return _ldst_imm(False, rt[1], rt[0], mm[1], mm[2], 8 if rt[1] else 4)
         raise ValueError("str symbolic unsupported: %s" % t[1])
+    # ---- T4.3a2 vector moves (mirror assembler.ore; bases oracle-verified) ----
+    if op in ("ld1", "st1"):
+        m = re.match(r"^\{(v\d+\.16b)\}$", t[0].strip(), re.I)
+        if not m:
+            raise ValueError("%s needs one {vN.16b} register: %s" % (op, t[0]))
+        rt = _varr(m.group(1))
+        if rt is None or rt[1] != 0:
+            raise ValueError("%s needs .16b: %s" % (op, t[0]))
+        m2 = re.match(r"^\[(x\d+)\]$", t[1].strip(), re.I)
+        if not m2:
+            raise ValueError("%s needs plain [xN]: %s" % (op, t[1]))
+        rn = _gpr(m2.group(1), op + " base")
+        if not rn[1]:
+            raise ValueError("%s needs an X base register: %s" % (op, t[1]))
+        base = 0x4C407000 if op == "ld1" else 0x4C007000
+        return base | ((rn[0] & 0x1F) << 5) | (rt[0] & 0x1F)
+    if op == "movi":
+        rd = _varr(t[0])
+        if rd is None or rd[1] != 0:
+            raise ValueError("movi needs .16b: %s" % t[0])
+        if t[1].strip() != "#0":
+            raise ValueError("movi needs #0: %s" % t[1])
+        return 0x4F00E400 | (rd[0] & 0x1F)
+    if op == "dup":
+        rd = _varr(t[0])
+        if rd is None:
+            raise ValueError("dup needs a .16b/.8h/.4s/.2d destination: %s" % t[0])
+        r = reg(t[1])
+        if r is not None:
+            if rd[1] == 3 and not r[1]:
+                raise ValueError("dup .2d needs an X source: %s" % t[1])
+            if rd[1] != 3 and r[1]:
+                raise ValueError("dup .16b/.8h/.4s needs a W source: %s" % t[1])
+            return 0x4E000400 | 0x800 | ((1 << rd[1]) << 16) | ((r[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+        ln = _vlane(t[1])
+        if ln is None:
+            raise ValueError("dup needs a W/X or lane source: %s" % t[1])
+        if ln[1] != rd[1]:
+            raise ValueError("dup lane family must match the destination: %s" % t[1])
+        if ln[2] >= _LANE_MAX[ln[1]]:
+            raise ValueError("dup lane index out of range: %s" % t[1])
+        return 0x4E000400 | (_lane_imm5(ln[1], ln[2]) << 16) | ((ln[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+    if op == "ins":
+        dl = _vlane(t[0])
+        if dl is None:
+            raise ValueError("ins needs a vN.Ts[i] destination: %s" % t[0])
+        if dl[2] >= _LANE_MAX[dl[1]]:
+            raise ValueError("ins lane index out of range: %s" % t[0])
+        r = _gpr(t[1], "ins source")
+        if dl[1] == 3 and not r[1]:
+            raise ValueError("ins .d needs an X source: %s" % t[1])
+        if dl[1] != 3 and r[1]:
+            raise ValueError("ins .b/.h/.s needs a W source: %s" % t[1])
+        return 0x4E001C00 | (_lane_imm5(dl[1], dl[2]) << 16) | ((r[0] & 0x1F) << 5) | (dl[0] & 0x1F)
+    if op == "tbl":
+        rd = _varr(t[0])
+        if rd is None or rd[1] != 0:
+            raise ValueError("tbl needs .16b: %s" % t[0])
+        m = re.match(r"^\{(v\d+\.16b)\}$", t[1].strip(), re.I)
+        if not m:
+            raise ValueError("tbl needs one {vN.16b} table: %s" % t[1])
+        rn = _varr(m.group(1))
+        if rn is None or rn[1] != 0:
+            raise ValueError("tbl needs one {vN.16b} table: %s" % t[1])
+        rm = _varr(t[2])
+        if rm is None or rm[1] != 0:
+            raise ValueError("tbl needs .16b: %s" % t[2])
+        return 0x4E000000 | ((rm[0] & 0x1F) << 16) | ((rn[0] & 0x1F) << 5) | (rd[0] & 0x1F)
+    if op in ("smov", "umov"):
+        r = _gpr(t[0], op + " destination")
+        ln = _vlane(t[1])
+        if ln is None:
+            raise ValueError("%s needs a vN.Ts[i] source: %s" % (op, t[1]))
+        if ln[2] >= _LANE_MAX[ln[1]]:
+            raise ValueError("lane index out of range: %s" % t[1])
+        if op == "smov":
+            if not r[1] or ln[1] == 3:
+                raise ValueError("smov needs X with b/h/s lanes: %s, %s" % (t[0], t[1]))
+            return 0x4E002C00 | (_lane_imm5(ln[1], ln[2]) << 16) | ((ln[0] & 0x1F) << 5) | (r[0] & 0x1F)
+        if ln[1] == 3:
+            if not r[1]:
+                raise ValueError("umov from D needs X: %s, %s" % (t[0], t[1]))
+            return 0x4E003C00 | ((8 | (ln[2] << 4)) << 16) | ((ln[0] & 0x1F) << 5) | (r[0] & 0x1F)
+        if r[1]:
+            raise ValueError("umov from b/h/s needs W: %s, %s" % (t[0], t[1]))
+        return 0x0E003C00 | (_lane_imm5(ln[1], ln[2]) << 16) | ((ln[0] & 0x1F) << 5) | (r[0] & 0x1F)
+    # ---- T4.3a2 vector ALU: integer + FP compares, FP arithmetic/cvt, shifts ----
+    if op in ("cmeq", "cmgt", "cmge", "cmhi", "cmhs"):
+        base = {"cmeq": 0x2E208C00, "cmgt": 0x0E203400, "cmge": 0x0E203C00,
+                "cmhi": 0x2E203400, "cmhs": 0x2E203C00}[op]
+        return _v3(t, op, base, False, (0, 1, 2, 3))
+    if op in ("fcmeq", "fcmgt", "fcmge"):
+        base = {"fcmeq": 0x0E20E400, "fcmgt": 0x2EA0E400, "fcmge": 0x2E20E400}[op]
+        return _v3(t, op, base, True, (2, 3))
+    if op in ("fadd", "fsub", "fmul", "fdiv"):
+        base = {"fadd": 0x0E20D400, "fsub": 0x0EA0D400,
+                "fmul": 0x2E20DC00, "fdiv": 0x2E20FC00}[op]
+        return _v3(t, op, base, True, (2, 3))
+    if op in ("scvtf", "ucvtf", "fcvtzs", "fcvtzu"):
+        spec = {"scvtf": (0x0E21D800, 0, 1), "ucvtf": (0x2E21D800, 0, 1),
+                "fcvtzs": (0x0E21B800, 2, 3), "fcvtzu": (0x2E21B800, 2, 3)}[op]
+        return _v2cvt(t, op, spec[0], spec[1], spec[2])
+    if op in ("shl", "sshr", "ushr"):
+        base = {"shl": 0x4F005400, "sshr": 0x4F000400, "ushr": 0x6F000400}[op]
+        allow = (0, 1, 2, 3)
+        return _vshift_imm(t, op, base, op == "shl", allow)
+    if op in ("sshl", "ushl", "urshl", "srshl"):
+        base = {"sshl": 0x0E204400, "ushl": 0x2E204400,
+                "urshl": 0x2E205400, "srshl": 0x0E205400}[op]
+        return _v3(t, op, base, False, (0, 1, 2, 3))
+    if op in ("ldar", "ldarb", "ldarh", "stlr", "stlrb", "stlrh",
+              "ldxr", "ldxrb", "ldxrh", "ldaxr", "ldaxrb", "ldaxrh"):
+        rt = reg(t[0])
+        if rt is None:
+            raise ValueError("expected a data register, got: %s" % t[0])
+        sz = _atomic_width(op, rt[1])
+        rn = _atomic_mem(t[1])
+        if op.startswith("ldar"):
+            return ldar(sz, rt[0], rn)
+        if op.startswith("stlr"):
+            return stlr(sz, rt[0], rn)
+        if op.startswith("ldaxr"):
+            return ldaxr(sz, rt[0], rn)
+        return ldxr(sz, rt[0], rn)
+    if op in ("stxr", "stxrb", "stxrh", "stlxr", "stlxrb", "stlxrh"):
+        rs = reg(t[0])
+        rt = reg(t[1])
+        if rs is None or rt is None:
+            raise ValueError("expected registers, got: %s, %s" % (t[0], t[1]))
+        if rs[1]:
+            raise ValueError("%s status register must be W" % op)
+        sz = _atomic_width(op, rt[1])
+        rn = _atomic_mem(t[2])
+        if op.startswith("stlxr"):
+            return stlxr(sz, rs[0], rt[0], rn)
+        return stxr(sz, rs[0], rt[0], rn)
     if op in ("ldrb", "strb"):
         _nosp(t[0], "%s register" % op)
         rt = reg(t[0]); mm = mem_off(t[1])
@@ -1209,6 +1604,8 @@ def encode(insn, sym, base):
             raise ValueError("csel register width mismatch")
         return csel(rd[1], rd[0], rn[0], rm[0], COND[cond])
     if op == "and":
+        if _varr(t[0]) is not None:
+            return _v3(t, op, 0x0E201C00, False, (0,))
         rd = reg(t[0]); rn = reg(t[1]); src = t[2]
         for tok in (t[0], t[1]):
             _nosp(tok, "and operand")
@@ -1235,6 +1632,8 @@ def encode(insn, sym, base):
             m = m & 0xFFFFFFFFFFFFFFFF
         return and_imm(rd[1], rd[0], rn[0], m)
     if op == "orr":
+        if _varr(t[0]) is not None:
+            return _v3(t, op, 0x0EA01C00, False, (0,))
         rd = reg(t[0]); rn = reg(t[1]); src = t[2]
         for tok in (t[0], t[1]):
             _nosp(tok, "orr operand")
@@ -1261,6 +1660,8 @@ def encode(insn, sym, base):
             m = m & 0xFFFFFFFFFFFFFFFF
         return orr_imm(rd[1], rd[0], rn[0], m)
     if op == "eor":
+        if _varr(t[0]) is not None:
+            return _v3(t, op, 0x2E201C00, False, (0,))
         rd = reg(t[0]); rn = reg(t[1]); src = t[2]
         for tok in (t[0], t[1]):
             _nosp(tok, "eor operand")
@@ -1326,6 +1727,8 @@ def encode(insn, sym, base):
             raise ValueError("udiv register width mismatch")
         return udiv(w(0), r(0), r(1), r(2))
     if op == "mul":
+        if _varr(t[0]) is not None:
+            return _v3(t, op, 0x0E209C00, False, (0, 1, 2))
         for tok in t:
             _nosp(tok, "sdiv/udiv/mul")
         if not (w(0) == w(1) == w(2)):
@@ -1415,6 +1818,30 @@ def encode(insn, sym, base):
         if not (reg(t[0])[1] and not reg(t[1])[1]):
             raise ValueError("uxtw requires an X destination and a W source")
         return uxtw(r(0), r(1))
+    if op in ("sxtb", "sxth"):
+        # SOV-061 narrow extends (production parity, host-verified bytes:
+        # sxtb x0,w1 = 0x93401C20, sxth x2,w3 = 0x93403C62,
+        # sxtb w8,w9 = 0x13001D28, sxth w10,w11 = 0x13003D6A).
+        for tok in (t[0], t[1]):
+            _nosp(tok, op + " operand")
+        if len(t) != 2:
+            raise ValueError(op + " takes exactly 2 operands")
+        if reg(t[1])[1]:
+            raise ValueError(op + " requires a W source")
+        bases = {"sxtb": (0x93401C00, 0x13001C00), "sxth": (0x93403C00, 0x13003C00)}[op]
+        return (bases[0] if reg(t[0])[1] else bases[1]) | (r(1) << 5) | r(0)
+    if op in ("uxtb", "uxth"):
+        # Host-verified: uxtb w4,w5 = 0x53001CA4, uxth w6,w7 = 0x53003CE6.
+        # Gas parity (matches production): zero-extension makes Wd/Xd
+        # identical; always encode the W form.
+        for tok in (t[0], t[1]):
+            _nosp(tok, op + " operand")
+        if len(t) != 2:
+            raise ValueError(op + " takes exactly 2 operands")
+        if reg(t[1])[1]:
+            raise ValueError(op + " requires a W source")
+        base = {"uxtb": 0x53001C00, "uxth": 0x53003C00}[op]
+        return base | ((r(1) & 0x1F) << 5) | (r(0) & 0x1F)
     if op == "adrp":
         _nosp(t[0], "adrp destination")
         rd = reg(t[0])

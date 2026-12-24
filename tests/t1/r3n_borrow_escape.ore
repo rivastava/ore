@@ -1,0 +1,11 @@
+// r3n_borrow_escape.ore — borrow of a local Vec cannot be returned.
+#include "../../stdlib/vec.ore"
+fn bad() -> &int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 1);
+    return &v.len;
+}
+fn main() -> int {
+    print(1);
+    return 0;
+}

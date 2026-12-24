@@ -1,0 +1,6 @@
+type error: returning f64 from fn returning int
+type error: assigning f64 to int 'x'
+type error: arg 0 of 'need' expects int, got f64
+type error: narrow int cannot implicitly widen to float
+type error: narrow int cannot implicitly widen to float
+type error: float binop width mismatch f32 vs f64

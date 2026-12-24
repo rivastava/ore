@@ -50,67 +50,60 @@ open(sys.argv[1], "wb").write(bytes(buf))
 EOF
 }
 
-ramdisk_s() { # $1 = blob.bin -> emits $SCRATCH/ramdisk.s
+ramdisk_s() { # $1 = blob.bin -> emits $SCRATCH/ramdisk.s via the ORE emitter
+    RD_EMITTER=$(./tools/make_ramdisk.sh) || exit 1
     BLOB_SIZE=$(wc -c < "$1" | tr -d ' ')
-    python3 - "$1" "$BLOB_SIZE" > "$SCRATCH/ramdisk.s" <<'EOF'
-import sys
-d = open(sys.argv[1], "rb").read()
-print(".section __DATA,__data")
-print("_rd_size: .quad %d" % int(sys.argv[2]))
-print("_ramdisk:")
-for i in range(0, len(d), 8):
-    c = d[i:i+8].ljust(8, b"\x00")
-    print("    .byte " + " ".join(str(b) for b in c))
-print(".text")
-EOF
+    if ! "$RD_EMITTER" emit "$1" "$BLOB_SIZE" > "$SCRATCH/ramdisk.s" 2> "$SCRATCH/rd.err"; then
+        echo "boot_syscall_abuse: ramdisk fragment emission failed" >&2
+        cat "$SCRATCH/rd.err" >&2
+        exit 1
+    fi
 }
 
 build_image() { # $1 = task.s, $2 = sentinel out-file prefix
-    cat "$1" tests/ore_rt.s > "$SCRATCH/task.s"
-    if ! python3 tools/ore_asm.py "$SCRATCH/task.s" "$SCRATCH/task.bin" 0x40800000 --symbols > "$SCRATCH/task.log"; then
-        echo "boot_syscall_abuse: task assembly failed ($1)" >&2
+    TASK_RT=$(./tools/make_task_runtime.sh machine/machine-demo.conf) || exit 1
+    source "$(dirname "$0")/task_compose.sh"
+    # sanitize label for temp files (task.s path contains '/')
+    _san=$(echo "$1" | tr '/.' '__')
+    compose_task_image "$SCRATCH/task.s" "$SCRATCH/${_san}_t.txt" "$SCRATCH/${_san}_t.dat"         "$1" "$TASK_RT"
+    if ! ./tools/build_task.sh machine/machine-demo.conf "$SCRATCH/task.s" "$SCRATCH/task.bin" "$SCRATCH/task.log"; then
+        echo "boot_syscall_abuse: task materialization failed ($1)" >&2
         exit 1
     fi
+    # W^X guard split derived by the ORE driver from this run's own
+    # task artifact (range/alignment enforced in machine.ore).
+    export TASK_SYMS="$SCRATCH/task.log"
     ENTRY=$(awk '$1=="symbol" && $2=="_ore_task" {print $4}' "$SCRATCH/task.log")
     [ -n "$ENTRY" ] || { echo "boot_syscall_abuse: _ore_task missing ($1)" >&2; exit 1; }
-    cat tools/ore_boot_loader.s tests/kernel.s "$SCRATCH/ramdisk.s" tests/ore_rt.s > "$SCRATCH/kern.s"
-    if ! python3 tools/ore_asm.py "$SCRATCH/kern.s" "$SCRATCH/kern.bin" 0x40000000 --symbols > "$SCRATCH/kern.log"; then
-        echo "boot_syscall_abuse: kernel assembly failed ($1)" >&2
+    ./tools/ore.sh --lib stdlib/kern.ore "$SCRATCH/kern_ore.s" 2> "$SCRATCH/kern_ore.err" || { echo "boot: kern.ore compile failed" >&2; cat "$SCRATCH/kern_ore.err" >&2; exit 1; }
+    cat tools/ore_boot_loader.s stdlib/arch_kern.s stdlib/arch_aarch64.s "$SCRATCH/kern_ore.s" tests/kernel.s "$SCRATCH/ramdisk.s" tests/ore_rt.s > "$SCRATCH/kern.s"
+    # tools/build_kernel.sh is the single canonical kernel materializer: it
+    # embeds the ORE-generated page tables (machine-demo.conf) and patches
+    # every machine-geometry slot from that description.
+    if ! ./tools/build_kernel.sh machine/machine-demo.conf "$SCRATCH/kern.s" "$SCRATCH/kern.bin" "$SCRATCH/kern.log"; then
+        echo "boot_syscall_abuse: kernel materialization failed ($1)" >&2
         exit 1
     fi
-    if ! ./tools/check_kernel_size.sh "$SCRATCH/kern.bin"; then
-        echo "boot_syscall_abuse.sh: kernel image exceeds the 16 KiB loader-copy limit"
+    QEMU_CMD=$(sed -n 's/^qemu_cmd=//p' "$SCRATCH/kern.bin.layout")
+    TASK_FLASH=$(sed -n 's/^task_flash_offset=//p' "$SCRATCH/kern.bin.layout")
+    KBASE=$(sed -n 's/^kernel_base=//p' "$SCRATCH/kern.bin.layout")
+    # _task_ab stays 1 so the task's putchar reaches the UART (the demo ABAB
+    # chatter is stripped by the gate before matching)
+    if ! ./tools/mkimage_final.sh machine/machine-demo.conf "$SCRATCH/kern.bin.plan" \
+            "$SCRATCH/kern.bin" "$SCRATCH/kern.log" \
+            "$SCRATCH/task.bin" "$SCRATCH/task.log" "$BLOB_SIZE" \
+            "$SCRATCH/final.bin" "$SCRATCH/final.plan"; then
+        echo "boot_syscall_abuse: final image construction failed ($1)" >&2
         exit 1
     fi
-    python3 - "$SCRATCH/kern.bin" "$SCRATCH/kern.log" "$ENTRY" "$SCRATCH/task.bin" "$SCRATCH/final.bin" <<'PYEOF'
-import sys, struct
-img = bytearray(open(sys.argv[1], "rb").read())
-def sym(name):
-    for line in open(sys.argv[2]):
-        p = line.split()
-        if len(p) == 4 and p[0] == "symbol" and p[1] == name:
-            return int(p[3], 16)
-    raise KeyError(name)
-def patch(name, val):
-    off = sym(name) - 0x40000000
-    img[off:off+8] = struct.pack("<Q", val)
-patch("_task_entry", int(sys.argv[3], 16))
-# keep _task_ab = 1 so the task's putchar reaches the UART (the demo ABAB
-# chatter is stripped by the gate before matching)
-kern = bytes(img)
-task = open(sys.argv[4], "rb").read()
-pad = (0x8000 - len(kern)) % 0x8000
-open(sys.argv[5], "wb").write(kern + b"\x00" * pad + struct.pack("<Q", len(task)) + task)
-PYEOF
 }
 
 boot_one() { # $1 = task.s, $2 = label, $3 = sentinel
     build_image "$1" "$2"
     echo "booting $2 under the ORE kernel..."
-    qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 256M \
-        -bios "$SCRATCH/final.bin" -nographic > "$SCRATCH/uart.log" 2>&1 &
+    $QEMU_CMD "$SCRATCH/final.bin" -nographic > "$SCRATCH/uart.log" 2>&1 &
     QPID=$!
-    sleep 8
+    sleep 20
     kill "$QPID" 2>/dev/null
     wait "$QPID" 2>/dev/null
     # UART is a raw byte stream with an embedded '\n' in the sentinel, so

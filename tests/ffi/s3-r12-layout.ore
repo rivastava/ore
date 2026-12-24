@@ -1,0 +1,82 @@
+// aggregate layout differential (ORE side). Prints stride +
+// align + field offsets; the gate byte-compares against the clang oracle
+// (tests/ffi/s3-r12-layout.c), whose "size" column is C sizeof.
+// strideof == C sizeof and every offset equal is the conformance claim;
+// sizeof (unpadded cursor) is an internal single-object quantity and is
+// NOT compared (documented boundary feeding ABI.md work).
+struct S8 {
+    a: i8,
+    b: i8,
+}
+struct Pad {
+    a: i8,
+    b: int,
+}
+struct Mixed {
+    a: i8,
+    b: int,
+    c: bool,
+    d: f32,
+    e: ptr<int>,
+}
+struct FP {
+    a: f32,
+    b: float,
+    c: f32,
+}
+struct Nest {
+    a: int,
+    b: Mixed,
+    c: i16,
+}
+struct Ptrs {
+    a: ptr<int>,
+    b: ptr<float>,
+}
+
+fn itoa(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    var buf = "00000000000000000000";
+    var i = 20;
+    while (x > 0) {
+        i = i - 1;
+        var d = x % 10;
+        buf = cat(slice(buf, 0, i), cat(slice("0123456789", d, d + 1), slice(buf, i + 1, 20)));
+        x = x / 10;
+    }
+    var out = slice(buf, i, 20);
+    if (neg == 1) { out = cat("-", out); }
+    return out;
+}
+
+fn dump(name: str, sz: int, al: int, o0: int, o1: int, o2: int, o3: int, o4: int) -> int {
+    var line = cat(name, " ");
+    line = cat(line, itoa(sz));
+    line = cat(line, " ");
+    line = cat(line, itoa(al));
+    line = cat(line, " ");
+    line = cat(line, itoa(o0));
+    line = cat(line, " ");
+    line = cat(line, itoa(o1));
+    line = cat(line, " ");
+    line = cat(line, itoa(o2));
+    line = cat(line, " ");
+    line = cat(line, itoa(o3));
+    line = cat(line, " ");
+    line = cat(line, itoa(o4));
+    print(line);
+    return 0;
+}
+
+fn main() -> int {
+    dump("S8", strideof(S8), alignof(S8), field_offset(S8, a), field_offset(S8, b), 0 - 1, 0 - 1, 0 - 1);
+    dump("Pad", strideof(Pad), alignof(Pad), field_offset(Pad, a), field_offset(Pad, b), 0 - 1, 0 - 1, 0 - 1);
+    dump("Mixed", strideof(Mixed), alignof(Mixed), field_offset(Mixed, a), field_offset(Mixed, b), field_offset(Mixed, c), field_offset(Mixed, d), field_offset(Mixed, e));
+    dump("FP", strideof(FP), alignof(FP), field_offset(FP, a), field_offset(FP, b), field_offset(FP, c), 0 - 1, 0 - 1);
+    dump("Nest", strideof(Nest), alignof(Nest), field_offset(Nest, a), field_offset(Nest, b), field_offset(Nest, c), 0 - 1, 0 - 1);
+    dump("Ptrs", strideof(Ptrs), alignof(Ptrs), field_offset(Ptrs, a), field_offset(Ptrs, b), 0 - 1, 0 - 1, 0 - 1);
+    return 0;
+}

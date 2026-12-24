@@ -1,0 +1,103 @@
+// X3 C1-fail: middle child fails; first-failure rule cancels siblings;
+// scope outcome is Failed; joins surface Failed/Cancelled/Cancelled.
+#include "../../../stdlib/task.ore"
+#include "../../../stdlib/vec.ore"
+struct Part {
+    v: Vec<int>,
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_ok(t: &mut Task<Part>) -> int {
+    var r = task_note_done(t.id, 0);
+    match (r) {
+        SyncOk(v) => { return 1; }
+        SyncErr(e) => { return 4; }
+    }
+}
+fn step_fail(t: &mut Task<Part>) -> int {
+    var r = task_note_done(t.id, 1);
+    match (r) {
+        SyncOk(v) => { return 2; }
+        SyncErr(e) => { return 4; }
+    }
+}
+fn drive_ok(sid: int, id: int, t: &mut Task<Part>) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_ok(t); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn drive_fail(sid: int, id: int, t: &mut Task<Part>) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_fail(t); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var v1 = vec_new_int();
+            vec_push_int(&mut v1, 1);
+            var v2 = vec_new_int();
+            vec_push_int(&mut v2, 2);
+            var v3 = vec_new_int();
+            vec_push_int(&mut v3, 3);
+            var r1 = scope_spawn<Part>(&s, Part(v1));
+            match (r1) {
+                SyncOk(t1) => {
+                    var r2 = scope_spawn<Part>(&s, Part(v2));
+                    match (r2) {
+                        SyncOk(t2) => {
+                            var r3 = scope_spawn<Part>(&s, Part(v3));
+                            match (r3) {
+                                SyncOk(t3) => {
+                                    print(drive_ok(sid, t1.id, &mut t1));
+                                    print(drive_fail(sid, t2.id, &mut t2));
+                                    print(drive_ok(sid, t3.id, &mut t3));
+                                    print(drive_ok(sid, t1.id, &mut t1));
+                                    print(drive_ok(sid, t3.id, &mut t3));
+                                    var j1 = task_join<Part>(&t1);
+                                    match (j1) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                    var j2 = task_join<Part>(&t2);
+                                    match (j2) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                    var j3 = task_join<Part>(&t3);
+                                    match (j3) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(902); return 1; }
+                                    }
+                                    print(showi(scope_finish(&s)));
+                                    print(scope_outcome(sid));
+                                }
+                                SyncErr(e) => { print(903); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(904); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(905); return 1; }
+            }
+        }
+        SyncErr(e) => { print(906); return 1; }
+    }
+    return 0;
+}

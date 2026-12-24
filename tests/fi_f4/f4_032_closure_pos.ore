@@ -1,0 +1,16 @@
+// f4_032_closure_pos — FI-REQ-032: generic closure capture where
+// supported. A closure inside a generic function captures a tparam-typed
+// value by move and returns it; the closure is generated fresh for the
+// specialization so its types substitute through the spec args
+// (previously: ret type mismatch in the closure and the spec).
+// Expected output: 42.
+fn with_capture<T>(x: T) -> T {
+    var f = fn() -> T captures[x] {
+        return x;
+    };
+    return f();
+}
+fn main() -> int {
+    print(with_capture<int>(42));
+    return 0;
+}

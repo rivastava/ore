@@ -1,0 +1,436 @@
+// backend_ir.ore - common AArch64 emission helpers used by the IR backends.
+// The legacy AST backend remains in backend.ore; the IR compiler does not
+// carry that unused implementation in its self-hosted task image.
+
+#include "array.ore"
+#include "front.ore"
+#include "layout.ore"
+extern fn free_raw(p: int);
+
+struct LineNode {
+    s: str,
+    next: ptr<LineNode>,
+}
+
+struct Ctx {
+    out: str,
+    lhead: ptr<LineNode>,
+    ltail: ptr<LineNode>,
+    label: int,
+    nlocals: int,
+    nparams: int,
+    temp_base: int,
+    temp_words: int,
+    ntemp: int,
+    mtemp: int,
+    match_base: int,
+    match_words: int,
+    lbreak: str,
+    lcont: str,
+    strcount: int,
+    strdata: str,
+    structs: ptr<StructDecl>,
+    enums: ptr<EnumDecl>,
+    fns: ptr<FnSig>,
+    statics: ptr<StaticDecl>,
+    module_id: int,
+    sdhead: ptr<LineNode>, // string-literal data pieces (joined once at end)
+    sdtail: ptr<LineNode>,
+    pend: str, // small output coalescing buffer (flushed to a LineNode)
+}
+
+fn new_ctx() -> Ctx {
+    return Ctx("", null, null, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", "", 0, "", null, null, null, null, -1, null, null, "");
+}
+
+fn field_elem_id(structs: ptr<StructDecl>, sid: int, fname: str) -> int {
+    var s = struct_by_type_id(structs, sid);
+    if (s == null) { return 0; }
+    var f = s.fields;
+    while (f != null) {
+        if (strcmp(f.name, fname) == 0) { return f.elem; }
+        f = f.next;
+    }
+    return 0;
+}
+
+fn b_struct_by_name(structs: ptr<StructDecl>, name: str) -> ptr<StructDecl> {
+    return struct_by_name(structs, name);
+}
+
+fn enum_with_variant(enums: ptr<EnumDecl>, vname: str) -> ptr<EnumDecl> {
+    var e = enums;
+    while (e != null) {
+        var v = e.variants;
+        while (v != null) {
+            if (strcmp(v.name, vname) == 0) { return e; }
+            v = v.next;
+        }
+        e = e.next;
+    }
+    return null;
+}
+
+fn variant_tag(e: ptr<EnumDecl>, vname: str) -> int {
+    if (e == null) { return 0; }
+    var nv = 0;
+    var v = e.variants;
+    while (v != null) { nv = nv + 1; v = v.next; }
+    var i = 0;
+    v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) { return nv - 1 - i; }
+        i = i + 1;
+        v = v.next;
+    }
+    return -1;
+}
+
+fn enum_max_fields(e: ptr<EnumDecl>) -> int {
+    if (e == null) { return 0; }
+    var maxf = 0;
+    var v = e.variants;
+    while (v != null) {
+        var nf = 0;
+        var f = v.fields;
+        while (f != null) { nf = nf + 1; f = f.next; }
+        if (nf > maxf) { maxf = nf; }
+        v = v.next;
+    }
+    return maxf;
+}
+
+fn enum_size(e: ptr<EnumDecl>, structs: ptr<StructDecl>, enums: ptr<EnumDecl>) -> int {
+    return layout_enum_size(e, structs, enums);
+}
+
+fn variant_payload_ty(e: ptr<EnumDecl>, vname: str, declidx: int) -> int {
+    if (e == null) { return 0; }
+    var v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) {
+            var nf = 0;
+            var f = v.fields;
+            while (f != null) { nf = nf + 1; f = f.next; }
+            var i = 0;
+            f = v.fields;
+            while (f != null) {
+                if (nf - 1 - i == declidx) { return f.ty; }
+                i = i + 1;
+                f = f.next;
+            }
+            return 0;
+        }
+        v = v.next;
+    }
+    return 0;
+}
+
+fn variant_payload_elem(e: ptr<EnumDecl>, vname: str, declidx: int) -> int {
+    if (e == null) { return 0; }
+    var v = e.variants;
+    while (v != null) {
+        if (strcmp(v.name, vname) == 0) {
+            var nf = 0;
+            var f = v.fields;
+            while (f != null) { nf = nf + 1; f = f.next; }
+            var i = 0;
+            f = v.fields;
+            while (f != null) {
+                if (nf - 1 - i == declidx) { return f.elem; }
+                i = i + 1;
+                f = f.next;
+            }
+            return 0;
+        }
+        v = v.next;
+    }
+    return 0;
+}
+
+fn count_params(p: ptr<Param>) -> int {
+    var n = 0;
+    var cur = p;
+    while (cur != null) { n = n + 1; cur = cur.next; }
+    return n;
+}
+
+fn c_append_node(c: Ctx, n: ptr<LineNode>) -> Ctx {
+    var t = c.ltail;
+    if (t != null) { t.next = n; }
+    if (t == null) { c.lhead = n; }
+    c.ltail = n;
+    return c;
+}
+
+// Flush the small pending coalescing buffer into the line list. The pending
+// string is already heap-owned (built by cat), so ownership transfers to the
+// LineNode and the join finalizer frees it uniformly.
+fn c_flush(c: Ctx) -> Ctx {
+    if (len(c.pend) > 0) {
+        var n = LineNode(c.pend, null);
+        var t = c.ltail;
+        if (t != null) { t.next = n; }
+        if (t == null) { c.lhead = n; }
+        c.ltail = n;
+        c.pend = "";
+    }
+    return c;
+}
+
+fn c_emit(c: Ctx, s: str) -> Ctx {
+    // Coalesce small literal pieces into ~512-byte owned chunks before
+    // creating LineNodes. Per-piece nodes and copies dominate stack-backend
+    // memory on compiler-size output (millions of tiny instruction pieces);
+    // chunking cuts node allocations by an order of magnitude while bounding
+    // the copy cost of cat() to the chunk size.
+    if (len(s) > 256) {
+        c = c_flush(c);
+        return c_append_node(c, LineNode(cat("", s), null));
+    }
+    if (len(c.pend) + len(s) > 512) {
+        c = c_flush(c);
+    }
+    // cat() allocates a fresh buffer; release the previous pending buffer
+    // (the static empty literal is length 0 and must not be freed).
+    var p = c.pend;
+    c.pend = cat(p, s);
+    if (len(p) > 0) { free_raw(p as int); }
+    return c;
+}
+
+fn c_emit_i(c: Ctx, v: int) -> Ctx {
+    var s = itoa(v);
+    var c2 = c_emit(c, s);
+    free_raw(s as int);
+    return c2;
+}
+
+fn c_join_pass(h: ptr<LineNode>) -> ptr<LineNode> {
+    var cur = h;
+    while (cur != null) {
+        var nxt = cur.next;
+        if (nxt != null) {
+            var left = cur.s;
+            var right = nxt.s;
+            var joined = cat(left, right);
+            var after = nxt.next;
+            cur.s = joined;
+            cur.next = after;
+            free_raw(left as int);
+            free_raw(right as int);
+            free_raw(nxt as int);
+            cur = after;
+        }
+        if (nxt == null) { cur = null; }
+    }
+    return h;
+}
+
+fn c_finish(c: Ctx) -> Ctx {
+    c = c_flush(c);
+    var h = c.lhead;
+    var more = 0;
+    if (h != null) {
+        if (h.next != null) { more = 1; }
+    }
+    while (more == 1) {
+        h = c_join_pass(h);
+        more = 0;
+        if (h != null) {
+            if (h.next != null) { more = 1; }
+        }
+    }
+    if (h != null) {
+        c.out = h.s;
+        free_raw(h as int);
+    }
+    c.lhead = null;
+    c.ltail = null;
+    return c;
+}
+
+// append a string-literal data piece (O(1); joined once at end). Growing
+// strdata with cat() per literal copied the whole accumulated section every
+// time — quadratic memory/time for compiler-size inputs (the reg backend
+// fixed the same pattern in Kctx.sdhead/sdtail).
+fn c_sd_emit(c: Ctx, s: str) -> Ctx {
+    var n = LineNode(cat("", s), null);
+    var t = c.sdtail;
+    if (t != null) { t.next = n; }
+    if (t == null) { c.sdhead = n; }
+    c.sdtail = n;
+    return c;
+}
+
+// join a LineNode list to one owned string (pairwise passes; consumed nodes
+// and buffers are freed as joined). Empty list yields the static empty string.
+fn c_finish_list(h: ptr<LineNode>) -> str {
+    var more = 0;
+    if (h != null) {
+        if (h.next != null) { more = 1; }
+    }
+    while (more == 1) {
+        h = c_join_pass(h);
+        more = 0;
+        if (h != null) {
+            if (h.next != null) { more = 1; }
+        }
+    }
+    var out = "";
+    if (h != null) {
+        out = h.s;
+        free_raw(h as int);
+    }
+    return out;
+}
+
+fn c_fresh_label(c: Ctx) -> str {
+    var l = c.label;
+    c.label = l + 1;
+    return cat(cat("L", itoa(l)), "_");
+}
+
+fn emit_mov_imm(c: Ctx, reg: str, v: int) -> Ctx {
+    var c2 = c;
+    var c0 = v & 65535;
+    var c1 = (v >> 16) & 65535;
+    var c2v = (v >> 32) & 65535;
+    var c3 = (v >> 48) & 65535;
+    c2 = c_emit(c2, "    movz ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", #");
+    c2 = c_emit_i(c2, c0);
+    c2 = c_emit(c2, "\n");
+    if (c1 != 0) {
+        c2 = c_emit(c2, "    movk ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", #");
+        c2 = c_emit_i(c2, c1);
+        c2 = c_emit(c2, ", lsl #16\n");
+    }
+    if (c2v != 0) {
+        c2 = c_emit(c2, "    movk ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", #");
+        c2 = c_emit_i(c2, c2v);
+        c2 = c_emit(c2, ", lsl #32\n");
+    }
+    if (c3 != 0) {
+        c2 = c_emit(c2, "    movk ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", #");
+        c2 = c_emit_i(c2, c3);
+        c2 = c_emit(c2, ", lsl #48\n");
+    }
+    return c2;
+}
+
+fn emit_slot_load(c: Ctx, reg: str, off: int) -> Ctx {
+    var c2 = c;
+    if (off <= 16380) {
+        c2 = c_emit(c2, "    ldr ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    c2 = emit_mov_imm(c2, "x16", off);
+    c2 = c_emit(c2, "    add x16, sp, x16\n    ldr ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", [x16]\n");
+    return c2;
+}
+
+fn emit_slot_store(c: Ctx, reg: str, off: int) -> Ctx {
+    var c2 = c;
+    if (off <= 16380) {
+        c2 = c_emit(c2, "    str ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    c2 = emit_mov_imm(c2, "x16", off);
+    c2 = c_emit(c2, "    add x16, sp, x16\n    str ");
+    c2 = c_emit(c2, reg);
+    c2 = c_emit(c2, ", [x16]\n");
+    return c2;
+}
+
+fn emit_load_int(c: Ctx, slot: int, v: int) -> Ctx {
+    var c2 = emit_mov_imm(c, "x9", v);
+    return emit_slot_store(c2, "x9", 8 * (slot + 1));
+}
+
+fn emit_int_op(c: Ctx, op: int, slot: int, a: int, b: int, usign: int) -> Ctx {
+    var c2 = emit_slot_load(c, "x9", 8 * (a + 1));
+    c2 = emit_slot_load(c2, "x10", 8 * (b + 1));
+    if (op == 0) { c2 = c_emit(c2, "    add x9, x9, x10\n"); }
+    if (op == 1) { c2 = c_emit(c2, "    sub x9, x9, x10\n"); }
+    if (op == 2) { c2 = c_emit(c2, "    mul x9, x9, x10\n"); }
+    if (op == 3) { c2 = c_emit(c2, "    sdiv x9, x9, x10\n"); }
+    if (op == 6) { c2 = c_emit(c2, "    neg x9, x9\n"); }
+    if (op == 7) { c2 = c_emit(c2, "    eor x9, x9, #1\n"); }
+    if (op == 20 || op == 22) { c2 = c_emit(c2, "    and x9, x9, x10\n"); }
+    if (op == 21 || op == 23) { c2 = c_emit(c2, "    orr x9, x9, x10\n"); }
+    if (op == 24) { c2 = c_emit(c2, "    eor x9, x9, x10\n"); }
+    if (op == 25) { c2 = c_emit(c2, "    lsl x9, x9, x10\n"); }
+    if (op == 26) { c2 = c_emit(c2, "    asr x9, x9, x10\n"); }
+    if (op == 27) { c2 = c_emit(c2, "    sdiv x11, x9, x10\n    msub x9, x10, x11, x9\n"); }
+    if (op == 12) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, eq\n"); }
+    if (op == 13) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ne\n"); }
+    if (op == 10) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, lo\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, lt\n"); }
+    }
+    if (op == 11) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, hi\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, gt\n"); }
+    }
+    if (op == 14) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ls\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, le\n"); }
+    }
+    if (op == 15) {
+        if (usign == 1) { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, hs\n"); }
+        else { c2 = c_emit(c2, "    cmp x9, x10\n    cset x9, ge\n"); }
+    }
+    return emit_slot_store(c2, "x9", 8 * (slot + 1));
+}
+
+fn emit_runtime(c: Ctx) -> Ctx {
+    var c2 = c;
+    // T0 D12 infallible layer (both worlds; see backend.ore emit_runtime).
+    // malloc stays nullable (RAW); language construction goes through here.
+    c2 = c_emit(c2, "_malloc_or_die:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+    c2 = c_emit(c2, "    bl _malloc\n    cbnz x0, Lmod_ok\n");
+    c2 = c_emit(c2, "    mov x0, #134\n    bl _exit\n    b _malloc_or_die\n");
+    c2 = c_emit(c2, "Lmod_ok:\n    ldp x29, x30, [sp], #16\n    ret\n");
+    c2 = c_emit(c2, "_ore_slice:\n");
+    c2 = c_emit(c2, "    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+    c2 = c_emit(c2, "    stp x19, x20, [sp, #-16]!\n    stp x21, x22, [sp, #-16]!\n");
+    c2 = c_emit(c2, "    stp x23, x24, [sp, #-16]!\n    mov x19, x0\n    mov x21, x1\n    mov x22, x2\n");
+    c2 = c_emit(c2, "    mov x0, x19\n    bl _strlen\n    mov x20, x0\n");
+    c2 = c_emit(c2, "    cmp x21, xzr\n    b.lt Lslice_trap\n    cmp x22, x21\n    b.lt Lslice_trap\n    cmp x22, x20\n    b.gt Lslice_trap\n");
+    c2 = c_emit(c2, "    sub x23, x22, x21\n    add x4, x23, #1\n    mov x0, x4\n    bl _malloc_or_die\n    mov x20, x0\n    mov x24, xzr\n");
+    c2 = c_emit(c2, "Lslice_loop:\n    cmp x24, x23\n    b.ge Lslice_done\n    add x7, x21, x24\n    add x7, x19, x7\n    ldrb w8, [x7]\n    add x10, x20, x24\n    strb w8, [x10]\n    add x24, x24, #1\n    b Lslice_loop\n");
+    c2 = c_emit(c2, "Lslice_done:\n    add x10, x20, x23\n    strb wzr, [x10]\n    mov x0, x20\n    ldp x23, x24, [sp], #16\n    ldp x21, x22, [sp], #16\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n");
+    c2 = c_emit(c2, "Lslice_trap:\n    adrp x0, Lslice_err@PAGE\n    add x0, x0, Lslice_err@PAGEOFF\n    bl _printf\n    mov x0, #134\n    bl _exit\n    b Lslice_trap\n");
+    // FI-REQ-020/022: lowering-emitted index/sub-slice bounds failure.
+    // Entered only on a proven-bad index; message + exit 134 like the
+    // string-slice trap above. Lbounds_err lives in the driver's const
+    // section next to Lslice_err.
+    c2 = c_emit(c2, "_bounds_trap:\n    adrp x0, Lbounds_err@PAGE\n    add x0, x0, Lbounds_err@PAGEOFF\n    bl _printf\n    mov x0, #134\n    bl _exit\n    b _bounds_trap\n");
+    c2 = c_emit(c2, ".p2align 2\n_ore_cat:\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n    stp x19, x20, [sp, #-16]!\n    stp x21, x22, [sp, #-16]!\n    stp x23, x24, [sp, #-16]!\n    mov x19, x0\n    mov x20, x1\n    mov x0, x19\n    bl _strlen\n    mov x21, x0\n    mov x0, x20\n    bl _strlen\n    mov x22, x0\n    add x4, x21, x22\n    add x4, x4, #1\n    mov x0, x4\n    bl _malloc_or_die\n    mov x23, x0\n    mov x24, xzr\n");
+    c2 = c_emit(c2, "Lcat_a:\n    cmp x24, x21\n    b.ge Lcat_cp_b\n    ldrb w8, [x19, x24]\n    strb w8, [x23, x24]\n    add x24, x24, #1\n    b Lcat_a\nLcat_cp_b:\n    mov x24, xzr\nLcat_b:\n    cmp x24, x22\n    b.ge Lcat_end\n    add x11, x23, x21\n    add x11, x11, x24\n    ldrb w8, [x20, x24]\n    strb w8, [x11]\n    add x24, x24, #1\n    b Lcat_b\nLcat_end:\n    add x10, x23, x21\n    add x10, x10, x22\n    strb wzr, [x10]\n    mov x0, x23\n    ldp x23, x24, [sp], #16\n    ldp x21, x22, [sp], #16\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n_ore_itoa:\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n    stp x19, x20, [sp, #-16]!\n    stp x21, x22, [sp, #-16]!\n    stp x23, x24, [sp, #-16]!\n    mov x19, x0\n    mov x20, xzr\n    cmp x19, xzr\n    b.ge Litoa_pos\n    mov x20, #1\n    neg x19, x19\nLitoa_pos:\n    mov x0, #24\n    bl _malloc_or_die\n    mov x23, x0\n    mov x24, xzr\nLitoa_loop:\n    mov x0, x19\n    mov x1, #10\n    udiv x21, x0, x1\n    msub x22, x21, x1, x19\n    mov x19, x21\n    add x22, x22, #48\n    add x10, x23, x24\n    strb w22, [x10]\n    add x24, x24, #1\n    cmp x19, xzr\n    b.ne Litoa_loop\n    cmp x20, xzr\n    b.eq Litoa_noneg\n    add x10, x23, x24\n    mov w8, #45\n    strb w8, [x10]\n    add x24, x24, #1\nLitoa_noneg:\n    mov x21, xzr\n    sub x22, x24, #1\nLitoa_rev:\n    cmp x21, x22\n    b.ge Litoa_revdone\n    add x10, x23, x21\n    ldrb w8, [x10]\n    add x11, x23, x22\n    ldrb w9, [x11]\n    strb w9, [x10]\n    strb w8, [x11]\n    add x21, x21, #1\n    sub x22, x22, #1\n    b Litoa_rev\nLitoa_revdone:\n    add x10, x23, x24\n    strb wzr, [x10]\n    mov x0, x23\n    ldp x23, x24, [sp], #16\n    ldp x21, x22, [sp], #16\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n_ore_argc:\n    adrp x0, _ore_argc_data@PAGE\n    ldr x0, [x0, _ore_argc_data@PAGEOFF]\n    ret\n");
+    c2 = c_emit(c2, ".p2align 2\n_ore_arg:\n    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n    stp x19, x20, [sp, #-16]!\n    stp x21, x22, [sp, #-16]!\n    mov x19, x0\n    adrp x2, _ore_argc_data@PAGE\n    ldr x2, [x2, _ore_argc_data@PAGEOFF]\n    cmp x19, xzr\n    b.lt Larg_empty\n    cmp x19, x2\n    b.ge Larg_empty\n    adrp x2, _ore_argv_data@PAGE\n    ldr x2, [x2, _ore_argv_data@PAGEOFF]\n    cbz x2, Larg_empty\n    ldr x22, [x2, x19, lsl #3]\n    cbz x22, Larg_empty\n    mov x0, x22\n    bl _strlen\n    mov x19, x0\n    add x0, x19, #1\n    bl _malloc_or_die\n    mov x20, x0\n    mov x21, xzr\nLarg_loop:\n    cmp x21, x19\n    b.ge Larg_nul\n    ldrb w5, [x22, x21]\n    strb w5, [x20, x21]\n    add x21, x21, #1\n    b Larg_loop\nLarg_nul:\n    strb wzr, [x20, x19]\n    mov x0, x20\n    ldp x21, x22, [sp], #16\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\nLarg_empty:\n    mov x0, #1\n    bl _malloc_or_die\n    mov x20, x0\n    mov x19, xzr\n    strb wzr, [x20]\n    b Larg_nul\n");
+    // T2 I1: whole-file read helper retired (stdlib/vfs.ore owns it).
+    c2 = c_emit(c2, ".p2align 12\nore_data_zone:\n.section __DATA,__data\n_ore_argc_data: .quad 0\n_ore_argv_data: .quad 0\n.text\n");
+    return c2;
+}

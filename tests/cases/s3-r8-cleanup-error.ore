@@ -1,0 +1,30 @@
+enum Result<T, E> {
+    Ok(v: T),
+    Err(e: E),
+}
+
+fn inner(fail: bool) -> Result<int, int> {
+    if (fail) { return Err(7); }
+    return Ok(3);
+}
+
+fn outer(fail: bool) -> Result<int, int> {
+    defer { print(99); }
+    var v = inner(fail)?;
+    print(88);
+    return Ok(v + 1);
+}
+
+fn main() -> int {
+    var good = outer(false);
+    match (good) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+    var bad = outer(true);
+    match (bad) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+    return 0;
+}

@@ -1,0 +1,11 @@
+// for.ore — S3-F for->while desugar
+fn main() -> int {
+    var sum = 0;
+    for(var i=0;i<5;i=i+1){
+        sum = sum + i;
+        print(i);
+    }
+    // sum should be 0+1+2+3+4=10
+    if (sum == 10) { print(99); }
+    return sum;
+}

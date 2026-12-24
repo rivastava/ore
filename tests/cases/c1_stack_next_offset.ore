@@ -1,0 +1,46 @@
+// C1 regression — stack backend must resolve `x.next` against the base
+// expression's struct type, not a name-only first-match scan.
+//
+// Hist: locals were typed only from their declaration expression, so the
+// declare-then-assign idiom (`var sh = null; sh = <ptr>; sh.next`) kept type
+// 0, and EFieldGet's fallback picked the FIRST struct in the (prepended)
+// registry with a "next" field. Here Meta (a var-info-shaped struct, next at
+// byte 32) is declared LAST so it sits at the registry head, shadowing Sig's
+// next (byte 40) — the broken compiler emitted [base+32], silently reading
+// Sig.body as if it were Sig.next and corrupting the traversal.
+struct Sig {
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    body: int,
+    next: ptr<Sig>,
+}
+
+struct Meta {
+    name: str,
+    slot: int,
+    ty: int,
+    elem: int,
+    next: ptr<Meta>,
+}
+
+fn probe(n: ptr<Sig>) -> int {
+    var sh = null;
+    sh = n;
+    var t = 0;
+    var cur = sh;
+    while (cur != null) {
+        t = t + cur.a;
+        cur = cur.next;
+    }
+    return t;
+}
+
+fn main() -> int {
+    var s1 = Sig(1, 0, 0, 0, 0, null);
+    var s2 = Sig(2, 0, 0, 0, 0, s1);
+    print(probe(s2));   // expect 2 + 1 = 3
+    print("\n");
+    return 0;
+}

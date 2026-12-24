@@ -1,0 +1,11 @@
+// cap-volatile-ok: volatile store/load inside unsafe with correct cap, ordinary load not substitute
+fn main() -> int {
+    let cap: Cap = cap_create(3, 0x09000000, 0x09001000);
+    unsafe(cap) {
+        volatile_store(cap, 0x09000000, 42);
+        let v = volatile_load(cap, 0x09000000);
+        print(v);
+    }
+    destroy(cap);
+    return 0;
+}

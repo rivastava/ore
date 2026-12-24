@@ -1,6 +1,6 @@
 # FZ-STACK-001 gate task C: DEEP-BUT-VALID stack use (positive control).
 #
-# Uses ~3KB of the 4KB legal stack (top 0x40901000, floor 0x40900000),
+# Uses ~3KB of the 2 MiB legal stack (top 0x40c00000, floor 0x40a00000),
 # then reports "OK" and spins. Must run without any kill report.
 _ore_task:
     movz x19, #0x1234

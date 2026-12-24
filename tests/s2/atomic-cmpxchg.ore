@@ -1,0 +1,10 @@
+// atomic compare_exchange - positive
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    let ok = atomic_compare_exchange(a, 0, 1, AcqRel, Acquire);
+    let ok2 = atomic_compare_exchange_weak(a, 1, 2, SeqCst, Relaxed);
+    print(ok);
+    print(ok2);
+    atomic_exchange(a, 3, SeqCst);
+    return 0;
+}

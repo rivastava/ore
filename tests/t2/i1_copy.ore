@@ -1,0 +1,76 @@
+// i1_copy.ore — T2 I1 real write consumer: a page-migration copy of this
+// program's own source to build/t2/i1_copy.out through the native API
+// (open -> 4 KiB page reads -> create -> completion-loop writes -> close),
+// then reopen + exact-read verification. Hosted-authoritative write path;
+// the gate additionally byte-compares the produced copy with the source.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+// Complete a short write: the adapter transfers at most one 4 KiB unit
+// per call, so callers loop until the planned count is transferred.
+fn copy_chunks(dst: &Handle, page: Slice<u8>, n: int) -> int {
+    var done = 0;
+    while (done < n) {
+        var w = vfs_write_off(dst, page, done, n - done);
+        match (w) {
+            Ok(m) => { done = done + m; }
+            Err(e) => { return 1; }
+        }
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var page = bytebuf_zeroed(4096);
+    var total = 0;
+    var src = vfs_open("tests/t2/i1_copy.ore", cap_root(2));
+    match (src) {
+        Ok(hs) => {
+            var cd = vfs_create("build/t2/i1_copy.out", cap_root(2));
+            match (cd) {
+                Ok(hd) => {
+                    var eof = 0;
+                    var failed = 0;
+                    while (eof == 0) {
+                        var rr = vfs_read(&hs, bytebuf_as_slice(&page), 4096);
+                        match (rr) {
+                            Ok(k) => {
+                                if (k == 0) { eof = 1; } else {
+                                    var bad = copy_chunks(&hd, bytebuf_as_slice(&page), k);
+                                    if (bad == 1) { failed = 1; eof = 1; } else { total = total + k; }
+                                }
+                            }
+                            Err(e) => { failed = 1; eof = 1; }
+                        }
+                    }
+                    var cs = vfs_close(hs);
+                    var cdd = vfs_close(hd);
+                    if (failed == 0) { np = np + 1; } else { print("FAIL i1c_copy"); }
+                    if (total > 100) { np = np + 1; } else { print("FAIL i1c_total"); }
+                }
+                Err(e2) => { print("FAIL i1c_create"); }
+            }
+        }
+        Err(e1) => { print("FAIL i1c_open"); }
+    }
+    var rv = vfs_open("build/t2/i1_copy.out", cap_root(2));
+    match (rv) {
+        Ok(hv) => {
+            var buf = bytebuf_zeroed(4096);
+            var rr2 = vfs_read_exact(&hv, bytebuf_as_slice(&buf), total);
+            match (rr2) {
+                Ok(nv) => {
+                    if (nv == total && bytebuf_get(&buf, 0) == 47) { np = np + 1; } else { print("FAIL i1c_verify"); }
+                }
+                Err(e3) => { print("FAIL i1c_verifye"); }
+            }
+            var cv = vfs_close(hv);
+        }
+        Err(e4) => { print("FAIL i1c_reopen"); }
+    }
+    print("I1-COPY-OK");
+    print(np);
+    print(total);
+    return 0;
+}

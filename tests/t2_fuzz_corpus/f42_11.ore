@@ -1,0 +1,23 @@
+fn after_return(c: int) -> int {
+    if (c > 0) { return 10; } else { return 20; }
+    var dead = 1 + 2;
+    var boom = 5 / 0;
+    print(dead);
+    print(boom);
+    return 30;
+}
+fn unused_pure(x: int) -> int {
+    var t1 = x * 2;
+    var t2 = t1 + 5;
+    var t3 = 3 + 4;
+    return x;
+}
+fn main() -> int {
+    print(after_return(1));
+    print(after_return(-1));
+    print(unused_pure(9));
+    var a = new Arr(1);
+    a[0] = 7;
+    print(a[0]);
+    return 0;
+}

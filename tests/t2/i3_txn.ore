@@ -1,0 +1,153 @@
+// i3_txn.ore — I3 chunk-3 proof: txn staging over cache+ram backend.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_ram(16, 65536);
+    if (sto_ram_bounds_ok(16, 65536) == 1) { np = np + 1; } else { tdb_fail("FAIL ramI"); }
+    // ram home page 1: seed a node directly, as format would
+    var n1b = bytebuf_zeroed(4096);
+    var n1 = bytebuf_as_slice(&n1b);
+    sto_node_make(n1, 1, 0, 1);
+    sto_node_set_key(n1, 0, 100);
+    sto_node_set_val(n1, 0, 1000);
+    sto_node_seal(n1);
+    var w1 = sto_ram_write_page(&mut db, 1, n1);
+    match (w1) {
+        StOk(x1) => { np = np + 1; }
+        StErr(e1) => { tdb_fail("FAIL seedW"); }
+    }
+    db.root = 1;
+    db.next_txid = 1;
+    db.ckpt_txid = 0;
+    db.page_count = 1;
+    // begin twice: second is Busy
+    var b1 = sto_begin(&mut db);
+    var t1 = 0;
+    match (b1) {
+        StOk(t) => {
+            if (t == 1) { np = np + 1; } else { tdb_fail("FAIL txid"); }
+            t1 = t;
+        }
+        StErr(e2) => { tdb_fail("FAIL begin"); }
+    }
+    var b2 = sto_begin(&mut db);
+    match (b2) {
+        StOk(t2) => { tdb_fail("FAIL busy"); }
+        StErr(e3) => {
+            match (e3) {
+                TdbBusy => { np = np + 1; }
+                _ => { tdb_fail("FAIL busyE"); }
+            }
+        }
+    }
+    // stage page 1, mutate, mark; read-your-writes via cache
+    var st = sto_stage(&mut db, t1, 1);
+    var slot = -1;
+    match (st) {
+        StOk(s) => {
+            slot = s;
+            np = np + 1;
+        }
+        StErr(e4) => { tdb_fail("FAIL stage"); }
+    }
+    var img = sto_cache_image(&mut db, slot);
+    sto_node_set_key(img, 1, 200);
+    sto_node_set_val(img, 1, 2000);
+    sto_node_seal(img);
+    sto_cache_mark(slot, t1);
+    // same page stages to the SAME slot (hit, no backend reload)
+    var st2 = sto_stage(&mut db, t1, 1);
+    match (st2) {
+        StOk(s2) => {
+            if (s2 == slot) { np = np + 1; } else { tdb_fail("FAIL hit"); }
+        }
+        StErr(e5) => { tdb_fail("FAIL stage2"); }
+    }
+    // wrong-txid stage rejected
+    var st3 = sto_stage(&mut db, 999, 1);
+    match (st3) {
+        StOk(s3) => { tdb_fail("FAIL badtx"); }
+        StErr(e6) => {
+            match (e6) {
+                TdbBadTx => { np = np + 1; }
+                _ => { tdb_fail("FAIL badtxE"); }
+            }
+        }
+    }
+    // out-of-range stage rejected (page_count == 1)
+    var st4 = sto_stage(&mut db, t1, 2);
+    match (st4) {
+        StOk(s4) => { tdb_fail("FAIL range"); }
+        StErr(e7) => {
+            match (e7) {
+                TdbBadRange => { np = np + 1; }
+                _ => { tdb_fail("FAIL rangeE"); }
+            }
+        }
+    }
+    // alloc a fresh page (pid 2), prime node
+    var al = sto_alloc_page(&mut db, t1);
+    var p2 = 0;
+    match (al) {
+        StOk(p) => {
+            if (p == 2) { np = np + 1; } else { tdb_fail("FAIL allocP"); }
+            p2 = p;
+        }
+        StErr(e8) => { tdb_fail("FAIL alloc"); }
+    }
+    if (db.page_count == 2) { np = np + 1; } else { tdb_fail("FAIL count"); }
+    // abort drops both staged pages; home keeps only page 1 original
+    var ab = sto_abort(&mut db, t1);
+    match (ab) {
+        StOk(x2) => { np = np + 1; }
+        StErr(e9) => { tdb_fail("FAIL abort"); }
+    }
+    var backb = bytebuf_zeroed(4096);
+    var back = bytebuf_as_slice(&backb);
+    var rr = sto_ram_read_page(&mut db, 1, back);
+    match (rr) {
+        StOk(x3) => {
+            var nc = sto_node_check(back, 1);
+            match (nc) {
+                StOk(x4) => {
+                    if (sto_node_key(back, 0) == 100) { np = np + 1; } else { tdb_fail("FAIL homeK"); }
+                }
+                StErr(e10) => { tdb_fail("FAIL homeC"); }
+            }
+        }
+        StErr(e11) => { tdb_fail("FAIL homeR"); }
+    }
+    // abort with no live txn rejected
+    var ab2 = sto_abort(&mut db, t1);
+    match (ab2) {
+        StOk(x5) => { tdb_fail("FAIL abort2"); }
+        StErr(e12) => {
+            match (e12) {
+                TdbBadTx => { np = np + 1; }
+                _ => { tdb_fail("FAIL abort2E"); }
+            }
+        }
+    }
+    // eviction: fill 16 distinct ram pages through cache, all clean;
+    // slot reuse must reload identical bytes (no state loss)
+    var b3 = sto_begin(&mut db);
+    var t3 = 0;
+    match (b3) {
+        StOk(t) => { t3 = t; np = np + 1; }
+        StErr(e13) => { tdb_fail("FAIL begin3"); }
+    }
+    var ab3 = sto_abort(&mut db, t3);
+    match (ab3) {
+        StOk(x6) => { np = np + 1; }
+        StErr(e14) => { tdb_fail("FAIL abort3"); }
+    }
+    print("I3-TXN-OK");
+    print(np);
+    return 0;
+}

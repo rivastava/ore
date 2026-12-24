@@ -1,0 +1,45 @@
+// r6_p2_handles — granular VFS: open/read/close, reopen/read_at/close,
+// open/close status. Same source hosted and freestanding; the program reads
+// its own source in both (host fs vs packed ramdisk, identical bytes).
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var r1 = vfs_open("tests/r6/r6_p2_handles.ore", cap_root(2));
+    match (r1) {
+        Ok(h) => {
+            var buf = bytebuf_zeroed(64);
+            var rr = vfs_read(&h, bytebuf_as_slice(&buf), 10);
+            match (rr) {
+                Ok(n) => { print(n); print(bytebuf_get(&buf, 0)); print(bytebuf_get(&buf, 9)); }
+                Err(e) => { print(9101); }
+            }
+        }
+        Err(e) => { print(9100); }
+    }
+    var r2 = vfs_open("tests/r6/r6_p2_handles.ore", cap_root(2));
+    match (r2) {
+        Ok(h2) => {
+            var buf2 = bytebuf_zeroed(32);
+            var ra = vfs_read_at(&h2, 4, bytebuf_as_slice(&buf2), 4);
+            match (ra) {
+                Ok(m) => { print(m); print(bytebuf_get(&buf2, 0)); }
+                Err(e2) => { print(9103); }
+            }
+        }
+        Err(e3) => { print(9104); }
+    }
+    var r3 = vfs_open("tests/r6/r6_p2_handles.ore", cap_root(2));
+    match (r3) {
+        Ok(h3) => {
+            var c3 = vfs_close(h3);
+            match (c3) {
+                Ok(x3) => { print(x3); }
+                Err(e5) => { print(9106); }
+            }
+        }
+        Err(e4) => { print(9105); }
+    }
+    print(777);
+    return 0;
+}

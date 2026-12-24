@@ -1,0 +1,120 @@
+static g : int = 0;
+static cnt : int = 5;
+struct Point { x: int, y: int }
+struct Triple { a: int, b: int, c: int }
+
+fn poke() -> bool {
+  g = 1;
+  return true;
+}
+
+fn nine(a: int, b: int, c: int, d: int, e: int, f: int, g2: int, h: int, i: int) -> int {
+  return a + b + c + d + e + f + g2 + h + i;
+}
+
+fn bump() -> int {
+  cnt = cnt + 1;
+  return cnt;
+}
+
+fn main() -> int {
+  // 1. int wrap
+  var max = 9223372036854775807;
+  print(max + 1);
+  print(max * 2);
+  var min = -9223372036854775807 - 1;
+  print(min - 1);
+  print(min * 2);
+  // hex two's complement
+  print(0xFFFFFFFFFFFFFFFF);
+  print(0x7FFFFFFFFFFFFFFF);
+  print(0x8000000000000000);
+  print(0x10);
+  // shifts &63
+  print(1 << 0);
+  print(1 << 63);
+  print(1 << 64);
+  print(1 << 65);
+  print(8 >> 64);
+  print(-8 >> 1);
+  // sdiv 0 ->0
+  print(5 / 0);
+  print(5 % 0);
+  print(min / -1);
+  print(min % -1);
+  // pointer thin nullable 8*idx
+  var a = new Arr(3);
+  a[0] = 10;
+  a[1] = 20;
+  a[2] = 30;
+  print(a[0]);
+  print(a[1]);
+  print(a[2]);
+  var p: Slice<int> = slice_from_ptr(a, 3);
+  // Option A: checked aliasing lane (same backing array,
+  // runtime bounds); the plain `var p = a` form is denied by FI-REQ-022-B
+  // (untracked base) and lives on as the retained negative
+  // s0_lowering_ptr_global_unchecked.ore.
+  p[0] = 99;
+  print(a[0]);
+  var n = null;
+  if (n == null) { print(1); } else { print(0); }
+  // struct layout 8*k
+  var pt = Point(10, 20);
+  print(pt.x);
+  print(pt.y);
+  pt.x = 99;
+  print(pt.x);
+  var t = Triple(1, 2, 3);
+  print(t.a);
+  print(t.b);
+  print(t.c);
+  t.b = 42;
+  print(t.b);
+  // function ABI 9 args
+  print(nine(1,2,3,4,5,6,7,8,9));
+  // globals/statics IAddr reverse etc.
+  print(cnt);
+  print(bump());
+  print(bump());
+  // Option A: the unchecked `var pp = &cnt; pp[0] = 42;` form is
+  // denied by FI-REQ-022-B (no extent on &scalar); it lives on as the
+  // retained negative s0_lowering_ptr_global_unchecked.ore. Direct store
+  // preserves output.
+  cnt = 42;
+  print(cnt);
+  // eager &&/|| both operands evaluated
+  g = 0;
+  print(g);
+  if (false && poke()) { print(99); }
+  print(g);
+  g = 0;
+  if (true || poke()) { print(99); }
+  print(g);
+  // safe vs eager array evaluation (Option A: indices stay in
+  // range per the S0 harness contract; eager still evaluates the read even
+  // though the guard is false. Out-of-bounds reads trap loudly - covered by
+  // the retained runtime negative s0_eager_oob_trap.ore, not here.)
+  var c = -1;
+  var r1 = c >= 0 && a[0] == 20;
+  if (r1) { print(1); } else { print(0); }
+  var r2 = 0;
+  if (c >= 0) {
+    if (a[c] == 20) { r2 = 1; }
+  }
+  print(r2);
+  c = 1;
+  r1 = c >= 0 && a[c] == 20;
+  if (r1) { print(1); } else { print(0); }
+  r2 = 0;
+  if (c >= 0) {
+    if (a[c] == 20) { r2 = 1; }
+  }
+  print(r2);
+  // optimizer pure vs effectful (dead pure eliminated, store kept)
+  var dead = 1 + 2;
+  var arr2 = new Arr(1);
+  arr2[0] = 7;
+  print(arr2[0]);
+  return 0;
+}

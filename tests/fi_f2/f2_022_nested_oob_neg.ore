@@ -1,0 +1,10 @@
+// FI-REQ-022 negative (P0 gate-recursion): literal OOB nested inside a
+// larger expression with no other S2 opener must still FAIL. The s2_shape
+// gate recurses into EBin children, so the bounds checker runs and rejects
+// the provable literal OOB on the known extent.
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    let c = p[5] + 0;
+    print(c);
+    return 0;
+}

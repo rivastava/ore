@@ -1,0 +1,78 @@
+// first executable NEON vector program.
+// Loads i32x4 vectors, adds lane-wise with real AArch64 NEON
+// (LD1/ADD/ST1/DUP), stores back, and checks lanes against independent
+// scalar oracles. Any mismatch prints MISMATCH and returns nonzero.
+// Expected: MATCH lines + RC=0.
+//
+// Lane model note: ORE ints are 64-bit; a 16-byte vector holds four
+// 32-bit lanes. Loading from an Arr reads the first 16 bytes as lanes
+// [a0_lo, a0_hi, a1_lo, a1_hi]; small array values leave odd lanes zero.
+// Splat fills all four lanes explicitly, pinning odd-lane behavior too.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var bad = 0;
+    // Differential add: [1,2] + [10,20] in lanes 0 and 2 (even lanes;
+    // odd lanes are zero because the array values fit in 32 bits).
+    var a = new Arr(4);
+    a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4;
+    var b = new Arr(4);
+    b[0] = 10; b[1] = 20; b[2] = 30; b[3] = 40;
+    var va = v128_load_i32(a);
+    var vb = v128_load_i32(b);
+    var vc = v128_add_i32(va, vb);
+    var c = new Arr(4);
+    v128_store_i32(c, vc);
+    // Scalar oracle over the even lanes (64-bit scalar add agrees here).
+    if (check_lane("add0", c[0], a[0] + b[0]) != 0) { bad = 1; }
+    if (check_lane("add1", c[1], a[1] + b[1]) != 0) { bad = 1; }
+    // 16-byte window: lanes beyond the first 16 bytes are untouched zeros.
+    if (check_lane("win2", c[2], 0) != 0) { bad = 1; }
+    if (check_lane("win3", c[3], 0) != 0) { bad = 1; }
+    // Splat pin: every lane (even and odd) must equal the broadcast value.
+    // d[0] as u64 = lane1<<32 | lane0.
+    var s = v128_splat_i32(7);
+    var d = new Arr(4);
+    v128_store_i32(d, s);
+    // 7 | (7<<32) = 30064771079.
+    if (check_lane("splat0", d[0], 30064771079) != 0) { bad = 1; }
+    if (check_lane("splat1", d[1], 30064771079) != 0) { bad = 1; }
+    // All-lane add via splats: 5+7=12 in every lane.
+    // 12 | (12<<32) = 51539607564.
+    var s5 = v128_splat_i32(5);
+    var s7 = v128_splat_i32(7);
+    var vsum = v128_add_i32(s5, s7);
+    var e = new Arr(4);
+    v128_store_i32(e, vsum);
+    if (check_lane("addall0", e[0], 51539607564) != 0) { bad = 1; }
+    if (check_lane("addall1", e[1], 51539607564) != 0) { bad = 1; }
+    // Wrap pin: 0xFFFFFFFF + 1 wraps to 0 in-lane (mod 2^32),
+    // unlike 64-bit scalar arithmetic (which would give 4294967296).
+    var w = new Arr(1);
+    w[0] = 4294967295;
+    var vw = v128_splat_i32(w[0]);
+    var one = v128_splat_i32(1);
+    var wsum = v128_add_i32(vw, one);
+    var wout = new Arr(4);
+    v128_store_i32(wout, wsum);
+    if (check_lane("wrap0", wout[0], 0) != 0) { bad = 1; }
+    if (check_lane("wrap1", wout[1], 0) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-ADD-MATCH\n");
+    } else {
+        print("T3-VEC-ADD-MISMATCH\n");
+    }
+    return bad;
+}

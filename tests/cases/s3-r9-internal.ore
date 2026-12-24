@@ -1,0 +1,7 @@
+module main;
+import "modules/internal.ore" as internal;
+
+fn main() -> int {
+    print(internal::run(6));
+    return 0;
+}

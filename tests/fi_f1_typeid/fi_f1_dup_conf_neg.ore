@@ -1,0 +1,12 @@
+// fi_f1_dup_conf_neg.ore — F-441 negative: two different files define
+// conflicting dup() (fi_f1_dup_a.ore returns 1, this file returns 2).
+// Silent first-wins is unacceptable; the merge must reject loudly.
+// Must fail to compile (diagnostic names the duplicate).
+#include "fi_f1_dup_a.ore"
+fn dup() -> int {
+    return 2;
+}
+fn main() -> int {
+    print(dup());
+    return 0;
+}

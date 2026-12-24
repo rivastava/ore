@@ -1,0 +1,122 @@
+// i3_torn.ore — I3 torn-tail proof: a surgically truncated WAL tail is
+// discarded as uncommitted; the previous committed state recovers exactly.
+// Hosted file backend. Deterministic: truncation offsets are structural.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_file("build/t2/i3_torn.db", "build/t2/i3_torn.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => { np = np + 1; }
+        StErr(e0) => { tdb_fail("FAIL open"); }
+    }
+    var b = sto_begin(&mut db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; np = np + 1; }
+        StErr(e1) => { tdb_fail("FAIL begin"); }
+    }
+    var k = 1;
+    while (k <= 5) {
+        var ins = sto_btree_insert(&mut db, tx, k, k * 100);
+        match (ins) {
+            StOk(x) => {}
+            StErr(e2) => { tdb_fail("FAIL insert"); }
+        }
+        k = k + 1;
+    }
+    var cm = sto_commit(&mut db, tx);
+    match (cm) {
+        StOk(t2) => { np = np + 1; }
+        StErr(e3) => { tdb_fail("FAIL commit"); }
+    }
+    var b2 = sto_begin(&mut db);
+    var t3 = 0;
+    match (b2) {
+        StOk(t) => { t3 = t; np = np + 1; }
+        StErr(e4) => { tdb_fail("FAIL begin2"); }
+    }
+    var ins2 = sto_btree_insert(&mut db, t3, 6, 600);
+    match (ins2) {
+        StOk(x2) => { np = np + 1; }
+        StErr(e5) => { tdb_fail("FAIL insert6"); }
+    }
+    var cm2 = sto_commit(&mut db, t3);
+    match (cm2) {
+        StOk(t4) => { np = np + 1; }
+        StErr(e6) => { tdb_fail("FAIL commit2"); }
+    }
+    // WAL = [f1 h1 c1 f6 h6 c6] (16624 bytes); eat 20 into the last
+    // commit record: txn2's commit is torn, txn1 is whole.
+    var wo = vfs_open_write("build/t2/i3_torn.wal", cap_root(2));
+    match (wo) {
+        Ok(h) => {
+            var e = vfs_seek(&h, 0, 2);
+            match (e) {
+                Ok(sz) => {
+                    if (sz == 16624) { np = np + 1; } else { tdb_fail("FAIL wallen"); }
+                }
+                Err(e7) => { tdb_fail("FAIL sizeE"); }
+            }
+            var tr = vfs_truncate(&h, 16604);
+            match (tr) {
+                Ok(x3) => { np = np + 1; }
+                Err(e8) => { tdb_fail("FAIL trunc"); }
+            }
+            var c2 = vfs_close(h);
+            match (c2) {
+                Ok(x4) => { np = np + 1; }
+                Err(e9) => { tdb_fail("FAIL close"); }
+            }
+        }
+        Err(e10) => { tdb_fail("FAIL openW"); }
+    }
+    // reopen: txn1 redoes (2 frames), txn2 discarded, key6 absent
+    var db2 = sto_db_file("build/t2/i3_torn.db", "build/t2/i3_torn.wal");
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => {
+            if (a2 == 2) { np = np + 1; } else { tdb_fail("FAIL applied"); }
+        }
+        StErr(e11) => { tdb_fail("FAIL open2"); }
+    }
+    var bad = 0;
+    var q = 1;
+    while (q <= 5) {
+        var f = sto_btree_find(&mut db2, q);
+        match (f) {
+            StOk(v) => {
+                if (v != q * 100) { bad = 1; }
+            }
+            StErr(e12) => { bad = 1; }
+        }
+        q = q + 1;
+    }
+    if (bad == 0) { np = np + 1; } else { tdb_fail("FAIL finds"); }
+    var m = sto_btree_find(&mut db2, 6);
+    match (m) {
+        StOk(v2) => { tdb_fail("FAIL torn6"); }
+        StErr(e13) => {
+            match (e13) {
+                TdbNotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL torn6E"); }
+            }
+        }
+    }
+    var ig = sto_integrity(&mut db2);
+    match (ig) {
+        StOk(p) => {
+            if (p == 0) { np = np + 1; } else { tdb_fail("FAIL clean"); }
+        }
+        StErr(e14) => { tdb_fail("FAIL integ"); }
+    }
+    print("I3-TORN-OK");
+    print(np);
+    return 0;
+}

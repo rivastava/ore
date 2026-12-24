@@ -1,0 +1,8 @@
+// object corpus: a real compiler-emitted program exercising the
+// frozen relocation families — undefined externs (_exit via provider,
+// _malloc via libSystem), cross-section adrp/add/ldr/str @PAGE pairs,
+// numeric quads, .globl definitions, and local branches.
+// Linked expectation: exit code 42.
+fn main() -> int {
+    return 42;
+}

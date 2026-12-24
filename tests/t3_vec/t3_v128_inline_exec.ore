@@ -1,0 +1,30 @@
+// tiny vector helper is an inline candidate;
+// the inliner homes vector returns via IMov, which must lower to a
+// 16-byte Q copy (never a GP mov). Lane-exact pins prove the copy.
+// Expected: T3-VEC-INLINE-MATCH + RC=0, and the artifact contains an
+// `orr v` Q-copy (the IMov vector arm), not `mov x`.
+fn vid(x: V128<u32>) -> V128<u32> { return x; }
+fn main() -> int {
+    var bad = 0;
+    var e = new Arr(4);
+    v128_store_u32(e, vid(v128_splat_u32(7)));
+    // Each 64-bit slot holds two u32 lanes: [7,7] = 7 + 7*2^32.
+    if (e[0] != 30064771079) {
+        print("MISMATCH inl0 got ");
+        print(e[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (e[1] != 30064771079) {
+        print("MISMATCH inl1 got ");
+        print(e[1]);
+        print("\n");
+        bad = 1;
+    }
+    if (bad == 0) {
+        print("T3-VEC-INLINE-MATCH\n");
+    } else {
+        print("T3-VEC-INLINE-MISMATCH\n");
+    }
+    return bad;
+}

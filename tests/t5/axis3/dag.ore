@@ -1,0 +1,272 @@
+// dag.ore — T5 Axis 3 application-level dependency-DAG scheduler.
+//
+// This file owns NO runtime semantics. Production ownership stays:
+//   T3 Scope/Task/Cancel/Chan/RuntimeTaskId (task.ore)
+//   T4 executor/wake/runtime (exec.ore: poll/quiesce/retire/drain)
+// This layer is an ordinary application: nodes, dependency masks,
+// ready sets, results with single-take ownership, failure/cancel
+// propagation, deterministic completion. At most 6 nodes (the T3
+// registry holds 8 rows; node tasks plus driver headroom fit).
+//
+// Frozen failure policy (deterministic, general):
+//   failed/cancelled prerequisite -> dependent nodes skipped (never run)
+//   independent branches survive only in separate scopes (T3 first-failure
+//     rule: a Failed outcome fails its own scope; isolation is by scope)
+//   scope drains via exec_scope_drain; the final outcome is explicit
+//     (scope_finish + dag_first_failed). No retries, no hidden success.
+//
+// Node lifecycle: absent(0) -> pending(1) -> running(2) -> done(3), with
+// failed(4) / skipped(5) / cancelled(6) as terminal non-ok states.
+// A node task is SPAWNED only after dag_enter admits it (all required
+// predecessors done-ok): premature execution is structurally impossible
+// while dag_enter guards the gate (ablation A proves the guard loads).
+//
+// Results are single-take: dag_take moves the value out once; a second
+// take, or a take from a non-done node, fails loudly (no double completion,
+// no consumption of failure).
+#include "../../../stdlib/exec.ore"
+
+struct Dag {
+    n: int,
+    dep0: int,
+    dep1: int,
+    dep2: int,
+    dep3: int,
+    dep4: int,
+    dep5: int,
+    st0: int,
+    st1: int,
+    st2: int,
+    st3: int,
+    st4: int,
+    st5: int,
+    res0: int,
+    res1: int,
+    res2: int,
+    res3: int,
+    res4: int,
+    res5: int,
+    tk0: int,
+    tk1: int,
+    tk2: int,
+    tk3: int,
+    tk4: int,
+    tk5: int
+}
+
+fn dag_new() -> Dag {
+    return Dag(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+fn dag_dep(g: &Dag, i: int) -> int {
+    if (i == 0) { return g.dep0; }
+    if (i == 1) { return g.dep1; }
+    if (i == 2) { return g.dep2; }
+    if (i == 3) { return g.dep3; }
+    if (i == 4) { return g.dep4; }
+    if (i == 5) { return g.dep5; }
+    return -1;
+}
+
+fn dag_dep_set(g: &mut Dag, i: int, v: int) -> int {
+    if (i == 0) { g.dep0 = v; return 0; }
+    if (i == 1) { g.dep1 = v; return 0; }
+    if (i == 2) { g.dep2 = v; return 0; }
+    if (i == 3) { g.dep3 = v; return 0; }
+    if (i == 4) { g.dep4 = v; return 0; }
+    if (i == 5) { g.dep5 = v; return 0; }
+    return 1;
+}
+
+fn dag_st(g: &Dag, i: int) -> int {
+    if (i == 0) { return g.st0; }
+    if (i == 1) { return g.st1; }
+    if (i == 2) { return g.st2; }
+    if (i == 3) { return g.st3; }
+    if (i == 4) { return g.st4; }
+    if (i == 5) { return g.st5; }
+    return -1;
+}
+
+fn dag_st_set(g: &mut Dag, i: int, v: int) -> int {
+    if (i == 0) { g.st0 = v; return 0; }
+    if (i == 1) { g.st1 = v; return 0; }
+    if (i == 2) { g.st2 = v; return 0; }
+    if (i == 3) { g.st3 = v; return 0; }
+    if (i == 4) { g.st4 = v; return 0; }
+    if (i == 5) { g.st5 = v; return 0; }
+    return 1;
+}
+
+fn dag_res(g: &Dag, i: int) -> int {
+    if (i == 0) { return g.res0; }
+    if (i == 1) { return g.res1; }
+    if (i == 2) { return g.res2; }
+    if (i == 3) { return g.res3; }
+    if (i == 4) { return g.res4; }
+    if (i == 5) { return g.res5; }
+    return -1;
+}
+
+fn dag_res_set(g: &mut Dag, i: int, v: int) -> int {
+    if (i == 0) { g.res0 = v; return 0; }
+    if (i == 1) { g.res1 = v; return 0; }
+    if (i == 2) { g.res2 = v; return 0; }
+    if (i == 3) { g.res3 = v; return 0; }
+    if (i == 4) { g.res4 = v; return 0; }
+    if (i == 5) { g.res5 = v; return 0; }
+    return 1;
+}
+
+fn dag_tk(g: &Dag, i: int) -> int {
+    if (i == 0) { return g.tk0; }
+    if (i == 1) { return g.tk1; }
+    if (i == 2) { return g.tk2; }
+    if (i == 3) { return g.tk3; }
+    if (i == 4) { return g.tk4; }
+    if (i == 5) { return g.tk5; }
+    return -1;
+}
+
+fn dag_tk_set(g: &mut Dag, i: int, v: int) -> int {
+    if (i == 0) { g.tk0 = v; return 0; }
+    if (i == 1) { g.tk1 = v; return 0; }
+    if (i == 2) { g.tk2 = v; return 0; }
+    if (i == 3) { g.tk3 = v; return 0; }
+    if (i == 4) { g.tk4 = v; return 0; }
+    if (i == 5) { g.tk5 = v; return 0; }
+    return 1;
+}
+
+// Add a node with dependency mask over LOWER ids only (dep bit j means
+// "requires node j done-ok"). Returns the id (== n, then n+1) or -1 full,
+// -2 bad mask (bit >= n: forward reference, never silent).
+fn dag_add(g: &mut Dag, deps: int) -> int {
+    var n = g.n;
+    if (n >= 6) { return -1; }
+    if (deps < 0) { return -2; }
+    if (deps >= (1 << n)) { return -2; }
+    dag_dep_set(&mut *g, n, deps);
+    dag_st_set(&mut *g, n, 1);
+    dag_res_set(&mut *g, n, 0);
+    dag_tk_set(&mut *g, n, 0);
+    g.n = n + 1;
+    return n;
+}
+
+// 1 iff node i is pending with every required predecessor done-ok.
+fn dag_ready(g: &Dag, i: int) -> int {
+    if (dag_st(&*g, i) != 1) { return 0; }
+    var mask = dag_dep(&*g, i);
+    var j = 0;
+    while (j < g.n) {
+        if (((mask >> j) & 1) == 1) {
+            if (dag_st(&*g, j) != 3) { return 0; }
+        }
+        j = j + 1;
+    }
+    return 1;
+}
+
+// Admission gate: 0 ok (now running), 1 not-pending, 2 PREMATURE
+// (a predecessor is not done-ok: the structural invariant fires here).
+fn dag_enter(g: &mut Dag, i: int) -> int {
+    if (dag_st(&*g, i) != 1) { return 1; }
+    if (dag_ready(&*g, i) == 0) { return 2; }
+    dag_st_set(&mut *g, i, 2);
+    return 0;
+}
+
+fn dag_complete(g: &mut Dag, i: int, v: int) -> int {
+    if (dag_st(&*g, i) != 2) { return 1; }
+    if (v < 0) { return 2; }
+    dag_res_set(&mut *g, i, v);
+    dag_st_set(&mut *g, i, 3);
+    return 0;
+}
+
+// Mark failed (running or pending) and skip every pending node that
+// transitively needs a failed/cancelled predecessor. Fixpoint loop:
+// one pass per node is enough (chains shorten each pass).
+fn dag_propagate(g: &mut Dag) -> int {
+    var pass = 0;
+    while (pass < 6) {
+        var i = 0;
+        while (i < g.n) {
+            if (dag_st(&*g, i) == 1) {
+                var mask = dag_dep(&*g, i);
+                var j = 0;
+                while (j < g.n) {
+                    if (((mask >> j) & 1) == 1) {
+                        var ps = dag_st(&*g, j);
+                        if (ps == 4) { dag_st_set(&mut *g, i, 5); }
+                        if (ps == 6) { dag_st_set(&mut *g, i, 5); }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+    return 0;
+}
+
+fn dag_fail(g: &mut Dag, i: int) -> int {
+    var s = dag_st(&*g, i);
+    if (s != 1) {
+        if (s != 2) { return 1; }
+    }
+    dag_st_set(&mut *g, i, 4);
+    dag_propagate(&mut *g);
+    return 0;
+}
+
+fn dag_cancel(g: &mut Dag, i: int) -> int {
+    var s = dag_st(&*g, i);
+    if (s != 1) {
+        if (s != 2) { return 1; }
+    }
+    dag_st_set(&mut *g, i, 6);
+    dag_propagate(&mut *g);
+    return 0;
+}
+
+// Single-take result move: the value leaves once. Returns the value
+// (>= 0 by contract), -1 not-done, -2 already-taken.
+fn dag_take(g: &mut Dag, i: int) -> int {
+    if (dag_st(&*g, i) != 3) { return -1; }
+    if (dag_tk(&*g, i) != 0) { return -2; }
+    dag_tk_set(&mut *g, i, 1);
+    return dag_res(&*g, i);
+}
+
+fn dag_terminal(g: &Dag) -> int {
+    var i = 0;
+    while (i < g.n) {
+        var s = dag_st(&*g, i);
+        if (s == 1) { return 0; }
+        if (s == 2) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn dag_first_failed(g: &Dag) -> int {
+    var i = 0;
+    while (i < g.n) {
+        if (dag_st(&*g, i) == 4) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn dag_count_state(g: &Dag, s: int) -> int {
+    var c = 0;
+    var i = 0;
+    while (i < g.n) {
+        if (dag_st(&*g, i) == s) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}

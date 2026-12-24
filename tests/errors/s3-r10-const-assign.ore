@@ -1,0 +1,6 @@
+const VALUE: int = 7;
+
+fn main() -> int {
+    VALUE = 8;
+    return 0;
+}

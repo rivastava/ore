@@ -1,0 +1,10 @@
+// FI-REQ-049 negative: mutation of a borrowed root inside an if-arm while
+// the loan is live past the join must FAIL. The borrow lane composes each
+// arm with the join tail; the arm mutation is checked against outer loans.
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    if (1 == 1) { x = 1; }
+    print(*r);
+    return 0;
+}

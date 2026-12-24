@@ -1,0 +1,20 @@
+// r4n_nested_moved.ore -- use of a moved nested owner rejects
+// (structural move lattice; the move transfers the whole obligation).
+#include "../../stdlib/string.ore"
+
+struct Solo {
+    s: String
+}
+
+fn solo_destroy(x: Solo) -> int {
+    return 0;
+}
+
+fn main() -> int {
+    var e = string_new();
+    var w = Solo(e);
+    var t = w;
+    solo_destroy(w);
+    solo_destroy(t);
+    return 0;
+}

@@ -1,0 +1,7 @@
+struct Handle {}
+fn main() -> int {
+  var h = Handle();
+  var a = h;
+  var b = h;
+  return 0;
+}

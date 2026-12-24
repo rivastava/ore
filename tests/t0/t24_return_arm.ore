@@ -1,0 +1,24 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4d: return-arm excluded from join in both directions. Taken
+// path returns (discharges via return); open path keeps ownership and
+// discharges exactly once.
+fn pick(c: int, o: Own) -> int {
+    if (c == 1) { return takes(o); }
+    print(9);
+    return takes(o);
+}
+fn main() -> int {
+    print(pick(1, mk()));
+    print(pick(2, mk()));
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

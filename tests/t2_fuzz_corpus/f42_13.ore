@@ -1,0 +1,13 @@
+fn main() -> int {
+    var mi = -9223372036854775807 - 1;
+    print(mi);
+    print(mi + 1);
+    print(mi * 2);
+    print(1 << 64);
+    print(1 << 65);
+    print(~9);
+    print(9 + 12 * 3);
+    print(12 / 1);
+    print(12 % 3);
+    return 0;
+}

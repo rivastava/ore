@@ -1,0 +1,4 @@
+struct Unrelated { a: int }
+struct Point { x: int, y: int }
+fn id<T>(x: T) -> T { return x; }
+fn main() -> int { print(id<int>(42)); return 0; }

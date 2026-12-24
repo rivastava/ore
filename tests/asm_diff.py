@@ -174,6 +174,81 @@ POSITIVE = [
     "cbnz x0, -4", "b 1048576", "b.eq 1048572", "cbz x5, 1048572",
     # sp-context with immediate + shift via plain add imm
     "add x0, sp, #0x2000", "cmp sp, #4096",
+    # T4.3a2: s-reg FP forms the backend emits (fmov s/w, w/s, s/s + s mem)
+    "fmov s0, w1", "fmov s17, w16", "fmov w2, s3", "fmov w16, s16",
+    "fmov s5, s7", "fmov s0, s0",
+    "ldr s0, [sp]", "ldr s1, [sp, #4]", "str s2, [sp, #8]",
+    "ldr s3, [x29, #16]", "str s4, [x29, #20]", "ldr s31, [sp, #16380]",
+    "str s0, [x0]", "ldr s30, [x1, #0]",
+    # T4.3a2: vector moves the backend emits (ld1/st1/movi/dup/ins/tbl/smov/umov)
+    "ld1 {v0.16b}, [x0]", "st1 {v1.16b}, [x2]", "ld1 {v30.16b}, [x16]",
+    "st1 {v30.16b}, [x17]",
+    "movi v0.16b, #0", "movi v30.16b, #0",
+    "dup v0.16b, w0", "dup v2.8h, w3", "dup v4.4s, w5", "dup v6.2d, x7",
+    "dup v30.16b, w20",
+    "dup v0.16b, v1.b[0]", "dup v0.16b, v1.b[15]",
+    "dup v2.4s, v3.s[0]", "dup v2.4s, v3.s[3]",
+    "dup v4.8h, v5.h[0]", "dup v4.8h, v5.h[7]",
+    "dup v6.2d, v7.d[0]", "dup v6.2d, v7.d[1]",
+    "ins v0.d[0], x1", "ins v0.d[1], x1",
+    "ins v2.s[0], w3", "ins v2.s[3], w3",
+    "ins v4.b[0], w5", "ins v4.b[15], w5",
+    "ins v6.h[0], w7", "ins v6.h[7], w7",
+    "tbl v0.16b, {v1.16b}, v2.16b",
+    "tbl v22.16b, {v18.16b}, v30.16b",
+    "smov x0, v1.b[0]", "smov x0, v1.b[15]",
+    "smov x2, v3.h[0]", "smov x2, v3.h[7]",
+    "smov x0, v1.s[0]", "smov x0, v1.s[3]",
+    "umov w0, v1.b[0]", "umov w0, v1.b[15]",
+    "umov w2, v3.h[0]", "umov w2, v3.h[7]",
+    "umov w4, v5.s[0]", "umov w4, v5.s[3]",
+    "umov x6, v7.d[0]", "umov x6, v7.d[1]",
+    # T4.3a2: vector ALU the backend emits (int/FP arithmetic, compares, cvt)
+    "add v0.16b, v1.16b, v2.16b", "add v0.8h, v1.8h, v2.8h",
+    "add v0.4s, v1.4s, v2.4s", "add v0.2d, v1.2d, v2.2d",
+    "sub v3.16b, v4.16b, v5.16b", "sub v3.2d, v4.2d, v5.2d",
+    "sub v3.4s, v4.4s, v5.4s", "sub v3.8h, v4.8h, v5.8h",
+    "mul v3.16b, v4.16b, v5.16b", "mul v3.8h, v4.8h, v5.8h",
+    "mul v3.4s, v4.4s, v5.4s",
+    "and v6.16b, v7.16b, v8.16b",
+    "orr v6.16b, v7.16b, v8.16b",
+    "eor v6.16b, v7.16b, v8.16b",
+    "cmeq v0.16b, v1.16b, v2.16b", "cmeq v0.4s, v1.4s, v2.4s",
+    "cmeq v0.8h, v1.8h, v2.8h", "cmeq v0.2d, v1.2d, v2.2d",
+    "cmgt v0.16b, v1.16b, v2.16b", "cmgt v0.4s, v1.4s, v2.4s",
+    "cmgt v0.8h, v1.8h, v2.8h", "cmgt v0.2d, v1.2d, v2.2d",
+    "cmge v0.16b, v1.16b, v2.16b", "cmge v0.4s, v1.4s, v2.4s",
+    "cmge v0.8h, v1.8h, v2.8h", "cmge v0.2d, v1.2d, v2.2d",
+    "cmhi v0.16b, v1.16b, v2.16b", "cmhi v0.4s, v1.4s, v2.4s",
+    "cmhi v0.8h, v1.8h, v2.8h", "cmhi v0.2d, v1.2d, v2.2d",
+    "cmhs v0.16b, v1.16b, v2.16b", "cmhs v0.4s, v1.4s, v2.4s",
+    "cmhs v0.8h, v1.8h, v2.8h", "cmhs v0.2d, v1.2d, v2.2d",
+    "fcmeq v0.4s, v1.4s, v2.4s", "fcmeq v0.2d, v1.2d, v2.2d",
+    "fcmgt v0.4s, v1.4s, v2.4s", "fcmgt v0.2d, v1.2d, v2.2d",
+    "fcmge v0.4s, v1.4s, v2.4s", "fcmge v0.2d, v1.2d, v2.2d",
+    "fadd v0.4s, v1.4s, v2.4s", "fadd v0.2d, v1.2d, v2.2d",
+    "fsub v3.4s, v4.4s, v5.4s", "fmul v3.4s, v4.4s, v5.4s",
+    "fdiv v3.4s, v4.4s, v5.4s", "fdiv v3.2d, v4.2d, v5.2d",
+    "scvtf v0.4s, v1.4s", "scvtf v0.2d, v1.2d",
+    "ucvtf v0.4s, v1.4s", "ucvtf v0.2d, v1.2d",
+    "fcvtzs v3.4s, v4.4s", "fcvtzs v3.2d, v4.2d",
+    "fcvtzu v3.4s, v4.4s", "fcvtzu v3.2d, v4.2d",
+    # T4.3a2: vector shifts the backend emits (imm boundaries + reg forms)
+    "shl v0.16b, v1.16b, #1", "shl v0.16b, v1.16b, #7",
+    "shl v0.8h, v1.8h, #15", "shl v0.4s, v1.4s, #31",
+    "shl v0.2d, v1.2d, #63",
+    "sshr v2.16b, v3.16b, #1", "sshr v2.8h, v3.8h, #2",
+    "sshr v2.4s, v3.4s, #1", "sshr v2.2d, v3.2d, #1",
+    "ushr v4.16b, v5.16b, #1", "ushr v4.4s, v5.4s, #31",
+    "ushr v4.8h, v5.8h, #1", "ushr v4.2d, v5.2d, #1",
+    "sshl v0.16b, v1.16b, v2.16b", "sshl v0.8h, v1.8h, v2.8h",
+    "sshl v0.4s, v1.4s, v2.4s", "sshl v0.2d, v1.2d, v2.2d",
+    "ushl v0.16b, v1.16b, v2.16b", "ushl v0.8h, v1.8h, v2.8h",
+    "ushl v0.4s, v1.4s, v2.4s", "ushl v0.2d, v1.2d, v2.2d",
+    "urshl v0.16b, v1.16b, v2.16b", "urshl v0.8h, v1.8h, v2.8h",
+    "urshl v0.4s, v1.4s, v2.4s", "urshl v0.2d, v1.2d, v2.2d",
+    "srshl v0.16b, v1.16b, v2.16b", "srshl v0.8h, v1.8h, v2.8h",
+    "srshl v0.4s, v1.4s, v2.4s", "srshl v0.2d, v1.2d, v2.2d",
 ]
 
 # --------------------------------------------------------------------------
@@ -241,6 +316,55 @@ NEGATIVE = [
     ("strs x0, [x1, #4]", False),
     ("ldrb x0, [x1, #0]", False),
     ("strb x0, [x1, #0]", False),
+    # T4.3a2: s-reg FP rejections mirror the d-reg closed surface
+    ("fmov s0, x1", False),
+    ("fmov w0, d1", False),
+    ("fmov d0, w1", False),
+    ("fmov x0, s1", False),
+    ("fmov s32, w0", False),
+    ("fmov s0, w31", True),            # as reads wzr; ORE closed at w30
+    ("fmov s0, s32", False),
+    ("ldr s0, [sp, #16384]", False),
+    ("str s0, [sp, #-4]", True),         # as takes STUR; ORE scaled-only
+    ("str s0, [x0, #1]", True),          # as takes LDUR; ORE scaled-only
+    ("ldr s0, [x1], #4", True),          # as post-index; ORE plain-only
+    ("str s0, [x1, #4]!", True),         # as pre-index; ORE plain-only
+    ("ldr s0, [x1, x2]", True),          # as reg-indexed; ORE plain-only
+    # T4.3a2: vector-move rejections (closed emitted surface)
+    ("ld1 {v0.16b}, [x0, #16]", False),
+    ("ld1 {v0.8h}, [x0]", True),          # valid ARM arrangement; ORE .16b-only
+    ("st1 {v0.16b}, [sp]", True),        # as allows SP base; ORE X-only
+    ("movi v0.16b, #1", True),           # as encodes cmode imm; ORE #0-only
+    ("movi v0.8h, #0", True),              # valid ARM arrangement; ORE .16b-only
+    ("dup v0.16b, x0", False),
+    ("dup v0.2d, w0", False),
+    ("dup v0.16b, v1.s[0]", False),
+    ("dup v0.16b, v1.b[16]", False),
+    ("ins v0.d[0], w1", False),
+    ("ins v0.d[2], x1", False),
+    ("ins v0.s[0], x1", False),
+    ("smov w0, v1.b[0]", True),          # valid ARM; backend never emits it
+    ("smov x0, v1.d[0]", False),
+    ("umov x0, v1.b[0]", False),
+    ("umov w0, v1.d[0]", False),
+    ("umov w0, v1.s[4]", False),
+    ("tbl v0.16b, {v1.16b, v2.16b}, v3.16b", True),  # valid 2-table ARM; ORE single-only
+    ("tbl v0.8h, {v1.16b}, v2.16b", False),
+    # T4.3a2: vector-ALU rejections (closed emitted surface)
+    ("add v0.8h, v1.8h, v2.4s", False),
+    ("mul v0.2d, v1.2d, v2.2d", False),
+    ("and v0.4s, v1.4s, v2.4s", True),   # valid ARM; backend emits .16b only
+    ("orr v0.4s, v1.4s, v2.4s", True),   # valid ARM; backend emits .16b only
+    ("eor v0.4s, v1.4s, v2.4s", True),   # valid ARM; backend emits .16b only
+    ("fadd v0.8h, v1.8h, v2.8h", True),  # valid FP16 ARM; backend emits .4s/.2d only
+    ("fdiv v0.4s, v1.4s, v2.2d", False),
+    ("fcvtzs v0.8h, v1.8h", True),       # valid FP16 ARM; backend emits .4s/.2d only
+    ("scvtf v0.16b, v1.16b", False),
+    ("shl v0.16b, v1.16b, #8", False),
+    ("shl v0.16b, v1.16b, #-1", False),
+    ("shl v0.4s, v1.16b, v2.4s", False),
+    ("sshr v0.16b, v1.16b, #0", False),
+    ("sshr v0.16b, v1.16b, #9", False),
     ("ldrb w0, [x1, #-4]!", True),         # byte pre/post unsupported by ORE
     ("sxtw w0, w1", False),
     ("sxtw x0, x1", True),

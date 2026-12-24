@@ -1,0 +1,48 @@
+// d10_detached: spawning outside any Scope is NoScope (1). No DAG node
+// task exists detached from its Scope (ablation B flips this at the T3
+// seam; the DAG layer never sees a detached task).
+#include "dag.ore"
+struct Nd {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var g = dag_new();
+    print(dag_add(&mut g, 0));
+    var r0 = task_spawn<Nd>(0, Nd(0));
+    match (r0) {
+        SyncOk(t) => { print(900); return 1; }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    var r99 = task_spawn<Nd>(99, Nd(1));
+    match (r99) {
+        SyncOk(t) => { print(901); return 1; }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    // Closed-scope case (RC10/F10): a valid id whose scope finished is
+    // ScopeClosed (2), caught ONLY by the third spawn guard. Neutering
+    // just that guard accepts here (ablation B3).
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var rf = scope_finish(&s);
+            match (rf) {
+                SyncOk(v) => {
+                    var rc = task_spawn<Nd>(s.id, Nd(2));
+                    match (rc) {
+                        SyncOk(t) => { print(902); return 1; }
+                        SyncErr(e2) => { print(task_err_code(e2)); }
+                    }
+                }
+                SyncErr(e3) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e4) => { print(904); return 1; }
+    }
+    return 0;
+}

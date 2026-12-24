@@ -1,0 +1,56 @@
+// s0_opt_deadcode.ore — optimizer adversarial: dead code elimination.
+// Tickle: pure dead must be eliminated without effect; effectful (Alloc/Store/Print) must stay;
+// unreachable div-by-zero must not be folded or executed; dead functions must not be called.
+fn after_return(c: int) -> int {
+    if (c > 0) {
+        return 10;
+    } else {
+        return 20;
+    }
+    // unreachable — optimizer will see these as dead blocks after simplify_cfg
+    var dead = 1 + 2;
+    var boom = 5 / 0;
+    print(dead);
+    print(boom);
+    return 30;
+}
+
+fn unused_pure(x: int) -> int {
+    var t1 = x * 2;
+    var t2 = t1 + 5;
+    var t3 = 3 + 4;
+    // t3 dead pure (DCE), t1/t2 pure but x is returned so they are dead too except for x
+    return x;
+}
+
+fn never_called() -> int {
+    print(999);
+    return 1;
+}
+
+fn side_effect_store() -> int {
+    var a = new Arr(2);
+    a[0] = 42;
+    a[1] = 99;
+    // a[0] live, but pure 1+2 dead
+    var dead2 = 7 + 8;
+    print(a[0]);
+    print(a[1]);
+    return a[0] + a[1];
+}
+
+fn main() -> int {
+    print(after_return(1));
+    print(after_return(-1));
+    print(unused_pure(9));
+    // effectful store must survive DCE even though result of 7+8 dead
+    var s = side_effect_store();
+    print(s);
+    // dead pure chain via variable
+    var dead_chain = 1 + 2;
+    dead_chain = dead_chain + 3;
+    // but this print must show original effect
+    var live = 5;
+    print(live);
+    return 0;
+}

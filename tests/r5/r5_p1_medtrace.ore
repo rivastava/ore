@@ -1,0 +1,22 @@
+// R5 §12 positive trace: language Cap -> kernel AuthorityState -> effect.
+fn main() -> int {
+    var root: Cap = cap_root(8);
+    print(cap_valid(root));
+    print(cap_rights(root));
+    print(cap_base(root));
+    print(cap_len(root));
+    var heap: Cap = cap_root(4);
+    var child: Cap = cap_derive(heap, 0, 0x43200000, 0x43201000);
+    print(cap_valid(child));
+    unsafe(root) {
+        var fr = volatile_load(root, 0x09000018);
+        print(fr);
+        volatile_store(root, 0x09000000, 81);
+    }
+    destroy(child);
+    var child2: Cap = cap_derive(heap, 0, 0x43200000, 0x43201000);
+    print(cap_valid(child2));
+    destroy(child2);
+    print(777);
+    return 0;
+}

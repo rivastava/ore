@@ -1,0 +1,12 @@
+// imm_shadow_var_ok.ore — a shadowing var over an outer let is assignable;
+// leaving the block restores the outer binding. Must print 1,77.
+fn main() -> int {
+    let i = 77;
+    if (true) {
+        var i = 0;
+        i = i + 1;
+        print(i);
+    }
+    print(i);
+    return 0;
+}

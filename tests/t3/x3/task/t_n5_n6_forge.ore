@@ -1,0 +1,36 @@
+// X3 N5/N6: stale ids and forged identities fail closed (BadTask);
+// forged lock/channel slots fail at their owners.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    print(showi(task_cancel(7)));
+    print(showi(sched_poll(1, 7)));
+    print(task_should_cancel(7));
+    var forged = Task<StA>(7, 1, SyncSeal(atomic_new(0)), StA(0));
+    var rj = task_join<StA>(&forged);
+    match (rj) {
+        SyncOk(o) => { print(900); }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    var fl = Lock(7, SyncSeal(atomic_new(0)));
+    var rl = lock_try_acquire(&fl, RuntimeTaskId(1));
+    match (rl) {
+        SyncOk(g) => { print(901); }
+        SyncErr(e) => { print(sync_err_code(e)); }
+    }
+    var fc = Chan(9, SyncSeal(atomic_new(0)));
+    var rc = chan_send(&fc, 1, 5);
+    match (rc) {
+        SyncOk(v) => { print(902); }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    return 0;
+}

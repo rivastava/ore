@@ -1,0 +1,17 @@
+// T2 fuzz corpus regression: loop-carried GVN staleness (FZ-T2-GVN-01).
+//
+// Minimized from s0_fuzz opt-domain hang reports (15/60 hung under T2:
+// AArch64 verdict — the T2 binary looped forever while O0/T0 terminated).
+// Root cause: GVN forwarded a pre-loop leader load into a cyclic block
+// without examining the block's own back-edge store to the same address.
+// Prints 3 (0+1+2). Pre-fix: hangs under --opt-tier=t2. Post-fix: 3.
+fn main() -> int {
+    var i = 0;
+    var s = 0;
+    while (i < 3) {
+        s = s + i;
+        i = i + 1;
+    }
+    print(s);
+    return 0;
+}

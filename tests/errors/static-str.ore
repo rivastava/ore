@@ -1,0 +1,5 @@
+// M11.1 rejection: str statics are unsupported. A str slot holds a heap
+// pointer which ORE cannot address without an int<->ptr cast, so the feature
+// is rejected loudly rather than silently storing a garbage word.
+static s : str;
+fn main() -> int { return 0; }

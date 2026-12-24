@@ -1,0 +1,42 @@
+// a1_oracle: value-only workload for reference differential comparison.
+// Reads row VALUES through the raw engine (find + scan) so the output is
+// directly diffable against the reference; SELECT-plan evidence (point
+// vs scan tags) lives in a1_basic, and ablation F runs against a1_basic.
+// The reference never enters production; ORE enforces independently.
+#include "sql.ore"
+fn oval(db: &mut StoDb, id: int) -> int {
+    var f = sto_btree_find(&mut *db, id);
+    match (f) {
+        StOk(v) => { print(sql_unpack_a(v)); print(sql_unpack_b(v)); }
+        StErr(e) => { print(9999); }
+    }
+    return 0;
+}
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_oracle.db", "build/t5/a1_oracle.wal");
+    var sess = sql_sess_new();
+    var rc = sql_open(&mut db, &mut sess);
+    if (rc != 0) { print(9998); return 1; }
+    sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 10, 20)");
+    sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (2, 10, 30)");
+    sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (3, 99, 40)");
+    oval(&mut db, 2);
+    var id = 1;
+    while (id <= sess.maxid) {
+        var g = sto_btree_find(&mut db, id);
+        match (g) {
+            StOk(w) => {
+                if (sql_unpack_a(w) == 10) {
+                    print(id);
+                    print(sql_unpack_a(w));
+                    print(sql_unpack_b(w));
+                }
+            }
+            StErr(e2) => { print(900); return 1; }
+        }
+        id = id + 1;
+    }
+    sql_exec(&mut db, &mut sess, "UPDATE kv SET a = 11 WHERE id = 1");
+    oval(&mut db, 1);
+    return 0;
+}

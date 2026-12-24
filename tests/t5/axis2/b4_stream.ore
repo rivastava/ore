@@ -1,0 +1,101 @@
+// b4_stream: genuine chunked streaming over a reference stored frame.
+// ORE owns all carry state (bit buffer, partial takes, match state);
+// chunk splits are adversarial (1-byte, header splits, odd, empty).
+// Plus a concatenated two-member frame (members == 2, bytes concatenated).
+#include "../../../stdlib/store.ore"
+#include "codec.ore"
+#include "filehelp.ore"
+fn feed_win(st: &mut GzDec, fb: &mut ByteBuf, off: int, k: int, out: &mut ByteBuf) -> int {
+    var tmp = bytebuf_new();
+    var i = 0;
+    while (i < k) {
+        bytebuf_push(&mut tmp, bytebuf_get(&*fb, off + i));
+        i = i + 1;
+    }
+    return gz_feed(&mut *st, bytebuf_as_slice(&tmp), k, &mut *out);
+}
+fn cmp_out(out: &mut ByteBuf, raw: &mut ByteBuf) -> int {
+    var n = bytebuf_len(&*raw);
+    if (bytebuf_len(&*out) != n) { return 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (bytebuf_get(&*out, i) != bytebuf_get(&*raw, i)) { bad = 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+// Drive chunk sizes from a plan string: each byte = one chunk length.
+fn drive(frame: str, plan: str, want_members: int) -> int {
+    var fb = bytebuf_new();
+    if (fh_read_all(frame, &mut fb) != 0) { print(930); return 1; }
+    var rb = bytebuf_new();
+    if (fh_read_all("build/t5/b2_raw.bin", &mut rb) != 0) { print(931); return 1; }
+    var flen = bytebuf_len(&fb);
+    var st = gz_dec_new(300000);
+    var out = bytebuf_new();
+    var off = 0;
+    var pi = 0;
+    var pn = len(plan);
+    while (off < flen) {
+        var k = code(plan, pi) - 48;
+        if (k <= 0) { k = 1; }
+        if (off + k > flen) { k = flen - off; }
+        var r = feed_win(&mut st, &mut fb, off, k, &mut out);
+        if (r < 0) { print(932); return 1; }
+        off = off + k;
+        pi = pi + 1;
+        if (pi >= pn) { pi = 0; }
+    }
+    var f = gz_finish(&mut st);
+    if (f != 1) { print(933); return 1; }
+    if (st.members != want_members) { print(934); return 1; }
+    print(cmp_out(&mut out, &mut rb));
+    print(st.members);
+    return 0;
+}
+fn main() -> int {
+    // whole frame one feed (plan byte irrelevant, single pass)
+    drive("build/t5/b2_stored.gz", "9", 1);
+    // fixed frame in 1-byte chunks: sub-byte Huffman carry spans calls
+    drive("build/t5/b2_fixed.gz", "1", 1);
+    // 1-byte chunks
+    drive("build/t5/b2_stored.gz", "1", 1);
+    // header split at 5 + odd splits incl. empty (0 -> coerced 1)
+    drive("build/t5/b2_stored.gz", "57230", 1);
+    // two concatenated members
+    var m1 = bytebuf_new();
+    fh_read_all("build/t5/b2_stored.gz", &mut m1);
+    var m2 = bytebuf_new();
+    fh_read_all("build/t5/b2_fixed.gz", &mut m2);
+    var both = bytebuf_new();
+    var i = 0;
+    while (i < bytebuf_len(&m1)) {
+        bytebuf_push(&mut both, bytebuf_get(&m1, i));
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < bytebuf_len(&m2)) {
+        bytebuf_push(&mut both, bytebuf_get(&m2, j));
+        j = j + 1;
+    }
+    fh_write_all("build/t5/b4_multi.gz", &mut both);
+    var st = gz_dec_new(300000);
+    var out = bytebuf_new();
+    var r = gz_feed(&mut st, bytebuf_as_slice(&both), bytebuf_len(&both), &mut out);
+    if (r != 1) { print(935); return 1; }
+    print(st.members);
+    var rb = bytebuf_new();
+    fh_read_all("build/t5/b2_raw.bin", &mut rb);
+    var n = bytebuf_len(&rb);
+    if (bytebuf_len(&out) != n + n) { print(936); return 1; }
+    var bad = 0;
+    var k = 0;
+    while (k < n) {
+        if (bytebuf_get(&out, k) != bytebuf_get(&rb, k)) { bad = 1; }
+        if (bytebuf_get(&out, n + k) != bytebuf_get(&rb, k)) { bad = 1; }
+        k = k + 1;
+    }
+    print(bad);
+    return 0;
+}

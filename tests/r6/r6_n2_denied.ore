@@ -1,0 +1,31 @@
+// r6_n2_denied — wrong authority fails closed on both environments:
+// a null/model token is rejected in ORE (never reaches the kernel); a
+// live-but-wrong-kind cap (UART) is rejected by the kernel/shim.
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var fake: Cap = cap_create(2, 0x40800000, 0x40a00000);
+    var r = vfs_open("tests/r6/r6_n2_denied.ore", fake);
+    match (r) {
+        Ok(h) => { print(9200); }
+        Err(e) => {
+            match (e) {
+                Denied => { print(421); }
+                _ => { print(9201); }
+            }
+        }
+    }
+    var uart: Cap = cap_root(8);
+    var r2 = vfs_open("tests/r6/r6_n2_denied.ore", uart);
+    match (r2) {
+        Ok(h2) => { print(9202); }
+        Err(e2) => {
+            match (e2) {
+                Denied => { print(422); }
+                _ => { print(9203); }
+            }
+        }
+    }
+    print(423);
+    return 0;
+}

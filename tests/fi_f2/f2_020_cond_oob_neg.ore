@@ -1,0 +1,11 @@
+// FI-REQ-020 negative (gate-coverage): a provable literal OOB inside an
+// if-condition must FAIL at compile time. The bounds checker traverses
+// conditions; this locks that behavior against gate/lowering regressions.
+// (The allocation below opens the s2_shape gate; the point is the OOB is
+// only visible in the condition.)
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    let s: Slice<int> = slice_from_ptr(p, 3);
+    if (s[3] == 0) { return 1; }
+    return 0;
+}

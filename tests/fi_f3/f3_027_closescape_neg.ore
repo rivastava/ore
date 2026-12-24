@@ -1,0 +1,20 @@
+// FI-REQ-027 negative (F-410b genuine defect lock-in): a by-ref
+// loop-local capture escaping in a closure must FAIL at compile time.
+// Storing the closure in an outer binding lets it outlive the lender;
+// calling it after the loop would read a dead slot (printed 10 with
+// RC=0 before the F-410b store check). Also serves as the FI-REQ-026
+// no-outliving-lender negative: a direct borrow of a per-iteration
+// local cannot be stored across iterations through locals at all
+// (`var` cannot hold frame borrows, `let` cannot reassign), so the
+// closure channel closed here is the only escape shape.
+fn main() -> int {
+    var f = fn() -> int captures[] { return 0; };
+    var i = 0;
+    while (i < 1) {
+        var x = 10;
+        f = fn() -> int captures[&x] { return x; };
+        i = i + 1;
+    }
+    print(f());
+    return 0;
+}

@@ -106,6 +106,10 @@ pub struct Function {
     pub vreg_ty: HashMap<VReg, Ty>,
     pub str_pool: Vec<String>, // string constants referenced via LoadConst Str(id)
     pub n_vregs: u32,
+    // S0.2 provenance: function declaration site and per-instruction spans.
+    // Unknown sentinel is Span{0,0} (line 0 never valid) — verifier must render as "<unknown>", never "0:0".
+    pub span: crate::lexer::Span,
+    pub inst_spans: Vec<Vec<crate::lexer::Span>>, // parallel to blocks[bi].insts, unknown if missing
 }
 
 impl Function {
@@ -114,6 +118,13 @@ impl Function {
         self.n_vregs += 1;
         self.vreg_ty.insert(r, ty);
         r
+    }
+    pub fn span_of(&self, bi: usize, ii: usize) -> crate::lexer::Span {
+        self.inst_spans
+            .get(bi)
+            .and_then(|v| v.get(ii))
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -142,6 +153,14 @@ impl PhysReg {
             PhysReg::Fp(n) => format!("d{}", n),
         }
     }
+    pub fn fp_name(&self, is_f32: bool) -> String {
+        match self {
+            PhysReg::Gp(n) => format!("x{}", n),
+            PhysReg::Fp(n) => {
+                if is_f32 { format!("s{}", n) } else { format!("d{}", n) }
+            }
+        }
+    }
     pub fn is_callee_saved(&self) -> bool {
         match self {
             PhysReg::Gp(n) => (19..=28).contains(n),
@@ -150,10 +169,29 @@ impl PhysReg {
     }
 }
 
+// ORACLE MIRROR: pool facts are owned by ore/stdlib/target_aarch64.ore
+// (target_gp/fp_caller/callee bounds). This Rust copy is oracle-only and
+// cannot decide production truth; it must match the target file.
 pub const GP_CALLEE: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 pub const GP_CALLER: [u8; 7] = [9, 10, 11, 12, 13, 14, 15];
 pub const FP_CALLEE: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 pub const FP_CALLER: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+// Canonical location helpers (S1.4) — compact int codec
+// Dead = -100, Gp -17..-1 (enc 0..16), Fp -33..-18 (enc 17..32), Slot >=0
+// ORACLE MIRROR: codec bounds owned by ore/stdlib/target_aarch64.ore.
+pub fn loc_dead() -> i32 { -100 }
+pub fn loc_slot(off: i32, space: i32) -> i32 { if space != 0 { -101 } else { off } }
+pub fn loc_spill(off: i32) -> i32 { off }
+pub fn loc_gpreg(enc: i32) -> i32 { -(enc + 1) }
+pub fn loc_fpreg(enc: i32) -> i32 { -(enc + 1) }
+pub fn loc_kind(v: i32) -> i32 {
+    if v == -100 { 0 } else if v == -101 { -1 } else if v >= 0 { 1 } else if v >= -17 { 2 } else if v >= -33 { 3 } else { -1 }
+}
+pub fn loc_index(v: i32) -> i32 { if v == -100 { 0 } else if v >= 0 { v } else { -v - 1 } }
+pub fn loc_valid(v: i32, nspills: i32) -> bool {
+    if v == -100 { true } else if v == -101 { false } else if v >= 0 { if nspills == 0 { true } else { v < nspills } } else { v >= -33 && v <= -1 }
+}
 
 pub fn inst_def_vreg(i: &Inst) -> Option<VReg> {
     match i {

@@ -1,0 +1,40 @@
+// UART: 1 (Ok arm), 7 (Err payload), 7 (scen marker), 4 allocs, 4 frees.
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+enum R2 {
+    Ok(v: Own),
+    Err(e: int),
+}
+fn get(x: int) -> R2 {
+    if (x < 0) { return Err(7); }
+    return Ok(mk());
+}
+fn outer(x: int) -> R2 {
+    var v = get(x)?;
+    return Ok(v);
+}
+fn scen() -> int {
+    var g = outer(4);
+    match (g) {
+        Ok(v) => { print(1); }
+        Err(e) => { print(e); }
+    }
+    var b = outer(-1);
+    match (b) {
+        Ok(v) => { print(2); }
+        Err(e) => { print(e); }
+    }
+    return 7;
+}fn main() -> int {
+    print(scen());
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

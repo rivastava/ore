@@ -1,0 +1,15 @@
+fn work(k: int, n: int) -> int {
+    var i = 0;
+    var s = 0;
+    while (i < n) {
+        var t = k * 7;
+        s = s + t + i;
+        i = i + 1;
+    }
+    return s;
+}
+fn main() -> int {
+    print(work(7, 67));
+    print(work(8, 34));
+    return 0;
+}

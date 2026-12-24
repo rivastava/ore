@@ -1,0 +1,42 @@
+// rt_equiv.ore — M11.3 runtime-equivalence corpus.
+//
+// Uses ONLY ORE builtins/operators plus a strcmp extern (satisfied by
+// libSystem on the host, and by stdlib/rt.ore / tests/ore_rt.s freestanding),
+// so the SAME source must produce identical output three ways:
+//   (a) hosted libSystem (--run)
+//   (b) the ORE-native task runtime (stdlib/rt.ore) as a kernel task
+//   (c) the superseded asm runtime (tests/ore_rt.s) as an oracle
+// The gate (tools/boot_runtime_ore.sh) boots (b) and (c) under the kernel
+// and asserts byte-equality with (a).
+extern fn strcmp(a: str, b: str) -> int;
+
+fn main() -> int {
+    // integer/decimal formatting edges (incl. the minimum representable
+    // integer, whose naive negation overflows — the runtime must not)
+    print(0);
+    print(1);
+    print(-1);
+    print(-42);
+    print(9223372036854775807);
+    print(-9223372036854775807 - 1);
+    print(7 % 2);
+    print(-7 % 2);
+    // string printing + length
+    print("ore-rt");
+    var s = "runtime";
+    print(len(s));
+    // string comparison via _strcmp
+    if (strcmp(s, "runtime") == 0) {
+        print(11);
+    }
+    if (strcmp(s, "run") != 0) {
+        print(12);
+    }
+    // cat / slice exercise the per-program _ore_cat/_ore_slice helpers, which
+    // allocate through the runtime's _malloc
+    var c = cat(cat("a", "b"), "c");
+    print(c);
+    print(cat(c, cat("d", "e")));
+    print(len(slice("012345", 2, 4)));
+    return 0;
+}

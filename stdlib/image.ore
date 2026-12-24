@@ -1,0 +1,436 @@
+// image.ore — the ORE-owned image construction layer (M10.5B).
+//
+// Constructs the boot image from the machine plan and the assembled
+// components. This is the IMAGE layer: it consumes the machine plan emitted
+// by machine.ore (it never re-derives machine policy) and emits a fully
+// lowered construction stream that a mechanical writer executes:
+//
+//     IMAGEPLAN v1
+//     IMAGE <name> <total-size>
+//     COPY <artifact-id> <src-off> <len> <dst-off>
+//     ZERO <dst-off> <len>
+//     BYTES <dst-off> <hex-lowercased-literal-bytes>
+//     END
+//
+// All offsets, sizes, and scalar values are decided HERE and lowered to
+// literal bytes. The writer understands only IMAGE/COPY/ZERO/BYTES/END and
+// verifies bounds/overlap/sizes mechanically. It does not know what a
+// kernel, page table, task, ramdisk, or patch slot is.
+//
+// Modes:
+//   image.ore kern  <plan.txt> <kern.syms> <corelen> <ptlen>
+//       -> IMAGEPLAN for kern.bin: core + pt embed + geometry slots
+//   image.ore task  <plan.txt> <task.syms> <corelen>
+//       -> IMAGEPLAN for task.bin: task core + task bindings
+//   image.ore final <plan.txt> <kern.syms> <task.syms> <kernlen> <tasklen> <blobsize>
+//       -> IMAGEPLAN for final.bin: kern + pad + [tasklen:8] + task + wiring
+//
+// Artifacts are referenced by id; the writer maps id -> file. Sizes are
+// mechanical file facts supplied by the caller; all placement decisions are
+// ORE's.
+//
+// Determinism: same plan + syms + sizes -> identical construction stream.
+
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+#include "array.ore"
+#include "textio.ore"
+#include "symtab.ore"
+extern fn strcmp(a: str, b: str) -> int;
+extern fn write_bytes(s: str, n: int) -> int;
+
+struct Pair {
+    a: int,
+    b: int,
+}
+
+fn is_space(c: int) -> bool { return c == 32 || c == 9 || c == 13 || c == 10; }
+fn is_digit(c: int) -> bool { return c >= 48 && c <= 57; }
+fn is_hexd(c: int) -> bool {
+    if (c >= 48 && c <= 57) { return true; }
+    if (c >= 97 && c <= 102) { return true; }
+    if (c >= 65 && c <= 70) { return true; }
+    return false;
+}
+
+fn trim_span(s: str, a: int, b: int) -> Pair {
+    while (a < b) {
+        if (is_space(code(s, a)) == false) { break; }
+        a = a + 1;
+    }
+    while (b > a) {
+        if (is_space(code(s, b - 1)) == false) { break; }
+        b = b - 1;
+    }
+    return Pair(a, b);
+}
+
+fn hexval(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0;
+}
+
+fn hexdig(d: int) -> str {
+    if (d < 10) { return slice("0123456789", d, d + 1); }
+    return slice("abcdef", d - 10, d - 10 + 1);
+}
+
+// parse a decimal or 0x-hex integer in s[a,b). checked_read(ok, 1, 0)=0 on failure.
+fn parse_int(s: str, a: int, b: int, ok: ptr) -> int {
+    var t = trim_span(s, a, b);
+    var v = 0;
+    var neg = 0;
+    var hex = 0;
+    var i = t.a;
+    if (t.b - t.a >= 1 && code(s, t.a) == 45) {
+        neg = 1;
+        i = t.a + 1;
+        if (i >= t.b) { checked_write(ok, 1, 0, 0); return 0; }
+    }
+    if (t.b - i >= 2) {
+        if (code(s, i) == 48 && (code(s, i + 1) == 120 || code(s, i + 1) == 88)) {
+            hex = 1;
+            i = i + 2;
+        }
+    }
+    while (i < t.b) {
+        var c = code(s, i);
+        if (hex == 1) {
+            if (is_hexd(c) == false) { checked_write(ok, 1, 0, 0); return 0; }
+            v = v * 16 + hexval(c);
+        } else {
+            if (is_digit(c) == false) { checked_write(ok, 1, 0, 0); return 0; }
+            v = v * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    if (neg == 1) { v = 0 - v; }
+    checked_write(ok, 1, 0, 1);
+    return v;
+}
+
+// get an int value for `key` from a key=value text (dump or plan lines).
+// Returns 0 and checked_read(ok, 1, 0)=0 if absent.
+fn get_key(src: str, key: str, ok: ptr) -> int {
+    var n = len(src);
+    var i = 0;
+    var kl = len(key);
+    while (i < n) {
+        var e = i;
+        while (e < n) {
+            if (code(src, e) == 10) { break; }
+            e = e + 1;
+        }
+        var c = i;
+        while (c < e) {
+            if (code(src, c) == 35) { break; }
+            c = c + 1;
+        }
+        var t = trim_span(src, i, c);
+        var eq = -1;
+        var j = t.a;
+        while (j < t.b) {
+            if (code(src, j) == 61) { eq = j; j = t.b; }
+            j = j + 1;
+        }
+        if (eq > t.a) {
+            var lk = trim_span(src, t.a, eq);
+            if (lk.b - lk.a == kl) {
+                var same = 1;
+                var k = 0;
+                while (k < kl) {
+                    if (code(src, lk.a + k) != code(key, k)) { same = 0; k = kl; }
+                    k = k + 1;
+                }
+                if (same == 1) {
+                    var rv = trim_span(src, eq + 1, t.b);
+                    return parse_int(src, rv.a, rv.b, ok);
+                }
+            }
+        }
+        i = e + 1;
+    }
+    checked_write(ok, 1, 0, 0);
+    return 0;
+}
+
+// find `symbol NAME = 0xADDR` in a symbol table text; returns the address.
+// Single owner is stdlib/symtab.ore (shared with machine.ore); this wrapper
+// preserves image.ore's call sites byte-for-byte.
+fn get_sym(syms: str, name: str) -> int {
+    return symtab_get(syms, name);
+}
+
+// 2-hex-digit lowercase for a byte
+fn b2h(v: int) -> str {
+    var b = v & 0xFF;
+    return cat(hexdig(b / 16), hexdig(b % 16));
+}
+
+// lower an int to 8 little-endian bytes (hex string)
+fn le8(v: int) -> str {
+    var s = "";
+    var b = 0;
+    while (b < 8) {
+        s = cat(s, b2h((v >> (b * 8)) & 0xFF));
+        b = b + 1;
+    }
+    return s;
+}
+
+fn emit_bytes(off: int, hex: str) {
+    print(cat("BYTES ", cat(itoa(off), cat(" ", hex))));
+}
+
+// emit the byte range of `id` (the caller supplies its size).
+fn emit_copy(id: str, srcoff: int, len: int, dstoff: int) {
+    print(cat("COPY ", cat(id, cat(" ", cat(itoa(srcoff), cat(" ", cat(itoa(len), cat(" ", itoa(dstoff)))))))));
+}
+
+fn emit_zero(dstoff: int, len: int) {
+    print(cat("ZERO ", cat(itoa(dstoff), cat(" ", itoa(len)))));
+}
+
+fn emit_image(name: str, size: int) {
+    print(cat("IMAGE ", cat(name, cat(" ", itoa(size)))));
+}
+
+fn emit_header() {
+    print("IMAGEPLAN v1");
+}
+
+fn die(msg: str) -> int {
+    write_bytes(cat("image: ", cat(msg, "\n")), 7 + len(msg) + 1);
+    return 1;
+}
+
+fn main() -> int {
+    if (ore_argc() < 3) {
+        write_bytes("usage: image.ore kern|task|final ...\n", 38);
+        return 1;
+    }
+    var mode = ore_arg(1);
+    if (strcmp(mode, "kern") == 0) {
+        if (ore_argc() < 6) { return die("kern <plan.txt> <kern.syms> <corelen> <ptlen>"); }
+        var plan = vfs_read_text_or_die(ore_arg(2), cap_root(2), "image: cannot read plan");
+        var syms = vfs_read_text_or_die(ore_arg(3), cap_root(2), "image: cannot read syms");
+        var ok = new Arr(1);
+        var corelen = parse_int(ore_arg(4), 0, len(ore_arg(4)), ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("bad corelen"); }
+        var ptlen = parse_int(ore_arg(5), 0, len(ore_arg(5)), ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("bad ptlen"); }
+        var kb = get_key(plan, "plan.loader.kernel_base", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.loader.kernel_base missing"); }
+        var embed = get_key(plan, "plan.pt.embed_offset", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.pt.embed_offset missing"); }
+        var kmax = get_key(plan, "plan.loader.kernel_max", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.loader.kernel_max missing"); }
+        var total = embed + ptlen;
+        // The image must fit in the loader's copy bound; exact fit is fine
+        // (consistent with validate_machine's ptb+ptsz > kb+kmax rejection).
+        if (total > kmax) { return die("kernel image exceeds kernel_max"); }
+        emit_header();
+        emit_image("kern.bin", total);
+        emit_copy("artifact.core", 0, corelen, 0);
+        emit_zero(corelen, embed - corelen);
+        emit_copy("artifact.pt", 0, ptlen, embed);
+        // geometry slots (values from the ORE plan, offsets from kern.syms)
+        emit_bytes(get_sym(syms, "_ld_kernel_base") - kb, le8(get_key(plan, "plan.loader.kernel_base", ok)));
+        emit_bytes(get_sym(syms, "_ld_kernel_max") - kb, le8(get_key(plan, "plan.loader.kernel_max", ok)));
+        emit_bytes(get_sym(syms, "_ld_task_src") - kb, le8(get_key(plan, "plan.loader.task_src", ok)));
+        emit_bytes(get_sym(syms, "_ld_task_base") - kb, le8(get_key(plan, "plan.loader.task_base", ok)));
+        emit_bytes(get_sym(syms, "_task_stack_top") - kb, le8(get_key(plan, "plan.memory.stack_top", ok)));
+        emit_bytes(get_sym(syms, "_task_stack_floor") - kb, le8(get_key(plan, "plan.memory.stack_floor", ok)));
+        // task0/task1 demo-task user stacks: dedicated EL0 RW stack pages
+// (plan memory_tstack0/tstack1), floor = stack page base, top = one page
+// above it. The stacks NEVER alias the tasks' private RW pages (priv0/priv1):
+// the old binding put the task_b stack on the priv1 page (0x40035000), a
+// machine-layout violation one page claimed by two owners. The per-task L3
+// tables map the same tstack pages EL0 RW, so a stack-page move in the
+// description moves the mapping and the TCB init together.
+emit_bytes(get_sym(syms, "_task_stack_floor0") - kb, le8(get_key(plan, "plan.memory.tstack0", ok)));
+        emit_bytes(get_sym(syms, "_task_stack_top0") - kb, le8(get_key(plan, "plan.memory.tstack0", ok) + 0x1000));
+        emit_bytes(get_sym(syms, "_task_stack_floor1") - kb, le8(get_key(plan, "plan.memory.tstack1", ok)));
+        emit_bytes(get_sym(syms, "_task_stack_top1") - kb, le8(get_key(plan, "plan.memory.tstack1", ok) + 0x1000));
+        emit_bytes(get_sym(syms, "_early_stack") - kb, le8(get_key(plan, "plan.memory.early_stack", ok)));
+        emit_bytes(get_sym(syms, "_kstack0") - kb, le8(get_key(plan, "plan.memory.kstack0", ok)));
+        emit_bytes(get_sym(syms, "_kstack1") - kb, le8(get_key(plan, "plan.memory.kstack1", ok)));
+        emit_bytes(get_sym(syms, "_kstack2") - kb, le8(get_key(plan, "plan.memory.kstack2", ok)));
+        emit_bytes(get_sym(syms, "_heap_end") - kb, le8(get_key(plan, "plan.memory.heap_end", ok)));
+        emit_bytes(get_sym(syms, "_ram_top") - kb, le8(get_key(plan, "plan.memory.ram_top", ok)));
+        emit_bytes(get_sym(syms, "_uart_base") - kb, le8(get_key(plan, "plan.device.uart_base", ok)));
+        emit_bytes(get_sym(syms, "_gic_dist_base") - kb, le8(get_key(plan, "plan.device.gic_dist", ok)));
+        emit_bytes(get_sym(syms, "_gic_cpu_base") - kb, le8(get_key(plan, "plan.device.gic_cpu", ok)));
+        emit_bytes(get_sym(syms, "_kalloc_start") - kb, le8(get_key(plan, "plan.kernel.allocator_base", ok)));
+        emit_bytes(get_sym(syms, "_kalloc_end") - kb, le8(get_key(plan, "plan.kernel.allocator_end", ok)));
+        // T1 machine-truth bindings: pool bounds and the task-image
+        // authority root travel from the ORE plan into kernel slots; the
+        // kernel compares against these slots, never literals.
+        emit_bytes(get_sym(syms, "_dyn_pool_base") - kb, le8(get_key(plan, "plan.memory.dyn_pool_base", ok)));
+        emit_bytes(get_sym(syms, "_dyn_pool_end") - kb, le8(get_key(plan, "plan.memory.dyn_pool_end", ok)));
+        emit_bytes(get_sym(syms, "_task_img_base") - kb, le8(get_key(plan, "plan.memory.task_img_base", ok)));
+        emit_bytes(get_sym(syms, "_task_img_end") - kb, le8(get_key(plan, "plan.memory.task_img_end", ok)));
+        emit_bytes(get_sym(syms, "_pt_ttbr0") - kb, le8(get_key(plan, "plan.pt.l0_0", ok)));
+        emit_bytes(get_sym(syms, "_pt_l0_0") - kb, le8(get_key(plan, "plan.pt.l0_0", ok)));
+        emit_bytes(get_sym(syms, "_pt_l0_1") - kb, le8(get_key(plan, "plan.pt.l0_1", ok)));
+        emit_bytes(get_sym(syms, "_pt_l0_2") - kb, le8(get_key(plan, "plan.pt.l0_2", ok)));
+        emit_bytes(get_sym(syms, "_pt_mair") - kb, le8(get_key(plan, "plan.pt.mair", ok)));
+        emit_bytes(get_sym(syms, "_pt_tcr") - kb, le8(get_key(plan, "plan.pt.tcr", ok)));
+        emit_bytes(get_sym(syms, "_pt_sctlr") - kb, le8(get_key(plan, "plan.pt.sctlr", ok)));
+        // authority principal binding for each TCB
+        emit_bytes(get_sym(syms, "_tcb_principal0") - kb, le8(get_key(plan, "plan.authority.tcb0", ok)));
+        emit_bytes(get_sym(syms, "_tcb_principal1") - kb, le8(get_key(plan, "plan.authority.tcb1", ok)));
+        emit_bytes(get_sym(syms, "_tcb_principal2") - kb, le8(get_key(plan, "plan.authority.tcb2", ok)));
+        emit_bytes(get_sym(syms, "_authority_next_id") - kb, le8(get_key(plan, "plan.authority.next_id", ok)));
+        emit_bytes(get_sym(syms, "_authority_count") - kb, le8(get_key(plan, "plan.authority.count", ok)));
+        emit_bytes(get_sym(syms, "_authority_expected_hash") - kb, le8(get_key(plan, "plan.authority.ore_hash", ok)));
+        // M13.3B: authority table entries (64 entries, 9 quads each)
+        var atab = get_sym(syms, "_authority_tab");
+        if (atab >= 0) {
+            var ai = 0;
+            while (ai < 64) {
+                var base_key = cat("plan.authority.tab.", itoa(ai));
+                var live_key = cat(base_key, ".live");
+                var live = get_key(plan, live_key, ok);
+                if (checked_read(ok, 1, 0) == 1) {
+                    var off = atab - kb + ai * 72;
+                    emit_bytes(off + 0, le8(live));
+                    var id_key = cat(base_key, ".id");
+                    var idv = get_key(plan, id_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 8, le8(idv)); }
+                    var kind_key = cat(base_key, ".kind");
+                    var kv = get_key(plan, kind_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 16, le8(kv)); }
+                    var base_key2 = cat(base_key, ".base");
+                    var bv = get_key(plan, base_key2, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 24, le8(bv)); }
+                    var end_key = cat(base_key, ".end");
+                    var ev = get_key(plan, end_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 32, le8(ev)); }
+                    var rights_key = cat(base_key, ".rights");
+                    var rv = get_key(plan, rights_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 40, le8(rv)); }
+                    var holder_key = cat(base_key, ".holder");
+                    var hv = get_key(plan, holder_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 48, le8(hv)); }
+                    var parent_key = cat(base_key, ".parent");
+                    var pv = get_key(plan, parent_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 56, le8(pv)); }
+                    var del_key = cat(base_key, ".can_delegate");
+                    var dv = get_key(plan, del_key, ok);
+                    if (checked_read(ok, 1, 0) == 1) { emit_bytes(off + 64, le8(dv)); }
+                }
+                ai = ai + 1;
+            }
+        }
+        print("END");
+        return 0;
+    }
+    if (strcmp(mode, "task") == 0) {
+        if (ore_argc() < 5) { return die("task <plan.txt> <task.syms> <corelen>"); }
+        var plan = vfs_read_text_or_die(ore_arg(2), cap_root(2), "image: cannot read plan");
+        var syms = vfs_read_text_or_die(ore_arg(3), cap_root(2), "image: cannot read syms");
+        var ok = new Arr(1);
+        var corelen = parse_int(ore_arg(4), 0, len(ore_arg(4)), ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("bad corelen"); }
+        var tb = get_key(plan, "plan.loader.task_base", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.loader.task_base missing"); }
+        emit_header();
+        emit_image("task.bin", corelen);
+        emit_copy("artifact.taskcore", 0, corelen, 0);
+        emit_bytes(get_sym(syms, "_uart_base") - tb, le8(get_key(plan, "plan.device.uart_base", ok)));
+        emit_bytes(get_sym(syms, "_heap_cursor") - tb, le8(get_key(plan, "plan.task.heap_base", ok)));
+        emit_bytes(get_sym(syms, "_heap_end") - tb, le8(get_key(plan, "plan.task.heap_end", ok)));
+        print("END");
+        return 0;
+    }
+    if (strcmp(mode, "final") == 0) {
+        if (ore_argc() < 8) { return die("final <plan.txt> <kern.syms> <task.syms> <kernlen> <tasklen> <blobsize>"); }
+        var plan = vfs_read_text_or_die(ore_arg(2), cap_root(2), "image: cannot read plan");
+        var ksyms = vfs_read_text_or_die(ore_arg(3), cap_root(2), "image: cannot read ksyms");
+        var tsyms = vfs_read_text_or_die(ore_arg(4), cap_root(2), "image: cannot read tsyms");
+        var ok = new Arr(1);
+        var kernlen = parse_int(ore_arg(5), 0, len(ore_arg(5)), ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("bad kernlen"); }
+        var tasklen = parse_int(ore_arg(6), 0, len(ore_arg(6)), ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("bad tasklen"); }
+        var blobsize = parse_int(ore_arg(7), 0, len(ore_arg(7)), ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("bad blobsize"); }
+        var kb = get_key(plan, "plan.loader.kernel_base", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.loader.kernel_base missing"); }
+        var tb = get_key(plan, "plan.loader.task_base", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.loader.task_base missing"); }
+        var task_src = get_key(plan, "plan.loader.task_src", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.loader.task_src missing"); }
+        var task_entry = get_sym(tsyms, "_ore_task");
+        if (task_entry < 0) { task_entry = get_sym(tsyms, "__ore_task"); }
+        var argv_ptr = get_sym(tsyms, "_task_argv");
+        var rd_base = get_sym(tsyms, "_sources");
+        // the kernel-side ramdisk is bound by the image layer, never
+        // by an assembler-time last-wins redefinition. When the kernel image
+        // carries its own `_ramdisk` label, _rd_base/_rd_size (single-defined
+        // 0 in kernel.s) are patched BY SYMBOL to the label + blob size.
+        var krd = get_sym(ksyms, "_ramdisk");
+        var rd_bind = -1;
+        if (krd >= 0) { rd_bind = krd; }
+        if (task_entry < 0) { return die("task entry symbol _ore_task missing"); }
+        var argc = get_key(plan, "plan.task.argc", ok);
+        var task_ab = get_key(plan, "plan.task.ab", ok);   // 0 = silence demo chatter
+        // ---- task-image validation against declared regions ----
+        // Entry must lie inside the assembled task image; the image must fit
+        // below the declared stack floor (its block must not collide with the
+        // stack region). Same predicates the shell used to enforce; decided
+        // here, where the layout lives, before any IMAGEPLAN line is emitted.
+        // The _sources requirement is conditional: compiler tasks always
+        // carry it (and the old build_machine path required it), while
+        // hand-written demo tasks without a ramdisk legitimately lack it
+        // (old final-mode behavior tolerated that; keep tolerating it).
+        // A nonzero blob with nowhere to bind is a loud error either way.
+        var sf = get_key(plan, "plan.memory.stack_floor", ok);
+        if (checked_read(ok, 1, 0) == 0) { return die("plan.memory.stack_floor missing"); }
+        var tend = tb + tasklen;
+        if (task_entry < tb) { return die("task entry below task base"); }
+        if (task_entry >= tend) { return die("task entry outside task image"); }
+        if (tend > sf) { return die("task image exceeds task block"); }
+        var tsrc = rd_base;
+        if (krd < 0) {
+            if (blobsize != 0) {
+                if (tsrc < 0) { return die("ramdisk blob without _sources"); }
+                if (tsrc < tb) { return die("ramdisk blob outside task image"); }
+                if (tsrc + blobsize > tend) { return die("ramdisk blob outside task image"); }
+            }
+        }
+        var total = task_src + 8 + tasklen;
+        emit_header();
+        emit_image("final.bin", total);
+        emit_copy("image.kern.bin", 0, kernlen, 0);
+        emit_zero(kernlen, task_src - kernlen);
+        // task-size prefix at task_src
+        emit_bytes(task_src, le8(tasklen));
+        emit_copy("artifact.task.bin", 0, tasklen, task_src + 8);
+        // task wiring slots into the kernel image. _task_argv/_sources are
+        // wired only when the task image actually carries them (the compiler
+        // task does; demo tasks assembled straight from handwritten sources
+        // do not — those boots keep their own argv/ramdisk layout).
+        emit_bytes(get_sym(ksyms, "_task_entry") - kb, le8(task_entry));
+        emit_bytes(get_sym(ksyms, "_task_argc") - kb, le8(argc));
+        if (argv_ptr >= 0) {
+            emit_bytes(get_sym(ksyms, "_task_argv_ptr") - kb, le8(argv_ptr));
+        }
+        emit_bytes(get_sym(ksyms, "_task_ab") - kb, le8(task_ab));
+        // bind the ramdisk slots explicitly. Kernel-side ramdisk
+        // (_ramdisk in the kernel image) wins when present; otherwise the
+        // task-side _sources blob when the task carries one.
+        var rb = rd_base;
+        if (krd >= 0) { rb = krd; }
+        if (rb >= 0) {
+            emit_bytes(get_sym(ksyms, "_rd_base") - kb, le8(rb));
+            emit_bytes(get_sym(ksyms, "_rd_size") - kb, le8(blobsize));
+        }
+        print("END");
+        return 0;
+    }
+    return die("unknown mode");
+}

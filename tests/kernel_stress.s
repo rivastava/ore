@@ -71,8 +71,14 @@ stress_loop:
     // x8 is the syscall-number register (clobbered by the svc BY ABI) — reload
     // its marker after the svc, then busy-wait to get timer-preempted, then
     // check every register survived the PREEMPTION.
+    // x0 is the svc return register (putchar returns 0 or -1 after M13.5
+    // has_uart check); reload its marker after the svc so the register-preservation
+    // check (which verifies x0 survived preemption) is not confused by the
+    // syscall's architected return value.
     movz x8, #1
     svc  #0
+    movz x0, #0xf000
+    movk x0, #0x0001, lsl #16
     movz x8, #0xf008
     movk x8, #0x0001, lsl #16
     // busy loop long enough for the timer IRQ to preempt (x22 = scratch)
@@ -80,8 +86,8 @@ stress_loop:
 busy:
     sub  x22, x22, #1
     cbnz x22, busy
-    // verify every register (x0..x18, x20..x28, x29, x30
-x19 = counter)
+    // verify every register (x0..x18, x20..x28, x29, x30;
+    // x19 = counter)
     movz x22, #0xf000
     movk x22, #0x0001, lsl #16
     cmp  x0, x22
@@ -202,26 +208,36 @@ x19 = counter)
     cmp  x19, #1000
     b.lt stress_loop
 done:
-    mov  x0, #83              // 'S'
-    bl   _putchar
-    mov  x0, #84              // 'T'
-    bl   _putchar
-    mov  x0, #82              // 'R'
-    bl   _putchar
-    mov  x0, #69              // 'E'
-    bl   _putchar
-    mov  x0, #83              // 'S'
-    bl   _putchar
-    mov  x0, #83              // 'S'
-    bl   _putchar
-    mov  x0, #45              // '-'
-    bl   _putchar
-    mov  x0, #79              // 'O'
-    bl   _putchar
-    mov  x0, #75              // 'K'
-    bl   _putchar
-    mov  x0, #10              // '\n'
-    bl   _putchar
+    mov  x0, #83
+    mov  x8, #1
+    svc  #0
+    mov  x0, #84
+    mov  x8, #1
+    svc  #0
+    mov  x0, #82
+    mov  x8, #1
+    svc  #0
+    mov  x0, #69
+    mov  x8, #1
+    svc  #0
+    mov  x0, #83
+    mov  x8, #1
+    svc  #0
+    mov  x0, #83
+    mov  x8, #1
+    svc  #0
+    mov  x0, #45
+    mov  x8, #1
+    svc  #0
+    mov  x0, #79
+    mov  x8, #1
+    svc  #0
+    mov  x0, #75
+    mov  x8, #1
+    svc  #0
+    mov  x0, #10
+    mov  x8, #1
+    svc  #0
 halt:
     b    halt
 bad0:

@@ -1,0 +1,6 @@
+// return-local-ref: returning &local where local is stack slot should be rejected (escape)
+fn bad() -> &int {
+    var x = 0;
+    return &x;
+}
+fn main() -> int { return 0; }

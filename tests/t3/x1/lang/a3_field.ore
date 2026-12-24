@@ -1,0 +1,9 @@
+// T3 X1 A-layer: atomic storage as a struct field.
+struct Cell { v: Atomic<int> }
+fn main() -> int {
+    var c = Cell(atomic_new(0));
+    let ok = atomic_compare_exchange(c.v, 0, 4, AcqRel, Acquire);
+    let v = atomic_load(c.v, Acquire);
+    print(ok); print(v);
+    return 0;
+}

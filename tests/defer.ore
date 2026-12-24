@@ -1,0 +1,16 @@
+// defer.ore — S3-F defer LIFO before IRet via ICleanup
+fn close(fd: int) {
+    print(fd);
+}
+fn withDefer() -> int {
+    var fd = 42;
+    defer { close(fd); }
+    print(1);
+    return 0;
+    // defer should emit close(42) before IRet, LIFO
+}
+fn main() -> int {
+    var r = withDefer();
+    print(2);
+    return r;
+}

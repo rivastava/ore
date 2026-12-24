@@ -1,0 +1,73 @@
+// X3 N16: two-task lock cycle is adjudicated Deadlock (general wait-for,
+// not timeout). A holds L1 waits L2; B holds L2 waits L1.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var l1 = lock_new();
+            var l2 = lock_new();
+            var s1 = -1;
+            var s2 = -1;
+            match (l1) {
+                SyncOk(x) => { s1 = lock_slot(&x); }
+                SyncErr(e) => { return 1; }
+            }
+            match (l2) {
+                SyncOk(x) => { s2 = lock_slot(&x); }
+                SyncErr(e) => { return 1; }
+            }
+            var ra = task_spawn<StA>(sid, StA(1));
+            var rb = task_spawn<StA>(sid, StA(2));
+            var ida = 0;
+            var idb = 0;
+            match (ra) {
+                SyncOk(t) => { ida = t.id; }
+                SyncErr(e) => { return 1; }
+            }
+            match (rb) {
+                SyncOk(t) => { idb = t.id; }
+                SyncErr(e) => { return 1; }
+            }
+            print(showi(sched_poll(sid, ida)));
+            print(showi(sched_poll(sid, idb)));
+            var la = Lock(s1, SyncSeal(atomic_new(0)));
+            var lb = Lock(s2, SyncSeal(atomic_new(0)));
+            var ga = lock_try_acquire(&la, RuntimeTaskId(ida));
+            match (ga) {
+                SyncOk(g) => { print(300); }
+                SyncErr(e) => { print(900); return 1; }
+            }
+            var gb = lock_try_acquire(&lb, RuntimeTaskId(idb));
+            match (gb) {
+                SyncOk(g) => { print(301); }
+                SyncErr(e) => { print(901); return 1; }
+            }
+            var ta = lock_try_acquire(&lb, RuntimeTaskId(ida));
+            match (ta) {
+                SyncOk(gx) => { print(902); return 1; }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+            print(showi(task_note_yield(ida, 1, s2)));
+            var tb = lock_try_acquire(&la, RuntimeTaskId(idb));
+            match (tb) {
+                SyncOk(gx) => { print(903); return 1; }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+            print(showi(task_note_yield(idb, 1, s1)));
+            print(showi(sched_check(sid)));
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

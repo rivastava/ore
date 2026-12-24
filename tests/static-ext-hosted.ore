@@ -1,0 +1,18 @@
+// static-ext-hosted.ore — M11.1.5 extern-static HOSTED linkage proof.
+//
+// `extern static x : int;` declares a slot defined ELSEWHERE; the compiler
+// emits no definition (the backend adds the `_` symbol prefix itself, so the
+// linked `_x` quad is the target). This program reads and writes it through
+// the typed extern-static path. The gate (tools/extern_static_hosted.sh)
+// links this against an external `.quad` definition in __DATA,__data and
+// proves the typed read observes the linked value; a second build WITHOUT
+// the external definition must fail hard (unresolved extern static) — never
+// silently becomes zero.
+extern static x : int;
+
+fn main() -> int {
+    print(x);
+    x = x + 1;
+    print(x);
+    return 0;
+}

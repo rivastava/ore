@@ -1,0 +1,10 @@
+// pass-to-fn: shared borrow passed to function, still frozen but allowed
+fn foo(x: &int) -> int {
+    return *x;
+}
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    let a = foo(r);
+    return 0;
+}

@@ -1,0 +1,46 @@
+// p1_store_pressure: durable engine as resource pressure. 40 ordered
+// inserts across 10 transactions (splits expected: page_count grows),
+// full read-back, upsert, integrity, reopen re-verify. Growth and work
+// are engine-observable (page_count), no host census needed.
+#include "../axis1/sql.ore"
+fn main() -> int {
+    var db = sto_db_file("build/t5/p1_press.db", "build/t5/p1_press.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    var ops = 0;
+    var k = 1;
+    while (k <= 40) {
+        print(sql_exec(&mut db, &mut sess, "BEGIN"));
+        var j = 0;
+        while (j < 4) {
+            var ins = sql_do_insert(&mut db, &mut sess, k, k * 10, k);
+            if (ins != 0) { print(900); return 1; }
+            ops = ops + 1;
+            k = k + 1;
+            j = j + 1;
+        }
+        print(sql_exec(&mut db, &mut sess, "COMMIT"));
+    }
+    print(ops);
+    print(db.page_count);
+    var bad = 0;
+    var q = 1;
+    while (q <= 40) {
+        var f = sto_btree_find(&mut db, q);
+        match (f) {
+            StOk(v) => {
+                if (v != sql_pack(q * 10, q)) { bad = 1; }
+            }
+            StErr(e) => { bad = 1; }
+        }
+        q = q + 1;
+    }
+    print(bad);
+    print(sql_exec(&mut db, &mut sess, "INTEGRITY"));
+    var db2 = sto_db_file("build/t5/p1_press.db", "build/t5/p1_press.wal");
+    var sess2 = sql_sess_new();
+    print(sql_open(&mut db2, &mut sess2));
+    print(sess2.maxid);
+    print(sql_exec(&mut db2, &mut sess2, "INTEGRITY"));
+    return 0;
+}

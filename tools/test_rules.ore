@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "metrics_rules.ore"
+// Actual child status and diagnostic bytes determine the result. A compile
+// failure or arbitrary nonzero exit cannot count as a checked bounds trap.
+fn tr_san(kind:str,rcs:str,actual:str,expected:str)->int {
+    var rc=mt_dec(rcs);
+    if(dev_equal(kind,"clean")==1){if(rc!=0 || dev_equal(actual,expected)==0){return 1;}return 0;}
+    if(dev_equal(kind,"checked-trap")==1){
+        if(rc!=134){return 1;}if(dev_equal(actual,"index out of range\n")==1 || dev_equal(actual,"slice out of range\n")==1){return 0;}return 1;
+    }return 2;
+}
+fn tr_contain(s:str,part:str)->int {var p=0;var k=len(part);while(p+k<=len(s)){if(mt_line_is(s,p,p+k,part)==1){return 1;}p=p+1;}return 0;}
+// Campaign policy: exact declared fixtures; no arbitrary executable discovery.
+fn san_kind(s:str)->int {
+    if(dev_equal(s,"san_ok")==1){return 1;}if(dev_equal(s,"san_unchecked")==1){return 2;}
+    if(dev_equal(s,"san_oob")==1){return 3;}return 0;
+}
+fn san_plan()->int {print("san_ok");print("san_unchecked");print("san_oob");return 0;}
+fn san_compile(name:str,allow:str,mode:str,status:str,diag:str)->int {
+    var k=san_kind(name);var rc=mt_dec(status);
+    if(k==0 || rc<0 || rc>255 || (dev_equal(allow,"allow")==0 && dev_equal(allow,"deny")==0) || (dev_equal(mode,"compile")==0 && dev_equal(mode,"execute")==0)){return 2;}
+    if(k==2 && dev_equal(allow,"deny")==1){
+        if(rc!=1 || tr_contain(diag,"FI-REQ-022-B: unchecked thin-pointer index")==0){return 1;}
+    }else if(rc!=0){return 1;}
+    if(k==2 || dev_equal(mode,"compile")==1){print("skip");}
+    else if(k==1){print("clean");}else{print("checked-trap");}return 0;
+}
+fn san_finish(mode:str,rows:str)->int {
+    var a="san_ok:skip\nsan_unchecked:skip\nsan_oob:skip\n";
+    var b="san_ok:clean\nsan_unchecked:skip\nsan_oob:checked-trap\n";
+    if(dev_equal(mode,"compile")==1 && dev_equal(rows,a)==1){print("SAN-SUMMARY compile-pass=3 exec-pass=0 mode=compile");return 0;}
+    if(dev_equal(mode,"execute")==1 && dev_equal(rows,b)==1){print("SAN-SUMMARY compile-pass=3 exec-pass=2 mode=execute");return 0;}
+    return 1;
+}
+
+// Ordinary, bounded, well-typed language examples. Parameters only select
+// positive, small integer language examples; no arbitrary source input.
+struct CfCase {valid:int, seed:int, ordinal:int, padding:int,}
+fn cf_id(c:CfCase)->str {
+    return cat("gen:",cat(dev_number(c.seed),cat(":",cat(dev_number(c.ordinal),cat(":",dev_number(c.padding))))));
+}
+fn cf_parse(name:str)->CfCase {
+    var bad=CfCase(0,0,0,0);var n=len(name);
+    if(n<9 || mt_line_is(name,0,4,"gen:")==0){return bad;}
+    var a=4;var b=a;while(b<n && code(name,b)!=58){b=b+1;}if(b>=n){return bad;}
+    var seed=mt_dec(slice(name,a,b));a=b+1;b=a;while(b<n && code(name,b)!=58){b=b+1;}if(b>=n){return bad;}
+    var ord=mt_dec(slice(name,a,b));var pad=mt_dec(slice(name,b+1,n));
+    if(seed<0 || seed>1000000 || ord<0 || ord>=32 || pad<0 || pad>8){return bad;}
+    var c=CfCase(1,seed,ord,pad);if(dev_equal(cf_id(c),name)==0){return bad;}return c;
+}
+fn cf_a(c:CfCase)->int {return (c.seed*31+c.ordinal*17)%97+1;}
+fn cf_b(c:CfCase)->int {return (c.seed+c.ordinal*11)%53+1;}
+fn cf_terms(c:CfCase)->int {return cf_b(c)%7+1;}
+fn cf_value(c:CfCase)->int {
+    var a=cf_a(c);var b=cf_b(c);var k=c.ordinal%3;
+    if(k==0){return a+b;}if(k==1){if(a<b){return a+b;}return a*2+b;}
+    var n=cf_terms(c);return a+n*(n-1)/2;
+}
+fn cf_gen_plan(seeds:str,counts:str)->int {
+    var seed=mt_dec(seeds);var count=mt_dec(counts);
+    if(seed<0 || seed>1000000 || count<1 || count>32){return 2;}
+    var i=0;while(i<count){print(cf_id(CfCase(1,seed,i,(seed+i)%8+1)));i=i+1;}return 0;
+}
+fn cf_gen_source(c:CfCase)->str {
+    var a=dev_number(cf_a(c));var b=dev_number(cf_b(c));var n=dev_number(cf_terms(c));var k=c.ordinal%3;var s="";
+    if(k==0){
+        s=cat("fn add(a:int,b:int)->int{return a+b;} fn main()->int {var total=add(",cat(a,cat(",",cat(b,");"))));
+    }else if(k==1){
+        s=cat("fn main()->int {var x=",cat(a,cat(";var y=",cat(b,";var total=0;if(x<y){total=x+y;}else{total=2*x+y;}"))));
+    }else{
+        s=cat("fn main()->int {var total=",cat(a,cat(";var i=0;while(i<",cat(n,"){total=total+i;i=i+1;}"))));
+    }
+    // Padding is a bounded, semantics-preserving identity. Reduction removes
+    // it from a passing positive case; this is not failure minimization.
+    if(c.padding>0){
+        s=cat(s,cat("var p=0;while(p<",cat(dev_number(c.padding),"){total=total+1;total=total-1;p=p+1;}")));
+    }
+    return cat(s,"print(total);return 0;}");
+}
+fn cf_source(name:str)->int {
+    if(dev_equal(name,"branch")==1){print("fn main()->int {var x=7;if(x<9){print(13);}else{print(17);}return 0;}");return 0;}
+    if(dev_equal(name,"call")==1){print("fn add(a:int,b:int)->int{return a+b;} fn main()->int {print(add(19,23));return 0;}");return 0;}
+    if(dev_equal(name,"loop")==1){print("fn main()->int {var i=0;var total=0;while(i<5){total=total+i;i=i+1;}print(total);return 0;}");return 0;}
+    var c=cf_parse(name);if(c.valid==0){return 2;}
+    print(cf_gen_source(c));return 0;
+}
+fn cf_expected(name:str)->str {
+    if(dev_equal(name,"branch")==1){return "13\n";}
+    if(dev_equal(name,"call")==1){return "42\n";}
+    if(dev_equal(name,"loop")==1){return "10\n";}
+    var c=cf_parse(name);if(c.valid==0){return "";}return cat(dev_number(cf_value(c)),"\n");
+}
+fn cf_build(name:str,status:str)->int {
+    if(len(cf_expected(name))==0){return 2;}
+    if(dev_equal(status,"0")==1){return 0;}
+    print(cat("CONFORMANCE-FAIL build ",name));return 1;
+}
+fn cf_result(name:str,status:str,output:str)->int {
+    var expected=cf_expected(name);if(len(expected)==0){return 2;}
+    if(dev_equal(status,"0")==0){print(cat("CONFORMANCE-FAIL execution ",name));return 1;}
+    if(dev_equal(expected,output)==0){print(cat("CONFORMANCE-FAIL output ",name));return 1;}
+    print(cat("CONFORMANCE-PASS ",name));return 0;
+}
+fn cf_reduce(name:str)->int {
+    var c=cf_parse(name);if(c.valid==0 || c.padding==0){return 2;}
+    var reduced=CfCase(1,c.seed,c.ordinal,0);
+    if(cf_value(c)!=cf_value(reduced)){return 1;}
+    print(cf_id(reduced));return 0;
+}
+fn cf_reduction(name:str,reduced:str,before:str,after:str)->int {
+    var a=cf_parse(name);var b=cf_parse(reduced);
+    if(a.valid==0 || b.valid==0 || a.seed!=b.seed || a.ordinal!=b.ordinal || a.padding<=b.padding || b.padding!=0){return 2;}
+    var oracle=cf_expected(name);if(dev_equal(oracle,cf_expected(reduced))==0 || dev_equal(oracle,before)==0 || dev_equal(before,after)==0){return 1;}
+    print(cat("CONFORMANCE-REDUCTION-PASS ",cat(name,cat(" -> ",reduced))));return 0;
+}
+fn cf_finish(plan:str,receipt:str)->int {
+    var n=len(plan);var p=0;var q=0;
+    if(n==0){return 1;}
+    while(p<n){var e=mt_line(plan,p);var f=mt_line(receipt,q);
+        if(e>=n || f>=len(receipt)){return 1;}var name=slice(plan,p,e);
+        if(len(cf_expected(name))==0 || mt_line_is(receipt,q,f,cat("CONFORMANCE-PASS ",name))==0){return 1;}
+        p=e+1;q=f+1;
+    }
+    if(q!=len(receipt)){return 1;}return 0;
+}

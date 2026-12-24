@@ -1,0 +1,25 @@
+// C2 (P11): task.ore + clock.ore through natural APIs — the RB2 pair.
+// Layering kept (task.ore does not import clock.ore); the language
+// collision itself must be gone: clock_convert + scope ops coexist.
+#include "../../stdlib/task.ore"
+#include "../../stdlib/clock.ore"
+fn main() -> int {
+    var cc = clock_convert(1000000, 1, 1);
+    match (cc) {
+        COk(v) => { print(v); }
+        CErr(e) => { print(e); return 1; }
+    }
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            print(s.id);
+            var rf = scope_finish(&s);
+            match (rf) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e2) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e3) => { print(903); return 1; }
+    }
+    return 0;
+}

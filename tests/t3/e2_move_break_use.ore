@@ -1,0 +1,12 @@
+// Invalid: move then break, then use after the loop.
+#include "_common.inc"
+fn main() -> int {
+    var t = mk();
+    var done = 1;
+    while (done == 1) {
+        var e = eat(t);
+        break;
+    }
+    var u = eat(t);
+    return u;
+}

@@ -1,0 +1,6 @@
+module main;
+import "../cases/modules/math.ore" as math;
+
+fn main() -> int {
+    return math::does_not_exist();
+}

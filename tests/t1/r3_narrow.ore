@@ -1,0 +1,86 @@
+// r3_narrow.ore — C3 general language regression (no Vec anywhere).
+// Sub-word indexed/sliced element access uses true strideof addressing
+// with byte-lane splicing (word RMW in lowering): values roundtrip
+// exactly, neighbors are undisturbed (packing), and i32 negatives keep
+// their sign. u8/u16/u32/i32 via params, fields, and slices; f64 stride
+// control. Hosted + QEMU.
+struct WB {
+    p: ptr<u8>,
+    n: int
+}
+fn pu8(s: Slice<u8>, i: int, x: int) {
+    s[i] = x as u8;
+}
+fn gu8(s: Slice<u8>, i: int) -> int {
+    return s[i] as int;
+}
+fn pu16(s: Slice<u16>, i: int, x: int) {
+    s[i] = x as u16;
+}
+fn gu16(s: Slice<u16>, i: int) -> int {
+    return s[i] as int;
+}
+fn main() -> int {
+    var pass = 0;
+    // u8 via params: values + packing into shared words.
+    var a = new Arr(4);
+    var sa: Slice<u8> = slice_from_ptr(ptr<u8>(a), 4);
+    pu8(sa, 0, 65);
+    pu8(sa, 1, 66);
+    pu8(sa, 2, 67);
+    if (gu8(sa, 0) != 65) { print("FAIL n8a"); return 1; }
+    if (gu8(sa, 1) != 66) { print("FAIL n8b"); return 1; }
+    if (gu8(sa, 2) != 67) { print("FAIL n8c"); return 1; }
+    if (a[0] != 65 + 66 * 256 + 67 * 65536) { print("FAIL n8pack"); return 1; }
+    pass = pass + 1;
+    // u8 via fields.
+    var w = WB(a, 4);
+    var ws: Slice<u8> = slice_from_ptr(w.p, w.n);
+    ws[3] = 68 as u8;
+    if (ws[3] as int != 68) { print("FAIL n8f"); return 1; }
+    if (gu8(sa, 0) != 65) { print("FAIL n8fkeep"); return 1; }
+    pass = pass + 1;
+    // u8 via slices (note: slice store then param read and back).
+    var s: Slice<u8> = slice_from_ptr(ptr<u8>(a), 4);
+    if (slice_len(s) != 4) { print("FAIL n8slen"); return 1; }
+    s[0] = 70 as u8;
+    if (s[0] as int != 70) { print("FAIL n8s"); return 1; }
+    if (gu8(sa, 0) != 70) { print("FAIL n8sback"); return 1; }
+    pass = pass + 1;
+    // u16 stride-2 lanes.
+    var b = new Arr(4);
+    var sb: Slice<u16> = slice_from_ptr(ptr<u16>(b), 4);
+    pu16(sb, 0, 1000);
+    pu16(sb, 1, 2000);
+    pu16(sb, 2, 3000);
+    if (gu16(sb, 0) != 1000) { print("FAIL n16a"); return 1; }
+    if (gu16(sb, 1) != 2000) { print("FAIL n16b"); return 1; }
+    if (gu16(sb, 2) != 3000) { print("FAIL n16c"); return 1; }
+    if (b[0] != 1000 + 2000 * 65536 + 3000 * 4294967296) { print("FAIL n16pack"); return 1; }
+    pass = pass + 1;
+    // u32/i32 stride-4 lanes + i32 sign.
+    var c = new Arr(4);
+    c[0] = 0;
+    var pc: Slice<u32> = slice_from_ptr(ptr<u32>(c), 4);
+    pc[0] = 100000 as u32;
+    pc[1] = 200000 as u32;
+    if (pc[0] as int != 100000) { print("FAIL n32a"); return 1; }
+    if (pc[1] as int != 200000) { print("FAIL n32b"); return 1; }
+    if (c[0] != 100000 + 200000 * 4294967296) { print("FAIL n32pack"); return 1; }
+    var d = new Arr(4);
+    var pd: Slice<i32> = slice_from_ptr(ptr<i32>(d), 4);
+    pd[0] = (0 as i32) - (1 as i32);
+    if (pd[0] as int != 0 - 1) { print("FAIL n32neg"); return 1; }
+    pass = pass + 1;
+    // f64 stride-8 control (words, unaffected by narrowing).
+    var e = new Arr(4);
+    var pf: Slice<f64> = slice_from_ptr(ptr<f64>(e), 4);
+    pf[0] = 1.5;
+    pf[1] = 2.5;
+    if (pf[0] as int + pf[1] as int != 3) { print("FAIL f64"); return 1; }
+    pass = pass + 1;
+    if (pass != 6) { print("FAIL count"); return 1; }
+    print("R3-NARROW-OK passes=");
+    print(pass);
+    return 0;
+}

@@ -1,0 +1,212 @@
+// i3_crash_a.ore — I3 crash-matrix process A: build state to a named
+// failpoint, then hard-exit(77) without cleanup. The harness selects the
+// scenario through build/t2/crash_scen (ore.sh does not forward argv);
+// db/wal paths are fixed. Fresh files per scenario (harness rms first),
+// except s7a/s7b/s7c which chain.
+#include "../../stdlib/store.ore"
+
+// Outlined diagnostic death: match arms stay single-return (a call
+// statement before the arm return miscompiles), straight-line bodies
+// follow the vfs_fail precedent.
+fn die(msg: str) -> int {
+    print(msg);
+    exit(1);
+    return 1;
+}
+
+fn setup5(db: &mut StoDb) -> int {
+    var o = sto_open(&mut *db);
+    match (o) {
+        StOk(a) => {}
+        StErr(e) => { return die("FAIL open"); }
+    }
+    var b = sto_begin(&mut *db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; }
+        StErr(e2) => { return die("FAIL begin"); }
+    }
+    var k = 1;
+    while (k <= 5) {
+        var ins = sto_btree_insert(&mut *db, tx, k, k * 100);
+        match (ins) {
+            StOk(x) => {}
+            StErr(e3) => { return die("FAIL insert"); }
+        }
+        k = k + 1;
+    }
+    var cm = sto_commit(&mut *db, tx);
+    match (cm) {
+        StOk(t2) => {}
+        StErr(e4) => { return die("FAIL commit"); }
+    }
+    return 0;
+}
+
+fn insert6(db: &mut StoDb) -> int {
+    var b = sto_begin(&mut *db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; }
+        StErr(e2) => { return die("FAIL begin6"); }
+    }
+    var ins = sto_btree_insert(&mut *db, tx, 6, 600);
+    match (ins) {
+        StOk(x) => {}
+        StErr(e3) => { return die("FAIL insert6"); }
+    }
+    var cm = sto_commit(&mut *db, tx);
+    match (cm) {
+        StOk(t2) => {}
+        StErr(e4) => { return die("FAIL commit6"); }
+    }
+    return 0;
+}
+
+// Read the scenario marker as bytes through the byte API (the marker is a
+// short ASCII selector: one or two digits). No text layer is involved.
+enum SceneResult {
+    SceneOk(a: int, b: int),
+    SceneErr(e: int)
+}
+
+fn read_scen(path: str) -> SceneResult {
+    var ro = vfs_open(path, cap_root(2));
+    match (ro) {
+        Ok(h) => {
+            var b = bytebuf_zeroed(8);
+            var bv = bytebuf_as_slice(&b);
+            var r = vfs_read(&h, bv, 8);
+            var c = vfs_close(h);
+            match (r) {
+                Ok(n) => {
+                    if (n < 1) { return SceneErr(1); }
+                    var a = bytebuf_get(&b, 0);
+                    var d = 0;
+                    if (n > 1) { d = bytebuf_get(&b, 1); }
+                    return SceneOk(a, d);
+                }
+                Err(e) => { return SceneErr(2); }
+            }
+        }
+        Err(e2) => { return SceneErr(3); }
+    }
+    return SceneErr(4);
+}
+
+fn main() -> int {
+    var dbp = "build/t2/crash.db";
+    var wlp = "build/t2/crash.wal";
+    var c0 = 0;
+    var c1 = 0;
+    match (read_scen("build/t2/crash_scen")) {
+        SceneOk(a, b) => {
+            c0 = a;
+            c1 = b;
+        }
+        SceneErr(e) => { return die("FAIL scen"); }
+    }
+    var fp = 0;
+    if (c0 == 49) { fp = 1; }
+    if (c0 == 50) { fp = 2; }
+    if (c0 == 51) { fp = 3; }
+    if (c0 == 52) { fp = 4; }
+    if (c0 == 53) { fp = 5; }
+    if (c0 == 54) { fp = 6; }
+    if (c0 == 55) {
+        if (c1 == 97) { fp = 7; }
+        if (c1 == 98) { fp = 8; }
+        if (c1 == 99) { fp = 9; }
+    }
+    if (fp == 0) { print("FAIL scenario"); return 1; }
+    var db = sto_db_file(dbp, wlp);
+    if (fp == 1) {
+        setup5(&mut db);
+        exit(77);
+        return 0;
+    }
+    if (fp == 2) {
+        setup5(&mut db);
+        var ck = sto_checkpoint(&mut db);
+        match (ck) {
+            StOk(x) => {}
+            StErr(e) => { return die("FAIL ckpt"); }
+        }
+        sto_set_crash(1);
+        insert6(&mut db);
+        print("FAIL nosync-crash");
+        exit(1);
+        return 1;
+    }
+    if (fp == 3) {
+        var o = sto_open(&mut db);
+        match (o) {
+            StOk(a) => {}
+            StErr(e5) => { return die("FAIL open3"); }
+        }
+        var b = sto_begin(&mut db);
+        var tx = 0;
+        match (b) {
+            StOk(t) => { tx = t; }
+            StErr(e6) => { return die("FAIL begin3"); }
+        }
+        var k = 1;
+        while (k <= 5) {
+            var ins = sto_btree_insert(&mut db, tx, k, k * 100);
+            match (ins) {
+                StOk(x2) => {}
+                StErr(e7) => { return die("FAIL insert3"); }
+            }
+            k = k + 1;
+        }
+        exit(77);
+        return 0;
+    }
+    if (fp == 4) {
+        setup5(&mut db);
+        sto_set_crash(2);
+        var ck2 = sto_checkpoint(&mut db);
+        print("FAIL nockpt-crash");
+        exit(1);
+        return 1;
+    }
+    if (fp == 5) {
+        setup5(&mut db);
+        sto_set_crash(3);
+        var ck3 = sto_checkpoint(&mut db);
+        print("FAIL nockpt-crash");
+        exit(1);
+        return 1;
+    }
+    if (fp == 6) {
+        setup5(&mut db);
+        sto_set_crash(4);
+        var ck4 = sto_checkpoint(&mut db);
+        print("FAIL nockpt-crash");
+        exit(1);
+        return 1;
+    }
+    if (fp == 7) {
+        setup5(&mut db);
+        print("SETUP-OK");
+        return 0;
+    }
+    if (fp == 8) {
+        var o2 = sto_open(&mut db);
+        match (o2) {
+            StOk(a2) => {}
+            StErr(e8) => { return die("FAIL open8"); }
+        }
+        insert6(&mut db);
+        print("SETUP-OK");
+        return 0;
+    }
+    if (fp == 9) {
+        sto_set_crash(5);
+        var o3 = sto_open(&mut db);
+        print("FAIL norecov-crash");
+        exit(1);
+        return 1;
+    }
+    return 0;
+}

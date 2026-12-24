@@ -1,0 +1,52 @@
+static g : int = 0;
+
+fn poke() -> bool {
+    g = 1;
+    return true;
+}
+
+fn main() -> int {
+    // comparisons -> bool
+    print(1 < 2);
+    print(2 < 1);
+    print(1 <= 2);
+    print(2 >= 3);
+    print(7 == 7);
+    print(7 != 7);
+    print(2 > 1);
+    print(2 > 2);
+    // str content equality (via strcmp path in ORE IR)
+    print("hi" == "hi");
+    print("hi" != "hi");
+    print("a" == "b");
+    // bool ops eager
+    var t = true;
+    var f = false;
+    print(t && t);
+    print(t && f);
+    print(f || t);
+    print(f || f);
+    print(!t);
+    print(!f);
+    print((1 < 2) && (2 < 3));
+    print((1 > 2) || (2 > 1));
+    // eager side-effect probe: both operands evaluated
+    g = 0;
+    if (false && poke()) { print(99); }
+    print(g);
+    g = 0;
+    if (true || poke()) { print(99); }
+    print(g);
+    g = 0;
+    var r1 = false && poke();
+    print(g);
+    g = 0;
+    var r2 = true || poke();
+    print(g);
+    // De Morgan for pure operands
+    var a = true;
+    var b = false;
+    print(!(a && b) == (!a || !b));
+    print(!(a || b) == (!a && !b));
+    return 0;
+}

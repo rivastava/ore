@@ -1,0 +1,285 @@
+// exec.ore — T4 Y3 integrated executor (runtime owner).
+//
+// The executor owns readiness integration over the T3 registry; it owns NO
+// tables of its own except the ready queue, wake/poll accounting, and
+// task-local retire flags below. It does NOT own: kernel PrincipalId, page
+// tables, machine preemption, the physical timer mechanism, channel rings,
+// or file descriptors. Kernel preempts (invisible, legal); the executor
+// schedules/polls async work. One deterministic discipline throughout.
+//
+// LAYERING (frozen):
+// - Registration/wake/cancel/deadlock stay registry-owned (task.ore Y1/Y2).
+// - Steps are concrete driver fns (no dynamic dispatch exists); the pump
+//   loop lives in drivers/consumers. This file provides the queue, the
+//   poll contract with orphan rejection, quiescence adjudication, scoped
+//   teardown fan-out, task-local retire, and the blocking-I/O policy fact.
+// - Deterministic order is task-id order (the T3 perturbation stream: same
+//   start state + same driver order -> same outcomes; e7 pins replay).
+//
+// Y3 finding F3: vfs.ore cannot be co-included with the async closure
+// (F1-class cross-enum variant collision), so file operations from async
+// tasks run as synchronous bounded steps under the blocking policy below.
+// Async file completion claim = NO (§42/§43). VFS truth itself stays owned
+// by T2's gates; this file only declares how the executor treats such ops.
+#include "async.ore"
+
+// ---- ready queue (bounded 8, id-ordered, duplicate-safe, stale-safe) -------
+// One logical readiness transition -> at most one queue obligation: pushes
+// of an already-queued id are no-ops (coalesced, counted); pops skip stale
+// (non-live/terminal) rows. Overflow is explicit (ExecOverflow), never
+// silent overwrite. No unbounded hidden host queue exists.
+static EXQ_0: int = 0;
+static EXQ_1: int = 0;
+static EXQ_2: int = 0;
+static EXQ_3: int = 0;
+static EXQ_4: int = 0;
+static EXQ_5: int = 0;
+static EXQ_6: int = 0;
+static EXQ_7: int = 0;
+
+fn exq_at(i: int) -> int {
+    if (i == 0) { return EXQ_0; }
+    if (i == 1) { return EXQ_1; }
+    if (i == 2) { return EXQ_2; }
+    if (i == 3) { return EXQ_3; }
+    if (i == 4) { return EXQ_4; }
+    if (i == 5) { return EXQ_5; }
+    if (i == 6) { return EXQ_6; }
+    if (i == 7) { return EXQ_7; }
+    return -1;
+}
+
+fn exq_set(i: int, v: int) {
+    if (i == 0) { EXQ_0 = v; return; }
+    if (i == 1) { EXQ_1 = v; return; }
+    if (i == 2) { EXQ_2 = v; return; }
+    if (i == 3) { EXQ_3 = v; return; }
+    if (i == 4) { EXQ_4 = v; return; }
+    if (i == 5) { EXQ_5 = v; return; }
+    if (i == 6) { EXQ_6 = v; return; }
+    if (i == 7) { EXQ_7 = v; return; }
+}
+
+fn exec_queue_len() -> int {
+    var n = 0;
+    var i = 0;
+    while (i < 8) {
+        if (exq_at(i) != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// Push a readiness obligation. Returns Ok(1) queued, Ok(0) already queued
+// (coalesced duplicate — counted, never double-executed), Err on bad rows
+// or a full queue (explicit, never overwrite).
+fn exec_ready_push(id: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    var st = task_at(0, id - 1);
+    if (st == 5 || st == 6 || st == 7 || st == 8 || st == 9) { return SyncErr(AlreadyTerminal); }
+    var i = 0;
+    while (i < 8) {
+        if (exq_at(i) == id) {
+            EX_WAKE_DUP = EX_WAKE_DUP + 1;
+            return SyncOk(0);
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while (j < 8) {
+        if (exq_at(j) == 0) {
+            exq_set(j, id);
+            return SyncOk(1);
+        }
+        j = j + 1;
+    }
+    // Unreachable under the 8-row bound (at most 8 live tasks exist, and
+    // duplicates coalesce above), but honestly fallible anyway: a full
+    // queue reports exhaustion, never overwrites (N10).
+    return SyncErr(TaskExhausted);
+}
+
+// Pop the oldest live obligation (FIFO id-insertion order). Stale entries
+// (dead/terminal rows) are dropped, never dispatched. Returns the id, or
+// 0 when the queue is empty.
+fn exec_ready_pop() -> int {
+    var i = 0;
+    while (i < 8) {
+        var id = exq_at(i);
+        if (id != 0) {
+            exq_set(i, 0);
+            if (task_row_live(id) == 1) {
+                var st = task_at(0, id - 1);
+                if (st == 1 || st == 2 || st == 3 || st == 4) { return id; }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---- wake/poll accounting (informational + no-spin evidence) ----------------
+static EX_WAKE_DUP: int = 0;
+static EX_POLLS: int = 0;
+static EX_PASSES: int = 0;
+
+fn exec_wake_dup() -> int {
+    return EX_WAKE_DUP;
+}
+
+fn exec_polls() -> int {
+    return EX_POLLS;
+}
+
+fn exec_passes() -> int {
+    return EX_PASSES;
+}
+
+// ---- poll/step contract (§39) ----------------------------------------------
+// exec_poll wraps one directed poll with accounting and the orphan guard:
+// a Blocked row with NO registered edge (kinds 1..5 on either edge) is a
+// bug — Pending without a future wake path — rejected as ExecOrphan.
+// Verdicts mirror the registry (0 blocked-unready, 1 run-me, 2
+// cancelled-now, 3 terminal-skip, 4 poisoned-reap); the DRIVER runs the
+// concrete step on RunMe (no dynamic dispatch exists).
+fn exec_poll(sid: int, id: int) -> SyncResult<int, TaskError> {
+    EX_POLLS = EX_POLLS + 1;
+    var r = sched_poll(sid, id);
+    match (r) {
+        SyncOk(v) => {
+            if (v == 0) {
+                var k1 = task_at(4, id - 1);
+                var k2 = task_at(6, id - 1);
+                if (k1 == 0 && k2 == 0) { return SyncErr(ExecOrphan); }
+            }
+            return SyncOk(v);
+        }
+        SyncErr(e) => { return SyncErr(e); }
+    }
+    return SyncErr(BadTask);
+}
+
+// ---- quiescence adjudication (§40) ------------------------------------------
+// One pump pass over live scope rows in id order, then adjudicate:
+//   Ok(0) progress/dispatched or runnable exists (keep pumping)
+//   Ok(1) PARKED: no runnable work, but live registrations exist — the
+//         pump RETURNS (never spins); the driver advances time/events
+//         and re-pumps. Parked passes cost exactly one pass (no-spin
+//         evidence; ablation G).
+//   Err(Deadlock)/Err(Starved): quiescence with no possible event —
+//         explicit adjudication from the registry walk (never a timeout).
+//   Ok(2) all terminal (drained).
+fn exec_pump_pass(sid: int) -> int {
+    EX_PASSES = EX_PASSES + 1;
+    var ran = 0;
+    var t = 1;
+    while (t <= 8) {
+        if (task_row_live(t) == 1 && task_at(1, t - 1) == sid) {
+            var st = task_at(0, t - 1);
+            if (st == 1 || st == 2) { ran = 1; }
+            if (task_at(3, t - 1) == 1) { ran = 1; }
+        }
+        t = t + 1;
+    }
+    if (ran == 1) { return 0; }
+    return 1;
+}
+
+fn exec_quiesce(sid: int) -> SyncResult<int, TaskError> {
+    var p = exec_pump_pass(sid);
+    if (p == 0) { return SyncOk(0); }
+    var c = sched_check(sid);
+    match (c) {
+        SyncOk(v) => {
+            if (v == 0) { return SyncOk(2); }
+            return SyncOk(1);
+        }
+        SyncErr(e) => { return SyncErr(e); }
+    }
+    return SyncErr(BadTask);
+}
+
+// ---- task-local retire (§44) ------------------------------------------------
+// One flag per row: 0 unretired, 1 retired. First retire runs the caller's
+// cleanup exactly once (returns Ok(1)); repeats are Ok(0) no-ops (never
+// double). Fatal task death promises no per-object destruction: the
+// abort-container/registry reclaims machine/runtime containers (D5 kept).
+static EXR_0: int = 0;
+static EXR_1: int = 0;
+static EXR_2: int = 0;
+static EXR_3: int = 0;
+static EXR_4: int = 0;
+static EXR_5: int = 0;
+static EXR_6: int = 0;
+static EXR_7: int = 0;
+
+fn exr_at(i: int) -> int {
+    if (i == 0) { return EXR_0; }
+    if (i == 1) { return EXR_1; }
+    if (i == 2) { return EXR_2; }
+    if (i == 3) { return EXR_3; }
+    if (i == 4) { return EXR_4; }
+    if (i == 5) { return EXR_5; }
+    if (i == 6) { return EXR_6; }
+    if (i == 7) { return EXR_7; }
+    return -1;
+}
+
+fn exr_set(i: int, v: int) {
+    if (i == 0) { EXR_0 = v; return; }
+    if (i == 1) { EXR_1 = v; return; }
+    if (i == 2) { EXR_2 = v; return; }
+    if (i == 3) { EXR_3 = v; return; }
+    if (i == 4) { EXR_4 = v; return; }
+    if (i == 5) { EXR_5 = v; return; }
+    if (i == 6) { EXR_6 = v; return; }
+    if (i == 7) { EXR_7 = v; return; }
+}
+
+fn exec_local_retire(id: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (exr_at(id - 1) == 1) { return SyncOk(0); }
+    exr_set(id - 1, 1);
+    return SyncOk(1);
+}
+
+fn exec_local_retired(id: int) -> int {
+    if (task_row_live(id) == 0) { return -1; }
+    return exr_at(id - 1);
+}
+
+// ---- scope teardown fan-out (§45) -------------------------------------------
+// Request cancel on every live non-terminal child; returns the count
+// fanned out. The driver then pumps (waking Pending children for
+// cooperative cleanup) until all rows are terminal, and the Scope
+// adjudicates. No async child outlives its Scope (detached forbidden).
+fn exec_scope_drain(sid: int) -> SyncResult<int, TaskError> {
+    if (sid < 1) { return SyncErr(NoScope); }
+    if (sid > 4) { return SyncErr(NoScope); }
+    if (scope_at(0, sid - 1) == 0) { return SyncErr(NoScope); }
+    var n = 0;
+    var t = 1;
+    while (t <= 8) {
+        if (task_row_live(t) == 1 && task_at(1, t - 1) == sid) {
+            var st = task_at(0, t - 1);
+            if (st == 1 || st == 2 || st == 3 || st == 4) {
+                if (task_at(3, t - 1) == 0) {
+                    task_set(3, t - 1, 1);
+                    n = n + 1;
+                }
+            }
+        }
+        t = t + 1;
+    }
+    return SyncOk(n);
+}
+
+// ---- blocking-I/O policy (§42: honest, frozen) -------------------------------
+// 1 = BLOCKING (synchronous VFS in both worlds; a file step runs to
+// completion inside the pump — documented, consumer-safe). Async file
+// completion claim = NO. A real nonblocking/completion path is required
+// before this fact may change; presenting 0 without one is semantic
+// theater (ablation I).
+fn exec_file_policy() -> int {
+    return 1;
+}

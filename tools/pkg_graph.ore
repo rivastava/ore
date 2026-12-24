@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "pkg_rules.ore"
+struct PgEdges { cap:int, size:int, from:ptr, to:ptr, ka:ptr, kb:ptr, order:ptr, }
+fn pg_ends(s:str,a:int,b:int,t:str)->int {if(b-a<len(t)){return 0;}return pg_span_eq(s,b-len(t),b,t,0,len(t));}
+fn pg_normal(s:str,outer:int)->str {
+    // outer=0: stay in declared package; outer=1: normalize a display root.
+    var n=len(s);var starts=new Arr(n+1);var ends=new Arr(n+1);var top=0;var p=0;var absolute=0;
+    if(n==0){return "";}if(code(s,0)==47){if(outer==0){return "";}absolute=1;}
+    while(p<n){while(p<n){if(code(s,p)!=47){break;}p=p+1;}var a=p;
+        while(p<n){if(code(s,p)==47){break;}p=p+1;}if(p==a){break;}
+        if(pg_span_eq(s,a,p,".",0,1)==1){continue;}
+        if(pg_span_eq(s,a,p,"..",0,2)==1){
+            if(top>0){var x=checked_read(starts,n+1,top-1);var y=checked_read(ends,n+1,top-1);
+                if(pg_span_eq(s,x,y,"..",0,2)==0){top=top-1;continue;}}
+            if(outer==0){return "";}if(absolute==1){continue;}
+        }
+        checked_write(starts,n+1,top,a);checked_write(ends,n+1,top,p);top=top+1;
+    }
+    var out="";if(absolute==1){out="/";}var i=0;
+    while(i<top){if(i>0){out=cat(out,"/");}out=cat(out,slice(s,checked_read(starts,n+1,i),checked_read(ends,n+1,i)));i=i+1;}
+    if(top==0 && outer==1 && absolute==0){return ".";}return out;
+}
+fn pg_name(t:PgTable,s:str,r:int)->str {return slice(s,checked_read(t.a,t.size,r),checked_read(t.b,t.size,r));}
+fn pg_full(t:PgTable,s:str,r:int)->str {
+    var root=checked_read(t.root,t.size,r);var v=pg_normal(pg_name(t,s,root),1);var nm=pg_name(t,s,r);
+    if(dev_equal(v,".")==1){return nm;}if(dev_equal(v,"/")==1){return cat(v,nm);}return cat(v,cat("/",nm));
+}
+fn pg_lookup(t:PgTable,s:str,root:int,rel:str)->int {
+    if(len(rel)==0){return -1;}var n=t.size;var l=0;var h=n;
+    while(l<h){var m=l+(h-l)/2;var r=checked_read(t.order,n,m);var rr=checked_read(t.root,n,r);var cmp=0;
+        if(rr<root){cmp=-1;}else if(rr>root){cmp=1;}else if(rr==r){cmp=-1;}else {cmp=pg_cmp(s,checked_read(t.a,n,r),checked_read(t.b,n,r),rel,0,len(rel));}
+        if(cmp<0){l=m+1;}else if(cmp>0){h=m;}else {return r;}
+    }return -1;
+}
+fn pg_target(t:PgTable,s:str,src:int,inc:str)->int {
+    if(len(inc)==0){return -1;}if(code(inc,0)==47){return -1;}var n=t.size;var rr=checked_read(t.root,n,src);
+    var path=pg_name(t,s,src);var j=len(path);while(j>0){if(code(path,j-1)==47){break;}j=j-1;}
+    var first=pg_normal(cat(slice(path,0,j),inc),0);var a=pg_lookup(t,s,rr,first);if(a>=0){return a;}
+    return pg_lookup(t,s,rr,pg_normal(inc,0));
+}
+fn pg_same(t:PgTable,s:str,a:int,b:int)->int {
+    if(a==b){return 1;}var n=pg_data_len(t,a);if(n!=pg_data_len(t,b)){return 0;}
+    var p=0;while(p<n){if(pg_byte(t,s,a,p)!=pg_byte(t,s,b,p)){return 0;}p=p+1;}return 1;
+}
+fn pg_scan_source(t:PgTable,s:str,src:int,es:PgEdges,fill:int,base:int)->int {
+    var n=t.size;
+    if(checked_read(t.tag,n,src)==82){return 0;}
+    if(pg_ends(s,checked_read(t.a,n,src),checked_read(t.b,n,src),".ore")==0){return 0;}
+    if(checked_read(t.tag,n,src)!=84){return -2;}
+    var p=checked_read(t.d,n,src);var end=checked_read(t.e,n,src);var cnt=0;
+    while(p<end){var a=p;while(p<end){if(dev_newline(s,p,end)!=0){break;}p=p+1;}var b=p;
+        if(p<end){p=p+dev_newline(s,p,end);}
+        if(pg_prefix(s,a,b,"#include \"")==1){
+            var ka=a+10;var kb=b-1;if(kb<=ka){return -2;}if(code(s,kb)!=34){return -2;}
+            if(fill==1){
+                var inc=slice(s,ka,kb);var dst=pg_target(t,s,src,inc);
+                if(dst<0){pg_graph_error(cat("missing include ",cat(inc,cat(" from ",pg_full(t,s,src)))));return -1;}
+                var at=base+cnt;if(at>=es.cap){return -2;}
+                checked_write(es.from,es.cap,at,src);checked_write(es.to,es.cap,at,dst);
+                checked_write(es.ka,es.cap,at,ka);checked_write(es.kb,es.cap,at,kb);checked_write(es.order,es.cap,at,at);
+            }
+            cnt=cnt+1;
+        }
+    }return cnt;
+}
+fn pg_collect(t:PgTable,s:str,es:PgEdges,fill:int)->int {
+    var cnt=0;var r=0;var n=t.size;
+    while(r<n){var k=pg_scan_source(t,s,r,es,fill,cnt);if(k<0){return k;}cnt=cnt+k;r=r+1;}
+    return cnt;
+}
+fn pg_edge_cmp(t:PgTable,s:str,es:PgEdges,u:int,v:int,by_key:int)->int {
+    var n=es.cap;
+    if(by_key==1){return pg_cmp(s,checked_read(es.ka,n,u),checked_read(es.kb,n,u),s,checked_read(es.ka,n,v),checked_read(es.kb,n,v));}
+    var a=pg_full(t,s,checked_read(es.from,n,u));var b=pg_full(t,s,checked_read(es.from,n,v));var c=pg_cmp(a,0,len(a),b,0,len(b));
+    if(c!=0){return c;}a=pg_full(t,s,checked_read(es.to,n,u));b=pg_full(t,s,checked_read(es.to,n,v));return pg_cmp(a,0,len(a),b,0,len(b));
+}
+fn pg_sort_edges(t:PgTable,s:str,es:PgEdges,by_key:int) {
+    var n=es.size;var w=1;var tmp=new Arr(es.cap);
+    while(w<n){var lo=0;while(lo<n){var m=lo+w;if(m>n){m=n;}var hi=m+w;if(hi>n){hi=n;}
+        var i=lo;var j=m;var p=lo;while(p<hi){
+            var take=0;if(i<m){if(j>=hi){take=1;}else if(pg_edge_cmp(t,s,es,checked_read(es.order,es.cap,i),checked_read(es.order,es.cap,j),by_key)<=0){take=1;}}
+            if(take==1){checked_write(tmp,es.cap,p,checked_read(es.order,es.cap,i));i=i+1;}else{checked_write(tmp,es.cap,p,checked_read(es.order,es.cap,j));j=j+1;}p=p+1;
+        }lo=hi;}
+        var old=es.order;es.order=tmp;tmp=old;w=w*2;
+    }
+}
+fn pg_acyclic(t:PgTable,s:str,es:PgEdges)->int {
+    var n=t.size;var incoming=new Arr(n);var adj=new Arr(n);var todo=new Arr(n);var next=new Arr(es.cap);
+    var i=0;while(i<n){checked_write(incoming,n,i,0);checked_write(adj,n,i,-1);i=i+1;}
+    i=0;while(i<es.size){var u=checked_read(es.from,es.cap,i);var v=checked_read(es.to,es.cap,i);
+        checked_write(incoming,n,v,checked_read(incoming,n,v)+1);checked_write(next,es.cap,i,checked_read(adj,n,u));checked_write(adj,n,u,i);i=i+1;}
+    var head=0;var tail=0;i=0;while(i<n){if(checked_read(incoming,n,i)==0){checked_write(todo,n,tail,i);tail=tail+1;}i=i+1;}
+    while(head<tail){var u=checked_read(todo,n,head);head=head+1;var e=checked_read(adj,n,u);
+        while(e>=0){var v=checked_read(es.to,es.cap,e);var j=checked_read(incoming,n,v)-1;checked_write(incoming,n,v,j);if(j==0){checked_write(todo,n,tail,v);tail=tail+1;}e=checked_read(next,es.cap,e);}
+    }if(tail==n){return 1;}return 0;
+}
+fn pg_graph(t:PgTable,s:str)->int {
+    var es=PgEdges(1,0,new Arr(1),new Arr(1),new Arr(1),new Arr(1),new Arr(1));
+    var count=pg_collect(t,s,es,0);if(count<0){return pg_graph_error("malformed source or include");}
+    if(count==0){return 0;}es=PgEdges(count,0,new Arr(count),new Arr(count),new Arr(count),new Arr(count),new Arr(count));
+    var seen=pg_collect(t,s,es,1);if(seen<0){return 1;}if(seen!=count){return pg_graph_error("snapshot changed");}es.size=seen;
+    pg_sort_edges(t,s,es,1);var i=1;while(i<count){var e=checked_read(es.order,count,i);var prev=checked_read(es.order,count,i-1);i=i+1;
+        if(pg_edge_cmp(t,s,es,e,prev,1)==0){
+            if(pg_same(t,s,checked_read(es.to,count,e),checked_read(es.to,count,prev))==0){
+                return pg_graph_error(cat("CONFLICT: ",slice(s,checked_read(es.ka,count,e),checked_read(es.kb,count,e))));
+            }
+        }
+    }
+    if(pg_acyclic(t,s,es)==0){return pg_graph_error("CYCLE in resolved package includes");}
+    pg_sort_edges(t,s,es,0);i=0;while(i<count){var e=checked_read(es.order,count,i);var keep=1;
+        if(i>0){if(pg_edge_cmp(t,s,es,e,checked_read(es.order,count,i-1),0)==0){keep=0;}}
+        if(keep==1){print(cat(pg_full(t,s,checked_read(es.from,count,e)),cat(" -> ",pg_full(t,s,checked_read(es.to,count,e)))));}i=i+1;
+    }return 0;
+}

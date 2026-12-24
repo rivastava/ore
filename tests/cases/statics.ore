@@ -1,0 +1,31 @@
+// statics.ore — M11.1 static/global storage (focused systems-language proof).
+//
+// Exercises: static int with a constant initializer, zero-initialized bool
+// static, mutable static shared across functions (persists between calls),
+// bare-ptr static (holds a pointer word), and unary `&static` addressability
+// (write through a pointer to the slot). Runs through the whole ORE pipeline:
+// reg backend, stack backend, AST oracle, and IR interpreter must all agree
+// on the output below.
+#include "../../stdlib/array.ore"
+static counter : int = 5;
+static flag : bool;
+static head : ptr;
+
+fn bump() -> int {
+    counter = counter + 1;
+    return counter;
+}
+
+fn main() -> int {
+    print(counter);
+    print(bump());
+    print(bump());
+    flag = true;
+    if (flag) { print(1); } else { print(0); }
+    head = null;
+    if (head == null) { print(1); } else { print(0); }
+    var p = &counter;
+    checked_write(p, 1, 0, 42);
+    print(counter);
+    return 0;
+}

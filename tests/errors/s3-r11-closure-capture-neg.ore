@@ -1,0 +1,12 @@
+// capturing closures are heap [fnptr,env] objects, not bare code
+// addresses. Passing one where an extern fn pointer is expected must fail
+// loudly (dropping env would silently corrupt the call).
+// Expected: RC=1 with the fnptr/closure diagnostic.
+extern "C" fn ore_apply(cb: fn(int) -> int, value: int) -> int;
+
+fn main() -> int {
+    var k = 10;
+    var addk = fn(x: int) -> int captures[k] { return x + k; };
+    print(ore_apply(addk, 41));
+    return 0;
+}

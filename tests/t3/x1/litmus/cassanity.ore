@@ -1,0 +1,16 @@
+// T3 X1 diagnostic: single-CPU CAS sanity in the machine image.
+#include "x1_litmus_common.ore"
+#include "../x1_cell.ore"
+
+fn main() -> int {
+    let keep_secondary = x1_secondary;
+    let a = x1_cell_claim();
+    let b = x1_cell_claim();
+    let h = x1_cell_held();
+    x1_cell_release();
+    let c = x1_cell_claim();
+    print_int(a); putc(47); print_int(b); putc(47); print_int(h); putc(47); print_int(c); putc(10);
+    return 0;
+}
+
+fn x1_secondary() { }

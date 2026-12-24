@@ -1,0 +1,53 @@
+// T3 X1 litmus L2 — relaxed control (store buffering, all Relaxed).
+// CPU0: X = 1; r0 = Y.   CPU1: Y = 1; r1 = X.
+// The oracle permits all four (r0,r1) outcomes and forbids none: this is the
+// case that must NOT be accidentally strengthened to SeqCst (the C-layer
+// mapping check requires plain LDR/STR with no barriers here). The census is
+// E-layer observation only.
+#include "x1_litmus_common.ore"
+
+static X: Atomic<int>;
+static Y: Atomic<int>;
+static R0: int;
+static R1: int;
+
+fn main() -> int {
+    // keep CPU1's entry alive: the compiler drops unreferenced functions
+    let keep_secondary = x1_secondary;
+    let r0 = start_cpu1();
+    if (r0 != 0) { putc(69); putc(10); return 1; }
+    var c11 = 0;
+    var c10 = 0;
+    var c01 = 0;
+    var c00 = 0;
+    var i = 0;
+    while (i < 64) {
+        hs_go(i + 1);
+        atomic_store(X, 1, Relaxed);
+        R0 = atomic_load(Y, Relaxed);
+        hs_wait_done(i + 1);
+        if (R0 == 1) {
+            if (R1 == 1) { c11 = c11 + 1; } else { c10 = c10 + 1; }
+        } else {
+            if (R1 == 1) { c01 = c01 + 1; } else { c00 = c00 + 1; }
+        }
+        atomic_store(X, 0, Relaxed);
+        atomic_store(Y, 0, Relaxed);
+        i = i + 1;
+    }
+    putc(76); putc(50); putc(58); putc(32);
+    print_int(c11); putc(47); print_int(c10); putc(47);
+    print_int(c01); putc(47); print_int(c00); putc(10);
+    return 0;
+}
+
+fn x1_secondary() {
+    var i = 0;
+    while (i < 64) {
+        hs_wait_go(i + 1);
+        atomic_store(Y, 1, Relaxed);
+        R1 = atomic_load(X, Relaxed);
+        hs_done(i + 1);
+        i = i + 1;
+    }
+}

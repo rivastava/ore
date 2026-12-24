@@ -1,15 +1,13 @@
-struct Handler { label: str, run: fn(int) -> int }
-
 fn main() -> int {
     var factor = 3;
-    var h = Handler("triple", fn(x: int) -> int { return x * factor; });
-    print(h.label);
-    print(h.run(10));
+    var run = fn(x: int) -> int captures[&factor] { return x * factor; };
+    print("triple");
+    print(run(10));
     factor = 10;
-    print(h.run(10));
+    print(run(10));
     var sum = 0;
     var i = 0;
-    let add = fn(n: int) -> int { sum = sum + n; return sum; };
+    let add = fn(n: int) -> int captures[&mut sum] { sum = sum + n; return sum; };
     while (i < 5) {
         add(i);
         i = i + 1;

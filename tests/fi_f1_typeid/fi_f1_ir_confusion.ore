@@ -1,0 +1,22 @@
+// fi_f1_ir_confusion.ore — FI-REQ-011/046: the IR verifier's identity
+// predicates reject cross-category confusion. type_compatible is exact
+// equality plus narrow aliases; ref_type_compatible additionally
+// reconciles only ptr/nominal and borrow/nominal representations with
+// matching element identity. Prints 0; any nonzero count means a
+// confusion the verifier must reject was accepted.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+fn main() -> int {
+    var bad = 0;
+    if (type_compatible(5, 5)) { } else { bad = bad + 1; }
+    if (type_compatible(0, 2)) { } else { bad = bad + 1; }
+    if (type_compatible(5, 6)) { bad = bad + 1; }
+    if (type_compatible(201, 202)) { bad = bad + 1; }
+    if (ref_type_compatible(4, 5, 4, 5)) { } else { bad = bad + 1; }
+    if (ref_type_compatible(4, 5, 4, 6)) { bad = bad + 1; }
+    print(bad);
+    if (bad == 0) { return 0; }
+    return 1;
+}

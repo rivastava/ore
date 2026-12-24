@@ -1,0 +1,9 @@
+// negative: 16-byte load on an 8-byte allocation must trap.
+// Expected: RC!=0 (bounds_trap, 134).
+fn main() -> int {
+    var a = new Arr(1);
+    a[0] = 42;
+    var v = v128_load_u32(a);
+    print(0);
+    return 0;
+}

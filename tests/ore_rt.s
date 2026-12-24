@@ -55,27 +55,30 @@ _exit:
 _exit_loop:
     b _exit_loop
 
-# file I/O via the kernel's ramdisk syscalls: open=5, lseek=6,
-# read=7, close=8. On the plain freestanding path (no kernel) the runtime
-# image is booted directly and these are never called; under the kernel they
-# svc to the ramdisk.
-_open:
-    mov  x8, #5
-    svc  #0
+# file I/O leaves retired (T0 R6): SVC 5-8 now fail closed and the only
+# file paths are the authority-mediated SVC 16/19/20/21 (reached through
+# rt.ore's vfs_*_raw wrappers in task images). No stubs here.
+# Dead-code linkage stubs (T0 R6): every compiled binary unconditionally
+# carries the backend's _vfs_read_file_raw emission, including kern_ore.s,
+# which never calls it. The ORE assembler requires every bl target to
+# resolve in-image, so these fail-closed stubs exist purely for linkage.
+# _vfs_open_raw/_read_raw/_seek_raw/_close_raw return -1 (the emission maps
+# them to Denied/Io); _free_raw is a no-op. If any of these ever executes,
+# that is a kernel bug (the kernel never reads files through VFS).
+_vfs_open_raw:
+    mvn  x0, xzr
     ret
-_read:
-    mov  x8, #7
-    svc  #0
+_vfs_read_raw:
+    mvn  x0, xzr
     ret
-_close:
-    mov  x8, #8
-    svc  #0
+_vfs_seek_raw:
+    mvn  x0, xzr
     ret
-_lseek:
-    mov  x8, #6
-    svc  #0
+_vfs_close_raw:
+    mvn  x0, xzr
     ret
-
+_free_raw:
+    ret
 # _strlen(s) -> len
 _strlen:
     mov  x2, #0
@@ -136,25 +139,25 @@ _malloc_fail:
     mov  x0, xzr
     ret
 
-# _write(fd, buf, len) -> len  (stderr diagnostics shim, FZ-FRONT-016).
-# The ORE frontend's diag() calls libc write(2, ...); under the freestanding
+# _write_bytes(s, n) -> n  (stderr diagnostics shim, T0 R6).
+# The ORE frontend's diag() calls write_bytes(s, n); under the freestanding
 # runtime the UART is the only output channel, so write the buffer bytes to
-# the UART regardless of fd and return len.
-_write:
+# the UART and return n. The old fd-ignored _write shape is retired.
+_write_bytes:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
     stp  x19, x20, [sp, #-16]!
-    mov  x19, x1          // buf
+    mov  x19, x0          // s
     mov  x20, xzr         // i
-_write_loop:
-    cmp  x20, x2          // i < len?
-    b.ge _write_done
+_write_bytes_loop:
+    cmp  x20, x1          // i < n?
+    b.ge _write_bytes_done
     ldrb w0, [x19, x20]
     bl   _putchar
     add  x20, x20, #1
-    b    _write_loop
-_write_done:
-    mov  x0, x20          // return len
+    b    _write_bytes_loop
+_write_bytes_done:
+    mov  x0, x20          // return n
     ldp  x19, x20, [sp], #16
     ldp  x29, x30, [sp], #16
     ret

@@ -1,0 +1,45 @@
+// Y2 N12/N13: send after close REJECTs (15); double close REJECTs (16).
+// Close is terminal for senders; receivers drain first (tested in s6).
+#include "../../../stdlib/async.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var ra = task_spawn<St>(sid, St(1));
+                    match (ra) {
+                        SyncOk(t) => {
+                            var ida = t.id;
+                            print(showi(sched_poll(sid, ida)));
+                            print(showi(chan_close(&ch, ida)));
+                            print(showi(async_chan_send(ida, &ch, 71)));
+                            print(showi(chan_close(&ch, ida)));
+                            print(showi(task_note_done(ida, 1)));
+                            var rj = task_join<St>(&t);
+                            match (rj) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(900); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(901); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e) => { print(903); return 1; }
+    }
+    return 0;
+}

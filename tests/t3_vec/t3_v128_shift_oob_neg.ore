@@ -1,0 +1,8 @@
+// negative: u8 shl by 8 is out of range (0..7).
+// Expected: RC!=0 with the range diagnostic.
+fn main() -> int {
+    var e = new Arr(4);
+    v128_store_u8(e, v128_shl_u8(v128_splat_u8(1), 8));
+    print(e[0]);
+    return 0;
+}

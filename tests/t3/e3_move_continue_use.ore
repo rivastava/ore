@@ -1,0 +1,11 @@
+// Invalid: move then continue, then a later-iteration use.
+#include "_common.inc"
+fn main() -> int {
+    var t = mk();
+    var done = 1;
+    while (done == 1) {
+        if (done == 1) { var e = eat(t); continue; }
+        var u = eat(t);
+    }
+    return 0;
+}

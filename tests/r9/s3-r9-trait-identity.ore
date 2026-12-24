@@ -1,0 +1,15 @@
+module main;
+import "../cases/modules/ns-a.ore" as first;
+
+impl first::Marker for int {
+    mark: first::mark
+}
+
+fn keep_marker<T:first::Marker>(value: T) -> T {
+    return value;
+}
+
+fn main() -> int {
+    print(keep_marker<int>(7));
+    return 0;
+}

@@ -1,0 +1,1 @@
+fn main() -> int { atomic_fence(Acquire); return 0; }

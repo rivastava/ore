@@ -1,0 +1,8 @@
+// mutate-while-shared: mutating x while shared borrow r live should be rejected
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    x = 5;
+    let a = *r;
+    return 0;
+}

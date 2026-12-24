@@ -1,0 +1,30 @@
+// F-470 regression: raw file I/O reachable from user code via builtin
+// Slice<u8> built by slice_from_ptr over a u8 borrow. Writes two bytes,
+// reads one back, asserts exact values. Scratch file is recreated
+// (truncated) every run under build/; the test asserts only its own bytes.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var bad = 0;
+    var h = vfs_create_raw("build/t2-3-inherit-scratch.bin", 2);
+    if (h < 0) { print(9101); return 1; }
+    var b0: u8 = (104 as u8);
+    var b1: u8 = (105 as u8);
+    let p0 = &b0;
+    let p1 = &b1;
+    var w0 = vfs_write_raw(h, slice_from_ptr(p0, 1), 1);
+    var w1 = vfs_write_raw(h, slice_from_ptr(p1, 1), 1);
+    vfs_close_raw(h);
+    if (w0 != 1) { bad = bad + 1; }
+    if (w1 != 1) { bad = bad + 1; }
+    var h2 = vfs_open_raw("build/t2-3-inherit-scratch.bin", 2);
+    if (h2 < 0) { print(9102); return 1; }
+    var c0: u8 = (0 as u8);
+    let q0 = &c0;
+    var n = vfs_read_raw(h2, slice_from_ptr(q0, 1), 1);
+    vfs_close_raw(h2);
+    if (n != 1) { bad = bad + 1; }
+    if ((c0 as int) != 104) { bad = bad + 1; }
+    if (bad == 0) { print(779); }
+    return bad;
+}

@@ -1,0 +1,8 @@
+// FI-REQ-043 negative (run with --freestanding): float print is
+// explicitly rejected without a float runtime. Hosted print(int/str)
+// keeps working under the flag.
+fn main() -> int {
+    var f = 3.5;
+    print(f);
+    return 0;
+}

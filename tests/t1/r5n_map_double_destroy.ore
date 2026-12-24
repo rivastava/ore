@@ -1,0 +1,11 @@
+// r5n_map_double_destroy.ore -- destroying a map twice rejects (the
+// first destroy moves ownership into the callee).
+#include "../../stdlib/iter.ore"
+
+fn main() -> int {
+    var m = intmap_new();
+    intmap_put(&mut m, 1, 2);
+    intmap_destroy(m);
+    intmap_destroy(m);
+    return 0;
+}

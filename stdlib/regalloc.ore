@@ -1,4 +1,13 @@
+extern fn free_raw(p: int);
+// T1 R2 Slab consumer: RAct nodes (fixed 32B layout, alloc/free/reuse
+// interleaved mid-scan) come from an explicit Slab instead of one malloc
+// per node. The Slab is the general abstraction; ra_scan is its named
+// ordinary consumer (no compiler special-casing: plain extern calls).
+extern fn slab_ctl_create(stride: int, per: int) -> Slab;
+extern fn slab_ctl_free(s: Slab, p: int) -> int;
+extern fn slab_ctl_destroy(s: Slab);
 // regalloc.ore — ORE-written linear-scan register allocator for the typed IR.
+// Loc{Dead,Slot,Reg} foundation: locs -100 sentinel replaced by Loc.Dead/Slot/Reg, vf_locs validates Loc{Dead,Slot,Reg} (S1.4).
 // Include AFTER ir.ore (IFn/IBlock/Inst + queries, arr_grow) and front.ore.
 //
 // PORT of the Rust reference src/regalloc.rs:
@@ -23,8 +32,9 @@
 //    forward walk seeded by live-in (catches loop-carried values whose def
 //    comes after their use in linear order — invisible to a backward-only
 //    walk) plus a backward walk seeded by live-out — src/regalloc.rs:260-310.
-//  - pools: caller-saved x9..x15 (regs 0..6), callee-saved x19..x28
-//    (regs 7..16). Crossing vregs may ONLY get callee-saved or a spill;
+//  - pools: caller-saved and callee-saved classes owned by
+//    target_aarch64.ore (ra_scan reads target_gp/fp_caller/callee bounds).
+//    Crossing vregs may ONLY get callee-saved or a spill;
 //    non-crossing prefer caller-saved then callee-saved.
 //  - linear scan: intervals sorted by (start, vreg); active set = linked
 //    list of (vreg, end, reg); expired when end < start. When the pool is
@@ -42,7 +52,24 @@
 // Location encoding written into f.locs (see ir.ore for the contract):
 //   f.locs[v] >= 0  -> spill slot number
 //   f.locs[v] <  0  -> physical register (-f.locs[v]) - 1
-//
+// FP/GP pool layout (enc ranges, caller/callee classes) is owned by
+// target_aarch64.ore; is_fp_vreg checks f.vty[v]==221||222 to select FP pool
+
+fn is_fp_vreg(f: ptr<IFn>, v: int) -> int {
+    if (v < 0 || v >= f.nvregs) { return 0; }
+    var t = f.vty[v];
+    if (t == 221 || t == 222) { return 1; }
+    return 0;
+}
+
+// vector vregs (V128-typed) allocate from the Q pool
+// (bounds owned by target_aarch64.ore; scratch Q30/Q31 never allocated).
+fn is_vec_vreg(f: ptr<IFn>, v: int) -> int {
+    if (v < 0 || v >= f.nvregs) { return 0; }
+    if (front_is_vec128_ty(f.vty[v]) == 1) { return 1; }
+    return 0;
+}
+
 // Interface: fn ra_allocate(f: ptr<IFn>) -> int — 0 on success, 1 on the
 // internal crossing-guard violation (a compile-time guard for the
 // historical call-clobber bug class).
@@ -82,11 +109,86 @@ struct UpCtx {
     n: int,
 }
 
+fn ra_free_pmaps(p: ptr<PMap>) {
+    var cur = p;
+    while (cur != null) {
+        var nxt = cur.next;
+        free_raw(cur as int);
+        cur = nxt;
+    }
+}
+
+fn ra_free_rints(p: ptr<RInt>) {
+    var cur = p;
+    while (cur != null) {
+        var nxt = cur.next;
+        free_raw(cur as int);
+        cur = nxt;
+    }
+}
+
+fn ra_free_racts(p: ptr<RAct>, slab: Slab) {
+    var cur = p;
+    while (cur != null) {
+        var nxt = cur.next;
+        slab_ctl_free(slab, cur as int);
+        cur = nxt;
+    }
+}
+
+fn ra_free_rnodes(p: ptr<RNode>) {
+    var cur = p;
+    while (cur != null) {
+        var nxt = cur.next;
+        free_raw(cur as int);
+        cur = nxt;
+    }
+}
+
+fn ra_free_up(c: ptr<UpCtx>) {
+    free_raw(c.head as int);
+    free_raw(c.upv as int);
+    free_raw(c.upt as int);
+    free_raw(c.upn as int);
+    free_raw(c as int);
+}
+
+fn ra_bits_words(nbits: int) -> int {
+    return (nbits + 63) / 64;
+}
+
+fn ra_bit_get(bits: Slice<int>, idx: int) -> int {
+    var w = idx / 64;
+    var b = idx & 63;
+    var word = bits[w];
+    return (word >> b) & 1;
+}
+
+fn ra_bit_set(bits: Slice<int>, idx: int) {
+    var w = idx / 64;
+    var b = idx & 63;
+    var word = bits[w];
+    var mask = 1 << b;
+    bits[w] = word | mask;
+}
+
+fn ra_bit_clear(bits: Slice<int>, idx: int) {
+    var w = idx / 64;
+    var b = idx & 63;
+    var word = bits[w];
+    var mask = 1 << b;
+    var nmask = mask ^ (0 - 1);
+    bits[w] = word & nmask;
+}
+
 // is the inst call-like (its point splits live ranges into "crossing")?
 fn ra_calllike(i: Inst) -> int {
     var tag = -1;
     match (i) {
         ICall(_, _, _) => { tag = 1; }
+        ICallIndirect(_, _, _) => { tag = 1; }
+        MkClosure(_, _, _) => { tag = 1; }
+        ClosureCall(_, _, _, _) => { tag = 1; }
         IPrint(_, _) => { tag = 1; }
         IAlloc(_, _) => { tag = 1; }
         _ => { tag = 0; }
@@ -96,7 +198,7 @@ fn ra_calllike(i: Inst) -> int {
 
 // fill ninsts[bi] (inst count, list order) and bstart[bi] (cumulative
 // start point); returns the total instruction count.
-fn ra_block_meta(f: ptr<IFn>, ninsts: ptr, bstart: ptr) -> int {
+fn ra_block_meta(f: ptr<IFn>, ninsts: Slice<int>, bstart: Slice<int>) -> int {
     var total = 0;
     var b = f.blocks;
     var bi = 0;
@@ -180,13 +282,15 @@ fn ra_succ_of(b: ptr<IBlock>, m: ptr<PMap>, nblk: int, bi: int) -> SInfo {
 // positions).
 fn ra_succs(f: ptr<IFn>, m: ptr<PMap>, nblk: int) -> ptr {
     var succ = new Arr(nblk * 3);
+    // FI-REQ-022 T3: checked lane (bi counts blocks, < nblk by verifier).
+    var sn = nblk * 3;
     var b = f.blocks;
     var bi = 0;
     while (b != null) {
         var si = ra_succ_of(b, m, nblk, bi);
-        succ[bi * 3] = si.ns;
-        succ[bi * 3 + 1] = si.s0;
-        succ[bi * 3 + 2] = si.s1;
+        checked_write(succ, sn, bi * 3, si.ns);
+        checked_write(succ, sn, bi * 3 + 1, si.s0);
+        checked_write(succ, sn, bi * 3 + 2, si.s1);
         bi = bi + 1;
         b = b.next;
     }
@@ -195,7 +299,8 @@ fn ra_succs(f: ptr<IFn>, m: ptr<PMap>, nblk: int) -> ptr {
 
 // per-block use-before-def sets (buse) and def sets (bdef), flat at
 // [bi*nv+v]. Params are defined at the entry block's point 0.
-fn ra_busedefs(f: ptr<IFn>, buse: ptr, bdef: ptr, nv: int) {
+// buse/bdef are packed bitsets: one bit per (bi,v) cell.
+fn ra_busedefs(f: ptr<IFn>, buse: Slice<int>, bdef: Slice<int>, nv: int) {
     var b = f.blocks;
     var bi = 0;
     while (b != null) {
@@ -209,7 +314,7 @@ fn ra_busedefs(f: ptr<IFn>, buse: ptr, bdef: ptr, nv: int) {
             var q = 0;
             while (q < f.nparams) {
                 defined[q] = 1;
-                bdef[q] = 1;
+                ra_bit_set(bdef, q);
                 q = q + 1;
             }
         }
@@ -220,25 +325,26 @@ fn ra_busedefs(f: ptr<IFn>, buse: ptr, bdef: ptr, nv: int) {
             while (k < nu) {
                 var u = inst_use(n.i, k);
                 if (u >= 0) {
-                    if (defined[u] == 0) { buse[bi * nv + u] = 1; }
+                    if (defined[u] == 0) { ra_bit_set(buse, bi * nv + u); }
                 }
                 k = k + 1;
             }
             var d = inst_def(n.i);
             if (d >= 0) {
                 defined[d] = 1;
-                bdef[bi * nv + d] = 1;
+                ra_bit_set(bdef, bi * nv + d);
             }
             n = n.next;
         }
+        free_raw(defined as int);
         bi = bi + 1;
         b = b.next;
     }
 }
 
 // backward fixpoint: in = uses U (out \ defs), blocks visited in reverse
-// list order until nothing changes.
-fn ra_liveness(succ: ptr, buse: ptr, bdef: ptr, livein: ptr, liveout: ptr, nblk: int, nv: int) {
+// list order until nothing changes. buse/bdef/livein/liveout are packed bitsets.
+fn ra_liveness(succ: Slice<int>, buse: Slice<int>, bdef: Slice<int>, livein: Slice<int>, liveout: Slice<int>, nblk: int, nv: int) {
     var changed = 1;
     while (changed == 1) {
         changed = 0;
@@ -251,26 +357,30 @@ fn ra_liveness(succ: ptr, buse: ptr, bdef: ptr, livein: ptr, liveout: ptr, nblk:
                 if (ns >= 1) {
                     var sp = succ[bi * 3 + 1];
                     if (sp >= 0) {
-                        if (livein[sp * nv + v] == 1) { out = 1; }
+                        if (ra_bit_get(livein, sp * nv + v) == 1) { out = 1; }
                     }
                 }
                 if (ns >= 2) {
                     var sp2 = succ[bi * 3 + 2];
                     if (sp2 >= 0) {
-                        if (livein[sp2 * nv + v] == 1) { out = 1; }
+                        if (ra_bit_get(livein, sp2 * nv + v) == 1) { out = 1; }
                     }
                 }
                 var inn = 0;
-                if (buse[bi * nv + v] == 1) { inn = 1; }
+                if (ra_bit_get(buse, bi * nv + v) == 1) { inn = 1; }
                 if (out == 1) {
-                    if (bdef[bi * nv + v] == 0) { inn = 1; }
+                    if (ra_bit_get(bdef, bi * nv + v) == 0) { inn = 1; }
                 }
-                if (inn != livein[bi * nv + v]) {
-                    livein[bi * nv + v] = inn;
+                var cur_in = ra_bit_get(livein, bi * nv + v);
+                if (inn != cur_in) {
+                    if (inn == 1) { ra_bit_set(livein, bi * nv + v); }
+                    else { ra_bit_clear(livein, bi * nv + v); }
                     changed = 1;
                 }
-                if (out != liveout[bi * nv + v]) {
-                    liveout[bi * nv + v] = out;
+                var cur_out = ra_bit_get(liveout, bi * nv + v);
+                if (out != cur_out) {
+                    if (out == 1) { ra_bit_set(liveout, bi * nv + v); }
+                    else { ra_bit_clear(liveout, bi * nv + v); }
                     changed = 1;
                 }
                 v = v + 1;
@@ -284,14 +394,15 @@ fn ra_liveness(succ: ptr, buse: ptr, bdef: ptr, livein: ptr, liveout: ptr, nblk:
 // inserted into live BEFORE the check, exactly like regalloc.rs:266-282),
 // then backward walk seeded by live-out (regalloc.rs:284-310). No MkBox /
 // MkClosure operand special-case: those insts do not exist in this IR.
-fn ra_crossing(f: ptr<IFn>, livein: ptr, liveout: ptr, crosses: ptr, nv: int) {
+// livein/liveout are packed bitsets.
+fn ra_crossing(f: ptr<IFn>, livein: Slice<int>, liveout: Slice<int>, crosses: Slice<int>, nv: int) {
     var b = f.blocks;
     var bi = 0;
     while (b != null) {
         var live = new Arr(nv);
         var w = 0;
         while (w < nv) {
-            live[w] = livein[bi * nv + w];
+            live[w] = ra_bit_get(livein, bi * nv + w);
             w = w + 1;
         }
         var n = b.insts;
@@ -304,11 +415,12 @@ fn ra_crossing(f: ptr<IFn>, livein: ptr, liveout: ptr, crosses: ptr, nv: int) {
                 k = k + 1;
             }
             var cl = ra_calllike(n.i);
-            if (cl == 1) { ra_mark(live, crosses, nv); }
+            if (cl == 1) { ra_mark(slice_from_ptr(live, nv), crosses, nv); }
             var d = inst_def(n.i);
             if (d >= 0) { live[d] = 0; }
             n = n.next;
         }
+        free_raw(live as int);
         bi = bi + 1;
         b = b.next;
     }
@@ -318,7 +430,7 @@ fn ra_crossing(f: ptr<IFn>, livein: ptr, liveout: ptr, crosses: ptr, nv: int) {
         var live2 = new Arr(nv);
         var w3 = 0;
         while (w3 < nv) {
-            live2[w3] = liveout[bi * nv + w3];
+            live2[w3] = ra_bit_get(liveout, bi * nv + w3);
             w3 = w3 + 1;
         }
         // reversed inst chain via a dummy head (field access needs the
@@ -332,7 +444,7 @@ fn ra_crossing(f: ptr<IFn>, livein: ptr, liveout: ptr, crosses: ptr, nv: int) {
         var rn = dummy.next;
         while (rn != null) {
             var cl2 = ra_calllike(rn.n.i);
-            if (cl2 == 1) { ra_mark(live2, crosses, nv); }
+            if (cl2 == 1) { ra_mark(slice_from_ptr(live2, nv), crosses, nv); }
             var nu2 = inst_nuses(rn.n.i);
             var k2 = 0;
             while (k2 < nu2) {
@@ -344,13 +456,15 @@ fn ra_crossing(f: ptr<IFn>, livein: ptr, liveout: ptr, crosses: ptr, nv: int) {
             if (d2 >= 0) { live2[d2] = 0; }
             rn = rn.next;
         }
+        ra_free_rnodes(dummy.next);
+        free_raw(live2 as int);
         bi = bi + 1;
         b = b.next;
     }
 }
 
 // mark every live vreg in the live bitmap as crossing
-fn ra_mark(live: ptr, crosses: ptr, nv: int) {
+fn ra_mark(live: Slice<int>, crosses: Slice<int>, nv: int) {
     var w = 0;
     while (w < nv) {
         if (live[w] == 1) { crosses[w] = 1; }
@@ -361,7 +475,10 @@ fn ra_mark(live: ptr, crosses: ptr, nv: int) {
 // per-vreg (start, end): defs/uses min/max over the linear points, params
 // at 0, live-in extends start to the block start, live-out extends end to
 // the block end.
-fn ra_ranges(f: ptr<IFn>, starts: ptr, ends: ptr, livein: ptr, liveout: ptr, nv: int, bstart: ptr, ninsts: ptr) {
+// FI-REQ-022 T2a: all six arrays are Slice<int> (were ptr). Extents are
+// manifest at the single call site (nv / nblk / nwords); the caller keeps
+// owning plain-Arrs (it frees them) and passes checked Slice views.
+fn ra_ranges(f: ptr<IFn>, starts: Slice<int>, ends: Slice<int>, livein: Slice<int>, liveout: Slice<int>, nv: int, bstart: Slice<int>, ninsts: Slice<int>) {
     var v0 = 0;
     while (v0 < nv) {
         starts[v0] = -1;
@@ -408,10 +525,10 @@ fn ra_ranges(f: ptr<IFn>, starts: ptr, ends: ptr, livein: ptr, liveout: ptr, nv:
         var be = bs + ninsts[bi];
         var v = 0;
         while (v < nv) {
-            if (livein[bi * nv + v] == 1) {
+            if (ra_bit_get(livein, bi * nv + v) == 1) {
                 if (bs < starts[v]) { starts[v] = bs; }
             }
-            if (liveout[bi * nv + v] == 1) {
+            if (ra_bit_get(liveout, bi * nv + v) == 1) {
                 if (ends[v] < be) { ends[v] = be; }
             }
             v = v + 1;
@@ -455,7 +572,10 @@ fn ra_ins(head: ptr<RInt>, x: ptr<RInt>) -> ptr<RInt> {
 // be placed in a caller-saved register. ra_verify re-checks the invariant
 // at the end of allocation. This ordering is what makes the wrap-around
 // split safe; revisit if liveness order or the block layout changes.
-fn ra_intervals(starts: ptr, ends: ptr, crosses: ptr, nv: int, total: int) -> ptr<RInt> {
+// FI-REQ-022 T2b: token ranges are Slice<int> (were ptr). Extents are
+// manifest at the single call site (nv for all three); the caller keeps
+// owning plain-Arrs (frees them) and passes checked Slice views.
+fn ra_intervals(starts: Slice<int>, ends: Slice<int>, crosses: Slice<int>, nv: int, total: int) -> ptr<RInt> {
     var list = null;
     var v = 0;
     while (v < nv) {
@@ -479,7 +599,7 @@ fn ra_intervals(starts: ptr, ends: ptr, crosses: ptr, nv: int, total: int) -> pt
 
 fn up_new(nv: int) -> ptr<UpCtx> {
     var c = UpCtx(new Arr(nv), new Arr(16), new Arr(16), new Arr(16), 16, 0);
-    ra_fill_head(c.head, nv);
+    ra_fill_head(slice_from_ptr(c.head, nv), nv);
     return c;
 }
 
@@ -487,7 +607,12 @@ fn up_new(nv: int) -> ptr<UpCtx> {
 // travels as a bare `ptr` — the ORE backends miscompile x.field[i] writes
 // inside loops (stale-temp base), so field-indexed arrays are always
 // hoisted into plain locals first.
-fn ra_fill_head(head: ptr, nv: int) {
+// FI-REQ-022 T2b: head is Slice<int> (was ptr); the caller passes a
+// checked view over the owned UpCtx.head Arr (extent nv). UpCtx.head
+// stays a ptr field: direct x.field[i] writes miscompile in the backends
+// (note above), so field-indexed arrays keep the hoist pattern; only this
+// param lane is converted.
+fn ra_fill_head(head: Slice<int>, nv: int) {
     var i = 0;
     while (i < nv) {
         head[i] = -1;
@@ -497,7 +622,9 @@ fn ra_fill_head(head: ptr, nv: int) {
 
 // record one use of vreg v at point p; chains run from the LAST use down
 // to the first (points are appended in ascending scan order).
-fn up_add(c: ptr<UpCtx>, v: int, p: int) {
+// FI-REQ-022 T3: checked lane (head is nv-sized, chains cap-sized).
+// Callers pass f.nvregs; growth keeps cap as the vector bound.
+fn up_add(c: ptr<UpCtx>, v: int, p: int, nv: int) {
     var upv = c.upv;
     var upt = c.upt;
     var upn = c.upn;
@@ -512,10 +639,10 @@ fn up_add(c: ptr<UpCtx>, v: int, p: int) {
         upn = arr_grow(upn, cap, nc);
         cap = nc;
     }
-    upv[n] = v;
-    upt[n] = p;
-    upn[n] = head[v];
-    head[v] = n;
+    checked_write(upv, cap, n, v);
+    checked_write(upt, cap, n, p);
+    checked_write(upn, cap, n, checked_read(head, nv, v));
+    checked_write(head, nv, v, n);
     c.upv = upv;
     c.upt = upt;
     c.upn = upn;
@@ -525,16 +652,18 @@ fn up_add(c: ptr<UpCtx>, v: int, p: int) {
 }
 
 // the first use point of v at or after s (or a huge sentinel when none).
-fn up_next_use(c: ptr<UpCtx>, v: int, s: int) -> int {
+// FI-REQ-022 T3: checked lane (chain indices < n <= cap; head is nv-sized).
+fn up_next_use(c: ptr<UpCtx>, v: int, s: int, nv: int) -> int {
     var head = c.head;
     var upt = c.upt;
     var upn = c.upn;
     var best = 2000000000;
-    var i = head[v];
+    var cap = c.cap;
+    var i = checked_read(head, nv, v);
     while (i >= 0) {
-        if (upt[i] < s) { break; }
-        best = upt[i];
-        i = upn[i];
+        if (checked_read(upt, cap, i) < s) { break; }
+        best = checked_read(upt, cap, i);
+        i = checked_read(upn, cap, i);
     }
     return best;
 }
@@ -550,7 +679,7 @@ fn ra_fill_up(f: ptr<IFn>, up: ptr<UpCtx>) {
             var k = 0;
             while (k < nu) {
                 var u = inst_use(n.i, k);
-                if (u >= 0) { up_add(up, u, p); }
+                if (u >= 0) { up_add(up, u, p, f.nvregs); }
                 k = k + 1;
             }
             p = p + 1;
@@ -569,13 +698,23 @@ fn ra_used(active: ptr<RAct>, r: int) -> int {
     return 0;
 }
 
-// drop active intervals ending strictly before point s
-fn ra_expire(active: ptr<RAct>, s: int) -> ptr<RAct> {
-    var keep = null;
+// drop active intervals ending strictly before point s; expired slots go
+// back to the slab freelist for immediate reuse by later intervals.
+fn ra_expire(active: ptr<RAct>, s: int, slab: Slab) -> ptr<RAct> {
+    var keep: ptr<RAct> = null;
+    var tail: ptr<RAct> = null;
     var a = active;
     while (a != null) {
-        if (a.e >= s) { keep = RAct(a.v, a.e, a.r, keep); }
-        a = a.next;
+        var nxt = a.next;
+        if (a.e < s) {
+            slab_ctl_free(slab, a as int);
+        } else {
+            a.next = null;
+            if (tail == null) { keep = a; }
+            else { tail.next = a; }
+            tail = a;
+        }
+        a = nxt;
     }
     return keep;
 }
@@ -610,40 +749,91 @@ fn ra_pick(active: ptr<RAct>, lo: int, hi: int) -> int {
 // linear scan over the sorted intervals; writes f.locs / f.nspills.
 // `active` is a dummy-headed linked list of (vreg, end, reg). The locs
 // array travels as a bare local (see up_add's note on field-index writes).
+// FP pools are d0-d15 (17..32) separate from GP x pools (0..16); enc
+// ranges do not overlap so the single active list is safe but the
+// callee-vs-caller and spill-victim decisions must be per-file.
 fn ra_scan(f: ptr<IFn>, list: ptr<RInt>, up: ptr<UpCtx>) {
     var locs = f.locs;
     var nspills = f.nspills;
     var active = RAct(0, 0, 0, null);
+    // Slab for RAct nodes: stride 32 (v,e,r,next), per-chunk hint from the
+    // function size (growth covers miscounts; no fallback needed).
+    var slab = slab_create(32, f.nvregs * 2 + 8);
+    // Prototype node: slab_alloc copies its current words into a fresh
+    // slot, so steady-state allocation needs no per-node heap temp.
+    var proto = RAct(0, 0, 0, null);
     var cur = list;
     while (cur != null) {
         var v = cur.v;
         var s = cur.s;
         var e = cur.e;
         var x = cur.x;
-        active.next = ra_expire(active.next, s);
-        var lo = 0;
-        var hi = 6;
-        if (x == 1) {
-            lo = 7;
-            hi = 16;
+        active.next = ra_expire(active.next, s, slab);
+        var is_fp = is_fp_vreg(f, v);
+        var is_vec = is_vec_vreg(f, v);
+        // Pool ranges are owned by target_aarch64.ore; the allocator only
+        // implements first-free/evict/spill policy over them.
+        // vectors use the Q caller range only. Crossing vector
+        // vregs have no callee-saved class, so they always spill (chosen
+        // stays -1 below); ra_verify enforces the same rule.
+        var lo = target_gp_caller_lo();
+        var hi = target_gp_caller_hi();
+        var alo = -1;
+        var ahi = -1;
+        if (is_vec == 1) {
+            if (x == 1) {
+                lo = -2;
+                hi = -3;
+            } else {
+                lo = target_vec_caller_lo();
+                hi = target_vec_caller_hi();
+            }
+        } else if (is_fp == 1) {
+            if (x == 1) {
+                lo = target_fp_callee_lo();
+                hi = target_fp_callee_hi();
+            } else {
+                lo = target_fp_caller_lo();
+                hi = target_fp_caller_hi();
+                alo = target_fp_callee_lo();
+                ahi = target_fp_callee_hi();
+            }
+        } else {
+            if (x == 1) {
+                lo = target_gp_callee_lo();
+                hi = target_gp_callee_hi();
+            } else {
+                lo = target_gp_caller_lo();
+                hi = target_gp_caller_hi();
+                alo = target_gp_callee_lo();
+                ahi = target_gp_callee_hi();
+            }
         }
         var chosen = ra_pick(active.next, lo, hi);
         var alt = -1;
-        if (x == 0) { alt = ra_pick(active.next, 7, 16); }
+        if (alo >= 0) { alt = ra_pick(active.next, alo, ahi); }
         if (chosen < 0) { chosen = alt; }
         if (chosen < 0) {
             // eviction: furthest-next-use victim; crossing newcomers may
-            // only take callee-saved registers
-            var nnext = up_next_use(up, v, s);
-            var victim = RAct(0, 0, 0, null);
+            // only take callee-saved registers; victim must be same file
+            // (GP vs FP pools do not overlap but victim search must not
+            // cross files or the callee guard is meaningless).
+            var nnext = up_next_use(up, v, s, f.nvregs);
+            var victim: ptr<RAct> = null;
             var vhit = 0;
             var vnext = 0;
             var a = active.next;
             while (a != null) {
-                var an = up_next_use(up, a.v, s);
+                var an = up_next_use(up, a.v, s, f.nvregs);
                 var ok = 1;
-                if (x == 1) {
-                    if (a.r < 7) { ok = 0; }
+                if (is_fp_vreg(f, a.v) != is_fp) { ok = 0; }
+                if (is_vec_vreg(f, a.v) != is_vec) { ok = 0; }
+                if (ok == 1) {
+                    if (x == 1) {
+                        // Crossing newcomers may only evict callee-saved
+                        // holders; the callee set is owned by the target.
+                        if (target_enc_callee(a.r) == 0) { ok = 0; }
+                    }
                 }
                 if (ok == 1) {
                     if (an > vnext) {
@@ -661,38 +851,49 @@ fn ra_scan(f: ptr<IFn>, list: ptr<RInt>, up: ptr<UpCtx>) {
             if (doevict == 1) {
                 chosen = victim.r;
                 active.next = ra_remove(active.next, victim);
-                locs[victim.v] = nspills;
-                nspills = nspills + 1;
+                locs[victim.v] = loc_spill(nspills);
+                if (is_vec_vreg(f, victim.v) == 1) { nspills = nspills + 2; } else { nspills = nspills + 1; }
+                slab_ctl_free(slab, victim as int);
             }
         }
         if (chosen >= 0) {
-            locs[v] = 0 - (chosen + 1);
-            active.next = RAct(v, e, chosen, active.next);
+            if (is_vec == 1) { locs[v] = loc_qreg(chosen); } else if (is_fp == 1) { locs[v] = loc_fpreg(chosen); } else { locs[v] = loc_gpreg(chosen); }
+            proto.v = v;
+            proto.e = e;
+            proto.r = chosen;
+            proto.next = active.next;
+            active.next = slab_alloc(slab, proto);
         } else {
-            locs[v] = nspills;
-            nspills = nspills + 1;
+            locs[v] = loc_spill(nspills);
+            if (is_vec == 1) { nspills = nspills + 2; } else { nspills = nspills + 1; }
         }
         cur = cur.next;
     }
+    ra_free_racts(active.next, slab);
+    slab_ctl_destroy(slab);
+    free_raw(proto as int);
     f.nspills = nspills;
 }
 
 // compile-time guard for the historical call-clobber bug class: every
-// crossing vreg must end up in a spill slot or a callee-saved register
-// (x19..x28 => locs -17..-8).
-fn ra_verify(f: ptr<IFn>, crosses: ptr, nv: int) -> int {
+// crossing vreg must end up in a spill slot or a callee-saved register.
+// The callee set is owned by target_aarch64.ore (target_enc_callee).
+fn ra_verify(f: ptr<IFn>, crosses: Slice<int>, nv: int) -> int {
     var locs = f.locs;
     var v = 0;
     while (v < nv) {
         if (crosses[v] == 1) {
             var lv = locs[v];
+            var kind = loc_kind(lv);
             var ok = 0;
-            if (lv >= 0) { ok = 1; }
-            if (lv <= -8) {
-                if (lv >= -17) { ok = 1; }
+            if (kind == 1) { ok = 1; }
+            else if (kind == 4) { ok = 0; }
+            else if (kind == 2 || kind == 3) {
+                var enc = loc_index(lv);
+                if (target_enc_callee(enc) == 1) { ok = 1; }
             }
             if (ok == 0) {
-                print("RA-INTERNAL: crossing vreg in caller-saved\n");
+                diag("RA-INTERNAL: crossing vreg in caller-saved\n");
                 return 1;
             }
         }
@@ -707,47 +908,66 @@ fn ra_allocate(f: ptr<IFn>) -> int {
     var nblk = f.nblocks;
     f.nspills = 0;
     if (nv == 0) { return 0; }
-    var locs = new Arr(nv);
+    // FI-REQ-022 T1a: locs is Slice<int>; fill then publish.
+    var locs = fresh_int_slice(nv);
     var v0 = 0;
     while (v0 < nv) {
-        locs[v0] = -100;
+        locs[v0] = loc_dead();
         v0 = v0 + 1;
     }
     f.locs = locs;
     if (nblk == 0) { return 0; }
     var ninsts = new Arr(nblk);
     var bstart = new Arr(nblk);
-    var total = ra_block_meta(f, ninsts, bstart);
+    // FI-REQ-022 T2a: checked Slice views over the owned plain-Arrs
+    // (the Arrs stay owned here because they are freed below).
+    var total = ra_block_meta(f, slice_from_ptr(ninsts, nblk), slice_from_ptr(bstart, nblk));
     var m = ra_pos_map(f);
     var succ = ra_succs(f, m, nblk);
+    ra_free_pmaps(m);
     var nv2 = nv * nblk;
-    var buse = new Arr(nv2);
-    var bdef = new Arr(nv2);
-    var livein = new Arr(nv2);
-    var liveout = new Arr(nv2);
+    var nwords = ra_bits_words(nv2);
+    var buse = new Arr(nwords);
+    var bdef = new Arr(nwords);
+    var livein = new Arr(nwords);
+    var liveout = new Arr(nwords);
     var z = 0;
-    while (z < nv2) {
+    while (z < nwords) {
         buse[z] = 0;
         bdef[z] = 0;
         livein[z] = 0;
         liveout[z] = 0;
         z = z + 1;
     }
-    ra_busedefs(f, buse, bdef, nv);
-    ra_liveness(succ, buse, bdef, livein, liveout, nblk, nv);
+    ra_busedefs(f, slice_from_ptr(buse, nwords), slice_from_ptr(bdef, nwords), nv);
+    // FI-REQ-022 T2b: succ extent is nblk*3 (ra_succs layout [ns,s0,s1]).
+    ra_liveness(slice_from_ptr(succ, nblk * 3), slice_from_ptr(buse, nwords), slice_from_ptr(bdef, nwords), slice_from_ptr(livein, nwords), slice_from_ptr(liveout, nwords), nblk, nv);
+    free_raw(succ as int);
+    free_raw(buse as int);
+    free_raw(bdef as int);
     var crosses = new Arr(nv);
     var c0 = 0;
     while (c0 < nv) {
         crosses[c0] = 0;
         c0 = c0 + 1;
     }
-    ra_crossing(f, livein, liveout, crosses, nv);
+    ra_crossing(f, slice_from_ptr(livein, nwords), slice_from_ptr(liveout, nwords), slice_from_ptr(crosses, nv), nv);
     var starts = new Arr(nv);
     var ends = new Arr(nv);
-    ra_ranges(f, starts, ends, livein, liveout, nv, bstart, ninsts);
+    ra_ranges(f, slice_from_ptr(starts, nv), slice_from_ptr(ends, nv), slice_from_ptr(livein, nwords), slice_from_ptr(liveout, nwords), nv, slice_from_ptr(bstart, nblk), slice_from_ptr(ninsts, nblk));
+    free_raw(ninsts as int);
+    free_raw(bstart as int);
+    free_raw(livein as int);
+    free_raw(liveout as int);
     var up = up_new(nv);
     ra_fill_up(f, up);
-    var list = ra_intervals(starts, ends, crosses, nv, total);
+    var list = ra_intervals(slice_from_ptr(starts, nv), slice_from_ptr(ends, nv), slice_from_ptr(crosses, nv), nv, total);
+    free_raw(starts as int);
+    free_raw(ends as int);
     ra_scan(f, list, up);
-    return ra_verify(f, crosses, nv);
+    ra_free_rints(list);
+    ra_free_up(up);
+    var result = ra_verify(f, slice_from_ptr(crosses, nv), nv);
+    free_raw(crosses as int);
+    return result;
 }

@@ -1,0 +1,10 @@
+struct Handle { id: int }
+struct S { h: Handle, x: int }
+fn main() -> int {
+    var s = S(Handle(0), 5);
+    var h = s.h;
+    s.h = Handle(0);
+    var h2 = s.h;
+    print(s.x);
+    return 0;
+}

@@ -1,0 +1,19 @@
+// FI-REQ-013 negative (gate-coverage): a raw deref nested in a match
+// subject, with no other S2 opener in the program, must still FAIL.
+// The s2_shape gate inspects SMatch subjects, so the deref authority
+// check runs and rejects the safe raw deref. The deref hides inside an
+// enum constructor call so the subject stays well-typed (enum).
+enum E {
+    A(x: int),
+    B,
+}
+fn h(p: ptr<int>) -> int {
+    match (A(*p)) {
+        A(x) => { return x; }
+        B => { return 0; }
+    }
+    return 0;
+}
+fn main() -> int {
+    return 0;
+}

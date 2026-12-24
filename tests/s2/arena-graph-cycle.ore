@@ -1,0 +1,15 @@
+struct Node { val: int, next: int }
+fn main() -> int {
+  region arena {
+    let n1 = arena.alloc<Node>(Node(1, 0));
+    let n2 = arena.alloc<Node>(Node(2, 0));
+    n1.next = 2;
+    n2.next = 1;
+    let v1 = n1.val;
+    let v2 = n2.val;
+    print(v1);
+    print(v2);
+    print(n1.next);
+  }
+  return 0;
+}

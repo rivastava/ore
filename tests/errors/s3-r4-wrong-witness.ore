@@ -1,0 +1,15 @@
+trait Eq<T> {
+    fn eq(a: T, b: T) -> bool;
+}
+
+impl Eq for int {
+    eq: wrong
+}
+
+fn wrong(a: int) -> bool {
+    return true;
+}
+
+fn main() -> int {
+    return 0;
+}

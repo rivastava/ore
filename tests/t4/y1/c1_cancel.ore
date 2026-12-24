@@ -1,0 +1,69 @@
+// Y1 CONSUMER cancel path (REAL lane): A parks on a long real deadline,
+// is cancelled while pending, observes the flag on resume, runs cleanup
+// exactly once, and reports Cancelled. No waiting for the deadline:
+// cancellation-while-pending is deadline-independent.
+#include "../../../stdlib/async.ore"
+struct A {
+    cleaned: int
+}
+struct B {
+    left: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<A>(sid, A(0));
+            var rb = task_spawn<B>(sid, B(2));
+            match (ra) {
+                SyncOk(ta) => {
+                    match (rb) {
+                        SyncOk(tb) => {
+                            var ida = ta.id;
+                            var idb = tb.id;
+                            var sta = ta.state;
+                            var stb = tb.state;
+                            print(showi(sched_poll(sid, ida)));
+                            print(showi(async_sleep_register(ida, 60000000000, 0)));
+                            print(async_was_genuine(ida));
+                            print(showi(sched_poll(sid, idb)));
+                            stb.left = stb.left - 1;
+                            print(stb.left);
+                            print(showi(task_note_yield(idb, 0, 0)));
+                            print(showi(task_cancel(ida)));
+                            print(showi(sched_poll(sid, ida)));
+                            sta.cleaned = sta.cleaned + 1;
+                            print(showi(task_note_done(ida, 2)));
+                            print(sta.cleaned);
+                            print(showi(sched_poll(sid, idb)));
+                            stb.left = stb.left - 1;
+                            print(stb.left);
+                            print(showi(task_note_done(idb, 0)));
+                            var ja = task_join<A>(&ta);
+                            match (ja) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(900); return 1; }
+                            }
+                            var jb = task_join<B>(&tb);
+                            match (jb) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

@@ -36,8 +36,10 @@ if [ -z "$SDKS" ]; then
     exit 1
 fi
 if ! as -arch arm64 -o "$SCRATCH/uart.o" "$SCRATCH/uart.s" 2>"$SCRATCH/as.err" \
+   || ! as -arch arm64 -o "$SCRATCH/shim.o" tools/free_raw_host.s 2>"$SCRATCH/as.err" \
+   || ! as -arch arm64 -o "$SCRATCH/vfs_host.o" tools/vfs_host.s 2>"$SCRATCH/as.err" \
    || ! ld -arch arm64 -platform_version macos 26.0 26.1 -e _start \
-        -o "$SCRATCH/uart.bin" "$SCRATCH/uart.o" -lSystem -syslibroot "$SDKS" 2>"$SCRATCH/ld.err"; then
+        -o "$SCRATCH/uart.bin" "$SCRATCH/uart.o" "$SCRATCH/shim.o" "$SCRATCH/vfs_host.o" -lSystem -syslibroot "$SDKS" 2>"$SCRATCH/ld.err"; then
     echo "boot_uart_hello: as/ld of the driver failed" >&2
     head -5 "$SCRATCH/as.err" >&2
     head -5 "$SCRATCH/ld.err" >&2

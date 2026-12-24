@@ -1,0 +1,14 @@
+// X3-0 P3: returned-capture integrity (use-after-free canary). The capture
+// moves out as the return value; the caller owns intact contents. If the
+// env drop fired again, the buffer would be recycled and the canary lost.
+#include "../../../stdlib/vec.ore"
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    vec_push_int(&mut v, 66);
+    var f = fn() -> Vec<int> captures[move v] { return v; };
+    var w = f();
+    print(vec_get_int(&w, 0));
+    print(vec_get_int(&w, 1));
+    return 0;
+}

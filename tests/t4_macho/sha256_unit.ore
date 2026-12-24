@@ -1,0 +1,58 @@
+// SHA-256 unit: FIPS + oracle-pinned vectors (digests generated
+// by hashlib at authoring time; inputs constructed by repetition so no
+// long literal is hand-transcribed).
+// Expected: T4-SHA256-OK + RC=0.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/sha256.ore"
+
+fn rep(c: str, n: int) -> str {
+    var s = "";
+    var i = 0;
+    while (i < n) {
+        s = cat(s, c);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn streq(a: str, b: str) -> int {
+    if (len(a) != len(b)) { return 0; }
+    var i = 0;
+    while (i < len(a)) {
+        if (code(a, i) != code(b, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn check(name: str, got: str, want: str) -> int {
+    if (streq(got, want) != 1) {
+        print("MISMATCH ");
+        print(name);
+        print(" got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var bad = 0;
+    if (check("empty", sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") != 0) { bad = 1; }
+    if (check("abc", sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0) { bad = 1; }
+    // 56-byte input: padding spills into a second block (boundary pin).
+    if (check("a56", sha256_hex(rep("a", 56)), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a") != 0) { bad = 1; }
+    // 64-byte input: full data block + full padding block.
+    if (check("a64", sha256_hex(rep("a", 64)), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb") != 0) { bad = 1; }
+    // 120-byte input: multi-block message.
+    if (check("xy120", sha256_hex(rep("xy", 60)), "b35303f671327b63dc988f85a791c9559f91ed5b68e12190fa1cafab1036d3f8") != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T4-SHA256-OK\n");
+    } else {
+        print("T4-SHA256-MISMATCH\n");
+    }
+    return bad;
+}

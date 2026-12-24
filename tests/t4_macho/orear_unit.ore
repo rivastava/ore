@@ -1,0 +1,129 @@
+// archive unit: build/verify/extract/lookup + tamper rejects.
+// Expected: T4-OREAR-OK + RC=0.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/sha256.ore"
+#include "../../stdlib/orear.ore"
+
+fn streq(a: str, b: str) -> int {
+    if (len(a) != len(b)) { return 0; }
+    var i = 0;
+    while (i < len(a)) {
+        if (code(a, i) != code(b, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn check(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(" got ");
+        print(orear_itoa(got));
+        print(" want ");
+        print(orear_itoa(want));
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn checks(name: str, got: str, want: str) -> int {
+    if (streq(got, want) != 1) {
+        print("MISMATCH ");
+        print(name);
+        print(" got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var bad = 0;
+    var m = orear_new();
+    // Two members: 4 bytes + 8 bytes.
+    var a = orear_add_member(m, "alpha.o", 0, 7, "00010203");
+    if (check("add-a", a, 0) != 0) { bad = 1; }
+    var b = orear_add_member(m, "beta.o", 0, 6, "0405060708090a0b");
+    if (check("add-b", b, 1) != 0) { bad = 1; }
+    var s0 = orear_add_sym(m, "_foo", 0, 4, 0);
+    if (check("sym-foo", s0, 0) != 0) { bad = 1; }
+    var s1 = orear_add_sym(m, "_bar", 0, 4, 1);
+    if (check("sym-bar", s1, 1) != 0) { bad = 1; }
+    // Lookup.
+    if (check("lookup-foo", orear_lookup(m, "_foo", 0, 4), 0) != 0) { bad = 1; }
+    if (check("lookup-bar", orear_lookup(m, "_bar", 0, 4), 1) != 0) { bad = 1; }
+    if (check("lookup-miss", orear_lookup(m, "_nope", 0, 5), 0 - 1) != 0) { bad = 1; }
+    // Extract.
+    if (checks("extract-a", orear_member_hex(m, 0), "00010203") != 0) { bad = 1; }
+    if (checks("extract-b", orear_member_hex(m, 1), "0405060708090a0b") != 0) { bad = 1; }
+    // Layout: magic 7 + u32 + (4+7+8+32) + (4+6+8+32) + u32 + (4+4+4)*2.
+    // member table = 51 + 50 = 101; symtab = 12 + 12 = 24.
+    // size = 7+4+101+4+24 + (4+8) = 152.
+    if (check("image-size", orear_image_size(m), 152) != 0) { bad = 1; }
+    if (check("off-a", orear_member_off(m, 0), 140) != 0) { bad = 1; }
+    if (check("off-b", orear_member_off(m, 1), 144) != 0) { bad = 1; }
+    // Offsets: 7+4=11; member entries 11..112; nsym at 112..116;
+    // syms 116..140; bodies 140..152.
+    // Round-trip: serialize, parse, compare.
+    var hex = orear_serialize(m);
+    if (check("hexlen", len(hex), 304) != 0) { bad = 1; }
+    var m2 = orear_parse(hex);
+    if (check("parse-errs", m2.errs, 0) != 0) { bad = 1; }
+    if (check("parse-nmem", m2.nmem, 2) != 0) { bad = 1; }
+    if (check("parse-nsym", m2.nsym, 2) != 0) { bad = 1; }
+    if (check("parse-lookup", orear_lookup(m2, "_bar", 0, 4), 1) != 0) { bad = 1; }
+    if (checks("parse-extract", orear_member_hex(m2, 0), "00010203") != 0) { bad = 1; }
+    if (checks("parse-hash", orear_member_hash(m2, 1), orear_member_hash(m, 1)) != 0) { bad = 1; }
+    // Reject paths (each on a fresh builder or parsed image).
+    var d = orear_new();
+    orear_add_member(d, "a.o", 0, 3, "00");
+    if (check("dup-member-idx", orear_add_member(d, "a.o", 0, 3, "00"), 0 - 1) != 0) { bad = 1; }
+    if (check("dup-member-errs", d.errs, 1) != 0) { bad = 1; }
+    var e = orear_new();
+    orear_add_member(e, "a.o", 0, 3, "00");
+    orear_add_sym(e, "_x", 0, 2, 0);
+    if (check("dup-sym-idx", orear_add_sym(e, "_x", 0, 2, 0), 0 - 1) != 0) { bad = 1; }
+    // Cross-member duplicate: first member wins (link policy is T4.2b-owned).
+    orear_add_member(e, "b.o", 0, 3, "11");
+    if (check("dup-cross-wins", orear_add_sym(e, "_x", 0, 2, 1), 0) != 0) { bad = 1; }
+    if (check("dup-cross-lookup", orear_lookup(e, "_x", 0, 2), 0) != 0) { bad = 1; }
+    var f = orear_new();
+    orear_add_member(f, "a.o", 0, 3, "00");
+    if (check("sym-badmem", orear_add_sym(f, "_x", 0, 2, 7), 0 - 1) != 0) { bad = 1; }
+    var g = orear_new();
+    if (check("odd-hex", orear_add_member(g, "a.o", 0, 3, "0"), 0 - 1) != 0) { bad = 1; }
+    var h = orear_new();
+    if (check("bad-name", orear_add_member(h, "a o", 0, 3, "00"), 0 - 1) != 0) { bad = 1; }
+    // Tamper: flip one hex char in the body region -> hash mismatch.
+    var t = orear_serialize(m);
+    var badhex = cat(slice(t, 0, 290), cat("f", slice(t, 291, len(t))));
+    var mt = orear_parse(badhex);
+    if (check("tamper-rejected", mt.errs, 1) != 0) { bad = 1; }
+    // Truncate: drop the last byte -> body size mismatch.
+    var trunc = slice(t, 0, len(t) - 2);
+    var mtr = orear_parse(trunc);
+    if (check("trunc-rejected", mtr.errs, 1) != 0) { bad = 1; }
+    // Bad magic.
+    var badmag = cat("ff", slice(t, 2, len(t)));
+    var mm = orear_parse(badmag);
+    if (check("magic-rejected", mm.errs, 1) != 0) { bad = 1; }
+    // Swapped symbol member (valid encoding, wrong binding): parse must
+    // accept (it cannot know intent); the consumer proves the binding.
+    if (m.errs != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T4-OREAR-OK\n");
+    } else {
+        print("T4-OREAR-MISMATCH\n");
+    }
+    // Full emit (gate packs + verifies the bytes).
+    if (orear_emit(m) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T4-OREAR-EMIT-OK\n");
+    }
+    return bad;
+}

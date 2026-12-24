@@ -1,0 +1,234 @@
+// clock.ore — ORE monotonic time policy (T2 I2).
+//
+// ONE policy, two mechanisms. This file is policy: the public unit, the
+// checked conversion, the abstract clock boundary, the explicit mock clock,
+// and the deadline policy. Mechanism differs ONLY at the three clock_*
+// leaves:
+//   freestanding — stdlib/rt.ore wrappers over SVC 27 (CNTPCT_EL0 ticks)
+//     and SVC 28 (CNTFRQ_EL0 frequency); base = 1e9 / frequency.
+//   hosted — tools/clock_host.s over mach_absolute_time() and
+//     mach_timebase_info(); base = the mach timebase numer / denom.
+//
+// Public unit: nanoseconds, 64-bit signed. Conversion from raw machine
+// ticks is exact floor for nonnegative integers:
+//   ns = ticks * num / den
+//      = (ticks / den) * num + ((ticks % den) * num) / den
+// with checked intermediates. The representable horizon is 2^63-1 ns
+// (~292 years); beyond it the conversion reports CErr(Overflow) and never
+// wraps silently. A negative raw value (a counter that left the signed
+// domain) reports Overflow.
+//
+// Monotonic contract: for successful reads, t[n+1] >= t[n]. The origin is
+// arbitrary and belongs to the current boot/clock domain; monotonic values
+// are never persisted and never compared across reboots.
+//
+// Failure model, one explicit answer per cause:
+//   BadOrigin    mock value outside the nonnegative origin domain
+//   Backward     a negative advance, or elapsed time that went backward
+//   Overflow     checked arithmetic / representable-horizon violation
+//   Unavailable  real mechanism base invalid (never a fake zero), or an
+//                advance requested on a real clock
+//   BadBudget    negative deadline budget
+//
+// Proof contamination: clock_real() is the production default; a mock clock
+// exists only when a caller explicitly constructs one with clock_mock().
+// There is no global clock, no environment/test-name switch, and no static
+// state in this file: the Clock value carries its own source, so the
+// deadline policy cannot silently switch sources.
+//
+// This module declares no generic Result: Result lives once in
+// stdlib/result.ore (SR5 single owner), shared via idempotent include.
+// clock.ore uses dedicated COk/CErr and DOk/DErr lanes to stay
+// composable without depending on the Result owner.
+//
+// Deliberately OUT: wall clock / civil time, sleeping, timers, scheduling,
+// persistence. Time is a read-only machine fact, not an authority-bearing
+// resource: no capability table entry is created for it.
+
+enum ClockError {
+    BadOrigin,
+    Backward,
+    Overflow,
+    Unavailable,
+    BadBudget
+}
+
+// Int-lane clock outcome: COk(value) or CErr(error).
+enum ClockResult {
+    COk(v: int),
+    CErr(e: ClockError)
+}
+
+// The abstract clock boundary. kind 0 = real (reads the machine mechanism),
+// kind 1 = mock (deterministic value carried in now). The value is the only
+// clock state; there is no ambient source to shadow.
+struct Clock {
+    kind: int,
+    now: int
+}
+
+// Deadline: an absolute start timestamp plus a nonnegative budget. It holds
+// no source: the caller passes the same Clock to every deadline operation.
+struct Deadline {
+    start: int,
+    budget: int
+}
+
+// Deadline-construction outcome (only deadline_start builds one).
+enum DeadlineResult {
+    DOk(d: Deadline),
+    DErr(e: ClockError)
+}
+
+// Mechanism leaves, resolved per world at link time (see the header).
+extern fn clock_raw_ticks() -> int;
+extern fn clock_base_num() -> int;
+extern fn clock_base_den() -> int;
+
+fn clock_ok(v: int) -> ClockResult {
+    return COk(v);
+}
+fn clock_err(e: ClockError) -> ClockResult {
+    return CErr(e);
+}
+fn deadline_ok(d: Deadline) -> DeadlineResult {
+    return DOk(d);
+}
+fn deadline_err(e: ClockError) -> DeadlineResult {
+    return DErr(e);
+}
+
+// Checked ticks -> nanoseconds. The two-step decomposition keeps every
+// intermediate inside the signed domain: q*num is guarded directly, and
+// while r < den, r*num <= den*num; for every mechanism base in this machine
+// (hosted timebase numer/denom <= 2^32, freestanding den = CNTFRQ <= 2^32
+// with num = 1e9) r*num < 2^62. A base that cannot satisfy that bound is
+// rejected as Overflow rather than wrapped.
+//
+// SR1: this file is the SOLE owner of monotonic unit-conversion policy.
+// Both directions live here with one overflow/invalid-base/rounding/
+// signed-domain policy. async.ore consumes clock_ns_to_ticks and owns
+// only deadline registration, wait-edge creation, and wake semantics.
+fn clock_convert(ticks: int, num: int, den: int) -> ClockResult {
+    if (num <= 0 || den <= 0) { return clock_err(Unavailable); }
+    if (ticks < 0) { return clock_err(Overflow); }
+    var q = ticks / den;
+    if (q > 9223372036854775807 / num) { return clock_err(Overflow); }
+    var r = ticks % den;
+    if (r > 9223372036854775807 / num) { return clock_err(Overflow); }
+    var whole = q * num;
+    var tail = (r * num) / den;
+    if (whole > 9223372036854775807 - tail) { return clock_err(Overflow); }
+    return clock_ok(whole + tail);
+}
+
+// Canonical ticks->ns name (same owner, same policy as clock_convert).
+fn clock_ticks_to_ns(ticks: int, num: int, den: int) -> ClockResult {
+    return clock_convert(ticks, num, den);
+}
+
+// Checked nanoseconds -> raw ticks (exact inverse shape of clock_convert).
+// ticks = ns*den/num in two checked steps, mirroring the decomposition
+// above so no intermediate leaves the signed domain. Floor rounding,
+// same as the forward direction. Negative budgets are BadBudget (the
+// deadline policy rejects them at establishment); a nonpositive base is
+// Unavailable (never a fake zero); overflow reports Overflow, never wrap.
+fn clock_ns_to_ticks(budget_ns: int, num: int, den: int) -> ClockResult {
+    if (num <= 0 || den <= 0) { return clock_err(Unavailable); }
+    if (budget_ns < 0) { return clock_err(BadBudget); }
+    var q = budget_ns / num;
+    if (q > 9223372036854775807 / den) { return clock_err(Overflow); }
+    var r = budget_ns % num;
+    if (r > 9223372036854775807 / den) { return clock_err(Overflow); }
+    var whole = q * den;
+    var tail = (r * den) / num;
+    if (whole > 9223372036854775807 - tail) { return clock_err(Overflow); }
+    return clock_ok(whole + tail);
+}
+
+// Production constructor: the real machine monotonic source.
+fn clock_real() -> Clock {
+    return Clock(0, 0);
+}
+// Explicit mock constructor. The start value becomes the clock's origin;
+// values outside the nonnegative origin domain are rejected on read
+// (BadOrigin), so the deadline subtraction can never overflow.
+fn clock_mock(start: int) -> Clock {
+    return Clock(1, start);
+}
+
+// Read the boundary. The mock lane cannot fail except for an out-of-domain
+// origin; the real lane reports the mechanism/conversion outcome and never
+// collapses a failure into a timestamp. An unknown source kind is rejected
+// explicitly rather than silently treated as mock.
+fn clock_now(c: &Clock) -> ClockResult {
+    if (c.kind == 0) { return clock_real_read(); }
+    if (c.kind == 1) { return clock_mock_read(c.now); }
+    return clock_err(Unavailable);
+}
+fn clock_mock_read(v: int) -> ClockResult {
+    if (v < 0) { return clock_err(BadOrigin); }
+    return clock_ok(v);
+}
+fn clock_real_read() -> ClockResult {
+    return clock_convert(clock_raw_ticks(), clock_base_num(), clock_base_den());
+}
+
+// Deterministic mock transition. Advance is the only mutation: there is no
+// arbitrary set-back, so a mock clock cannot model a regressing source.
+// zero is valid and exact; a negative delta is rejected without touching
+// state; a positive delta that would leave the signed domain is rejected
+// without touching state; advancing a real clock is rejected (the real
+// source advances itself).
+fn clock_advance(c: &mut Clock, delta: int) -> ClockResult {
+    if (c.kind != 1) { return clock_err(Unavailable); }
+    if (delta < 0) { return clock_err(Backward); }
+    if (c.now < 0) { return clock_err(BadOrigin); }
+    if (delta > 9223372036854775807 - c.now) { return clock_err(Overflow); }
+    c.now = c.now + delta;
+    return clock_ok(c.now);
+}
+
+// Deadline policy: the elapsed-time consumer. start captures one real or
+// mock reading; remaining is budget - elapsed clamped at 0; expired is the
+// remaining == 0 predicate. The logic is identical under both sources: only
+// the Clock passed in differs. A source that moves backward is reported
+// (Backward), never clamped silently.
+fn deadline_start(c: &Clock, budget: int) -> DeadlineResult {
+    if (budget < 0) { return deadline_err(BadBudget); }
+    var n = clock_now(c);
+    match (n) {
+        COk(v) => { return deadline_make(v, budget); }
+        CErr(e) => { return deadline_err(e); }
+    }
+    return deadline_err(Unavailable);
+}
+fn deadline_make(start: int, budget: int) -> DeadlineResult {
+    return DOk(Deadline(start, budget));
+}
+fn deadline_remaining(c: &Clock, d: &Deadline) -> ClockResult {
+    var n = clock_now(c);
+    match (n) {
+        COk(v) => { return deadline_left(d, v); }
+        CErr(e) => { return clock_err(e); }
+    }
+    return clock_err(Unavailable);
+}
+fn deadline_left(d: &Deadline, now: int) -> ClockResult {
+    if (d.start < 0 || now < 0) { return clock_err(BadOrigin); }
+    if (now < d.start) { return clock_err(Backward); }
+    var elapsed = now - d.start;
+    if (elapsed >= d.budget) { return clock_ok(0); }
+    return clock_ok(d.budget - elapsed);
+}
+fn deadline_expired(c: &Clock, d: &Deadline) -> ClockResult {
+    var r = deadline_remaining(c, d);
+    match (r) {
+        COk(v) => {
+            if (v == 0) { return clock_ok(1); }
+            return clock_ok(0);
+        }
+        CErr(e) => { return clock_err(e); }
+    }
+    return clock_err(Unavailable);
+}

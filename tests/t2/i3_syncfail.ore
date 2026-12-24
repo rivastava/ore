@@ -1,0 +1,210 @@
+// i3_syncfail.ore — I3 persistence-failure proof: sync failure cannot
+// ACK (P19/N9). The injection seam reports Io without calling the leaf;
+// the engine must not acknowledge. Hosted file backend.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    if (sto_sync_count() < 0) { tdb_fail("FAIL counter"); }
+    var db = sto_db_file("build/t2/i3_sf.db", "build/t2/i3_sf.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => { np = np + 1; }
+        StErr(e0) => { tdb_fail("FAIL open"); }
+    }
+    var s0 = sto_sync_count();
+    // commit under injected sync failure: no ACK, counter untouched
+    var b = sto_begin(&mut db);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; np = np + 1; }
+        StErr(e1) => { tdb_fail("FAIL begin"); }
+    }
+    var ins = sto_btree_insert(&mut db, tx, 1, 100);
+    match (ins) {
+        StOk(x) => { np = np + 1; }
+        StErr(e2) => { tdb_fail("FAIL insert"); }
+    }
+    sto_set_syncfail(1);
+    var cm = sto_commit(&mut db, tx);
+    match (cm) {
+        StOk(t2) => { tdb_fail("FAIL failack"); }
+        StErr(e3) => {
+            match (e3) {
+                TdbIo => { np = np + 1; }
+                _ => { tdb_fail("FAIL failE"); }
+            }
+        }
+    }
+    if (sto_sync_count() == s0) { np = np + 1; } else { tdb_fail("FAIL counterN"); }
+    // txn still live: abort, then verify previous (empty) state
+    var ab = sto_abort(&mut db, tx);
+    match (ab) {
+        StOk(x2) => { np = np + 1; }
+        StErr(e4) => { tdb_fail("FAIL abort"); }
+    }
+    sto_set_syncfail(0);
+    var f = sto_btree_find(&mut db, 1);
+    match (f) {
+        StOk(v) => { tdb_fail("FAIL unacked"); }
+        StErr(e5) => {
+            match (e5) {
+                TdbNotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL unackedE"); }
+            }
+        }
+    }
+    // real commit now; checkpoint under injected failure
+    var b2 = sto_begin(&mut db);
+    var t3 = 0;
+    match (b2) {
+        StOk(t) => { t3 = t; np = np + 1; }
+        StErr(e6) => { tdb_fail("FAIL begin2"); }
+    }
+    var ins2 = sto_btree_insert(&mut db, t3, 2, 200);
+    match (ins2) {
+        StOk(x3) => { np = np + 1; }
+        StErr(e7) => { tdb_fail("FAIL insert2"); }
+    }
+    var cm2 = sto_commit(&mut db, t3);
+    match (cm2) {
+        StOk(t4) => { np = np + 1; }
+        StErr(e8) => { tdb_fail("FAIL commit2"); }
+    }
+    sto_set_syncfail(1);
+    var ck = sto_checkpoint(&mut db);
+    match (ck) {
+        StOk(x4) => { tdb_fail("FAIL ckptack"); }
+        StErr(e9) => {
+            match (e9) {
+                TdbIo => { np = np + 1; }
+                _ => { tdb_fail("FAIL ckptE"); }
+            }
+        }
+    }
+    sto_set_syncfail(0);
+    // committed-but-uncheckpointed: integrity reports pending, not clean
+    var ig = sto_integrity(&mut db);
+    match (ig) {
+        StOk(p) => {
+            if (p == 1) { np = np + 1; } else { tdb_fail("FAIL pend"); }
+        }
+        StErr(e10) => { tdb_fail("FAIL integ"); }
+    }
+    var ck2 = sto_checkpoint(&mut db);
+    match (ck2) {
+        StOk(x5) => { np = np + 1; }
+        StErr(e11) => { tdb_fail("FAIL ckpt2"); }
+    }
+    var ig2 = sto_integrity(&mut db);
+    match (ig2) {
+        StOk(p2) => {
+            if (p2 == 0) { np = np + 1; } else { tdb_fail("FAIL clean"); }
+        }
+        StErr(e12) => { tdb_fail("FAIL integ2"); }
+    }
+    var f2 = sto_btree_find(&mut db, 2);
+    match (f2) {
+        StOk(v2) => {
+            if (v2 == 200) { np = np + 1; } else { tdb_fail("FAIL dataV"); }
+        }
+        StErr(e13) => { tdb_fail("FAIL data"); }
+    }
+    // ---- write error: the WAL append fails, so the commit cannot ACK ----
+    var w0 = sto_sync_count();
+    var b4 = sto_begin(&mut db);
+    var t5 = 0;
+    match (b4) {
+        StOk(t) => { t5 = t; np = np + 1; }
+        StErr(e14) => { tdb_fail("FAIL begin5"); }
+    }
+    var ins5 = sto_btree_insert(&mut db, t5, 3, 300);
+    match (ins5) {
+        StOk(x6) => { np = np + 1; }
+        StErr(e15) => { tdb_fail("FAIL insert5"); }
+    }
+    sto_set_writefail(1);
+    var cm5 = sto_commit(&mut db, t5);
+    match (cm5) {
+        StOk(t6) => { tdb_fail("FAIL writeack"); }
+        StErr(e16) => {
+            match (e16) {
+                TdbIo => { np = np + 1; }
+                _ => { tdb_fail("FAIL writeackE"); }
+            }
+        }
+    }
+    if (sto_sync_count() == w0) { np = np + 1; } else { tdb_fail("FAIL writeN"); }
+    sto_set_writefail(0);
+    var ab5 = sto_abort(&mut db, t5);
+    match (ab5) {
+        StOk(x7) => { np = np + 1; }
+        StErr(e17) => { tdb_fail("FAIL abort5"); }
+    }
+    var f3 = sto_btree_find(&mut db, 3);
+    match (f3) {
+        StOk(v3) => { tdb_fail("FAIL write3"); }
+        StErr(e18) => {
+            match (e18) {
+                TdbNotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL write3E"); }
+            }
+        }
+    }
+    // ---- truncate error: retirement fails, recovery source stays whole ----
+    var b6 = sto_begin(&mut db);
+    var t7 = 0;
+    match (b6) {
+        StOk(t) => { t7 = t; np = np + 1; }
+        StErr(e19) => { tdb_fail("FAIL begin7"); }
+    }
+    var ins7 = sto_btree_insert(&mut db, t7, 4, 400);
+    match (ins7) {
+        StOk(x8) => { np = np + 1; }
+        StErr(e20) => { tdb_fail("FAIL insert7"); }
+    }
+    var cm7 = sto_commit(&mut db, t7);
+    match (cm7) {
+        StOk(t8) => { np = np + 1; }
+        StErr(e21) => { tdb_fail("FAIL commit7"); }
+    }
+    sto_set_truncfail(1);
+    var ck3 = sto_checkpoint(&mut db);
+    match (ck3) {
+        StOk(x9) => { tdb_fail("FAIL truncack"); }
+        StErr(e22) => {
+            match (e22) {
+                TdbIo => { np = np + 1; }
+                _ => { tdb_fail("FAIL truncackE"); }
+            }
+        }
+    }
+    sto_set_truncfail(0);
+    var f4 = sto_btree_find(&mut db, 4);
+    match (f4) {
+        StOk(v4) => {
+            if (v4 == 400) { np = np + 1; } else { tdb_fail("FAIL trunc4V"); }
+        }
+        StErr(e23) => { tdb_fail("FAIL trunc4"); }
+    }
+    var ck4 = sto_checkpoint(&mut db);
+    match (ck4) {
+        StOk(x10) => { np = np + 1; }
+        StErr(e24) => { tdb_fail("FAIL ckpt4"); }
+    }
+    var ig3 = sto_integrity(&mut db);
+    match (ig3) {
+        StOk(p3) => {
+            if (p3 == 0) { np = np + 1; } else { tdb_fail("FAIL clean3"); }
+        }
+        StErr(e25) => { tdb_fail("FAIL integ3"); }
+    }
+    print("I3-NOACK-OK");
+    print(np);
+    return 0;
+}

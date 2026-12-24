@@ -1,0 +1,7 @@
+// negative: signed min on an unsigned vector fails closed.
+// Expected: RC!=0.
+fn main() -> int {
+    print(v128_redmin_s_i32(v128_splat_u32(7)));
+    print("\n");
+    return 0;
+}

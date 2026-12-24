@@ -1,0 +1,14 @@
+// Valid: closure with a move capture that the body only reads; the closure
+// is the match-arm tail (exercises the captured-ownership drop path).
+#include "../../stdlib/vfs.ore"
+fn main() -> int {
+    var ro = vfs_open("tests/t2/i1_func.ore", cap_root(2));
+    match (ro) {
+        Ok(h) => {
+            var f = fn() -> int captures[move h] { return 7; };
+            var r = f();
+            return r;
+        }
+        Err(e) => { return 1; }
+    }
+}

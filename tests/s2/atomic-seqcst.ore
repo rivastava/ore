@@ -1,0 +1,9 @@
+// atomic seqcst - positive
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    atomic_store(a, 1, SeqCst);
+    let v = atomic_load(a, SeqCst);
+    atomic_fence(SeqCst);
+    print(v);
+    return 0;
+}

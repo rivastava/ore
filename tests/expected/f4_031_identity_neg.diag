@@ -1,0 +1,1 @@
+type error: field 0 of 'Box<S1>' expects struct, got generic nominal

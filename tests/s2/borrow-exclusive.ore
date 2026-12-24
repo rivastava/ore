@@ -1,0 +1,7 @@
+// exclusive: single exclusive borrow &mut x is unique, read/write
+fn main() -> int {
+    var x = 0;
+    let r = &mut x;
+    let a = *r;
+    return 0;
+}

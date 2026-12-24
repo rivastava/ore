@@ -1,0 +1,9 @@
+// FI-REQ-007/008: 8-argument direct call, order-sensitive (weighted sum).
+// Expected output: 168 (RC=0).
+fn g8(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int) -> int {
+    return 0*a0 + 1*a1 + 2*a2 + 3*a3 + 4*a4 + 5*a5 + 6*a6 + 7*a7;
+}
+fn main() -> int {
+    print(g8(1, 2, 3, 4, 5, 6, 7, 8));
+    return 0;
+}

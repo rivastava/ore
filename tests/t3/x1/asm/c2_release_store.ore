@@ -1,0 +1,2 @@
+static A: Atomic<int>;
+fn main() -> int { atomic_store(A, 1, Release); return 0; }

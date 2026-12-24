@@ -1,0 +1,5 @@
+module reloc;
+
+pub fn value(x: int) -> int {
+    return x + 1;
+}

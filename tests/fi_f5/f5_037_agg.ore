@@ -1,0 +1,39 @@
+// aggregate returns (small, large, nested); aggregate
+// pass-through and field use. Expected: exact sums.
+struct P2 {
+    x: int,
+    y: int,
+}
+struct P5 {
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    e: int,
+}
+struct Wrap {
+    p: P2,
+    tag: int,
+}
+fn mk2(a: int, b: int) -> P2 {
+    return P2(a, b);
+}
+fn mk5(a: int, b: int, c: int, d: int, e: int) -> P5 {
+    return P5(a, b, c, d, e);
+}
+fn mkwrap(a: int, b: int, t: int) -> Wrap {
+    return Wrap(mk2(a, b), t);
+}
+fn sum2(p: P2) -> int {
+    return p.x + p.y;
+}
+fn main() -> int {
+    var p = mk2(3, 4);
+    print(sum2(p));
+    var q = mk5(1, 2, 3, 4, 5);
+    print(q.a + q.b + q.c + q.d + q.e);
+    var w = mkwrap(6, 7, 1);
+    print(sum2(w.p) + w.tag);
+    print(sum2(mk2(10, 20)));
+    return 0;
+}

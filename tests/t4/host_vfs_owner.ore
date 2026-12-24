@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Ordinary temporary-file contract exercise. No external or live data.
+extern fn ore_arg(i:int)->str;
+extern fn vfs_open_raw(path:str,auth:int)->int;
+extern fn vfs_create_raw(path:str,auth:int)->int;
+extern fn vfs_close_raw(h:int)->int;
+extern fn vfs_write_raw(h:int,buf:Slice<u8>,n:int)->int;
+extern fn vfs_read_raw(h:int,buf:Slice<u8>,n:int)->int;
+extern fn vfs_write_off_raw(h:int,buf:Slice<u8>,off:int,n:int)->int;
+extern fn vfs_read_off_raw(h:int,buf:Slice<u8>,off:int,n:int)->int;
+extern fn vfs_seek_raw(h:int,off:int,whence:int)->int;
+extern fn vfs_sync_raw(h:int)->int;
+extern fn vfs_truncate_raw(h:int,n:int)->int;
+extern fn vfs_open_write_raw(path:str,auth:int)->int;
+fn main()->int{
+    var path=ore_arg(1);
+    if(vfs_create_raw(path,7)!=-5){return 1;}
+    if(vfs_open_raw(path,2)!=-2){return 2;}
+    if(vfs_open_write_raw(path,2)!=-2){return 3;}
+    var f=vfs_create_raw(path,2);if(f<0){return 4;}
+    var a=new Arr(5000);var bytes=slice_from_ptr(ptr<u8>(a),5000);
+    bytes[0]=65 as u8;bytes[4095]=90 as u8;
+    if(vfs_write_off_raw(f,bytes,4999,2)!=-1){return 5;}
+    if(vfs_write_raw(f,bytes,5000)!=4096){return 6;}
+    if(vfs_seek_raw(f,0,1)!=4096 || vfs_seek_raw(f,1,2)!=-1){return 7;}
+    if(vfs_seek_raw(f,0,1)!=4096){return 8;}
+    if(vfs_truncate_raw(f,-1)!=-1 || vfs_sync_raw(f)!=0){return 9;}
+    if(vfs_close_raw(f)!=0){return 10;}
+    var r=vfs_open_raw(path,2);if(r<0){return 11;}
+    bytes[0]=0 as u8;bytes[4095]=0 as u8;
+    if(vfs_read_off_raw(r,bytes,5000,1)!=-1){return 12;}
+    if(vfs_read_raw(r,bytes,5000)!=4096){return 13;}
+    if((bytes[0] as int)!=65 || (bytes[4095] as int)!=90){return 14;}
+    if(vfs_read_raw(r,bytes,1)!=0 || vfs_close_raw(r)!=0){return 15;}
+    print("ORE-HOST-VFS-OWNER-PASS");return 0;
+}

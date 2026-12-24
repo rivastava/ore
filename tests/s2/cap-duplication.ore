@@ -1,0 +1,8 @@
+// cap-duplication: duplicate Cap (use after move)
+fn main() -> int {
+    let root: Cap = cap_create(1, 0x1000, 0x2000);
+    let a = root;
+    let b = root;
+    destroy(a);
+    return 0;
+}

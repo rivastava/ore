@@ -1,0 +1,7 @@
+// FI-REQ-017 negative: null passed where &int expected must FAIL.
+fn foo(x: &int) -> int { return *x; }
+fn main() -> int {
+    let a = foo(null);
+    print(a);
+    return 0;
+}

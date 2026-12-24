@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Deterministic calculations independent of wall time or host process status.
+#include "stdlib/array.ore"
+#include "tools/metrics_rules.ore"
+fn main()->int {
+    var a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";var b="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";var c="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    var marker=cat("source=",cat(a,cat("\nseed=",cat(b,"\n"))));if(dev_equal(mt_source(marker,b),a)==0){return 1;}
+    if(len(mt_source(marker,c))!=0 || mt_dec("9223372036854775808")>=0){return 2;}
+    if(dev_equal(mt_durations("126\n100\n125\n101\n",4),"100\t101\t126\tUNSTABLE")==0){return 3;}
+    if(dev_equal(mt_durations("100\n125\n101\n",3),"100\t101\t125\tSTABLE")==0){return 4;}
+    if(len(mt_durations("1\n",2))!=0 || len(mt_durations("0\n-1\n",2))!=0){return 5;}
+    var cap="";var i=0;while(i<perf_keys_count()){cap=cat(cap,cat(perf_key(i),"\n2\n"));i=i+1;}
+    cap=cat(cap,"\n");var p=cat(mt_profile_header(c,a,b),cap);var out=cat(cap,".text\n");
+    if(mt_verify(p,a,b,c,out,1)!=0 || mt_verify(p,c,b,c,out,0)!=2){return 6;}
+    if(mt_verify(p,a,b,b,out,1)!=3 || mt_verify(p,a,b,c,cat(cap,"x"),1)!=4){return 7;}
+    if(mt_verify(cat(p,"PERF injected=\n"),a,b,c,out,0)!=1 || mt_block("PERF gvn_dom=\n1\n.text\n",0,1)>=0){return 8;}
+    if(mt_unstable(9223372036854775700,9223372036854775807)!=0 || mt_workload("a\tb")!=0){return 9;}
+    return 0;
+}

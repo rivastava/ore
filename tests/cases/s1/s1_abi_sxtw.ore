@@ -1,0 +1,19 @@
+fn main() -> int {
+  var a: i8 = -1 as i8;
+  var b: int = a as int;
+  print(b);
+  if (b == -1) { print(1); } else { print(0); }
+  var c: i16 = -32768 as i16;
+  var d: int = c as int;
+  print(d);
+  if (d == -32768) { print(1); } else { print(0); }
+  var e: i32 = -1 as i32;
+  var f: int = e as int;
+  print(f);
+  if (f == -1) { print(1); } else { print(0); }
+  var g: i8 = 127 as i8;
+  var h: int = g as int;
+  print(h);
+  if (h == 127) { print(1); } else { print(0); }
+  return 0;
+}

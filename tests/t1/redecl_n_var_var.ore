@@ -1,0 +1,8 @@
+// redecl_n_var_var.ore — redeclare negative: same-block var/var.
+// Must FAIL compilation with a "redeclared" diagnostic.
+fn main() -> int {
+    var x = 1;
+    var x = 2;
+    print(x);
+    return 0;
+}

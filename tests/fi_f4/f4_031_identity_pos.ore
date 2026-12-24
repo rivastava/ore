@@ -1,0 +1,20 @@
+// f4_031_identity_pos — FI-REQ-031: no accidental reuse between
+// specializations. pick over Box<S0>, Box<S1>, and int are three distinct
+// monomorphizations; the two nominal payloads must not alias (S0 and S1
+// are structurally identical, nominally distinct). Expected: 3 then 10.
+struct Box<T> {
+    value: T,
+}
+struct S0 { v: int }
+struct S1 { v: int }
+fn pick<T>(x: T) -> T {
+    return x;
+}
+fn main() -> int {
+    var a = pick<Box<S0>>(Box<S0>(S0(1)));
+    var b = pick<Box<S1>>(Box<S1>(S1(2)));
+    print(a.value.v + b.value.v);
+    var c = pick<int>(10);
+    print(a.value.v * c);
+    return 0;
+}

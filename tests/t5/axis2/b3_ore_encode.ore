@@ -1,0 +1,30 @@
+// b3_ore_encode: ORE encodes three payloads -> files. The gate feeds
+// each file to the reference decoder; byte-identity there proves the
+// ORE encoder emits genuine frames (no self-only dialect).
+#include "../../../stdlib/store.ore"
+#include "codec.ore"
+#include "filehelp.ore"
+fn emit(payload: &mut ByteBuf, path: str) -> int {
+    var n = bytebuf_len(&*payload);
+    var enc = bytebuf_new();
+    var rc = gz_encode(bytebuf_as_slice(&*payload), n, &mut enc);
+    if (rc != 1) { print(920); return 1; }
+    print(bytebuf_len(&enc));
+    if (fh_write_all(path, &mut enc) != 0) { print(921); return 1; }
+    print(0);
+    return 0;
+}
+fn main() -> int {
+    var p1 = bytebuf_from_str("ORE encoder frame one: the quick brown fox jumps over gzip framing.");
+    emit(&mut p1, "build/t5/b3_one.gz");
+    var p2 = bytebuf_new();
+    var i = 0;
+    while (i < 5000) {
+        bytebuf_push(&mut p2, (i * 29 + 3) & 255);
+        i = i + 1;
+    }
+    emit(&mut p2, "build/t5/b3_two.gz");
+    var p3 = bytebuf_new();
+    emit(&mut p3, "build/t5/b3_empty.gz");
+    return 0;
+}

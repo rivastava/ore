@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/sha256.ore"
+#include "tools/pkg_graph.ore"
+fn pg_graph_error(s:str)->int {return 1;}
+fn main()->int {
+    var empty="OREPKG1\nR1:.0:\nZ0:0:\n";
+    if(pg_count(empty)!=1 || pg_count(cat(empty,"wrong"))>=0){return 1;}
+    var tab=pg_new(1);pg_load(tab,empty);
+    if(pg_sort(tab,empty)!=1 || pg_count_members(tab,empty)!=0){return 2;}
+    if(dev_equal(pg_id(tab,empty),"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")==0){return 3;}
+    var s="OREPKG1\nR1:.0:\nT1:z1:C\nT1:a1:D\nZ0:0:\n";
+    if(pg_count(s)!=3){return 4;}var f=pg_new(3);pg_load(f,s);
+    if(pg_sort(f,s)==0 || pg_lookup(f,s,0,"a")!=2 || pg_lookup(f,s,0,"z")!=1){return 5;}
+    var dup="OREPKG1\nR1:.0:\nT1:z1:C\nT1:z1:D\nZ0:0:\n";var d=pg_new(3);pg_load(d,dup);if(pg_sort(d,dup)!=0){return 6;}
+    if(pg_count("OREPKG1\nR1:.0:\nB1:x3:bad\nZ0:0:\n")>=0){return 7;}
+    if(pg_count("OREPKG1\nR1:.0:\nT4:../x1:q\nZ0:0:\n")>=0){return 8;}
+    if(dev_equal(pg_normal("sub/../src/lib.ore",0),"src/lib.ore")==0 || len(pg_normal("../../outside",0))!=0){return 9;}
+    var unm="OREPKG1\nR1:.0:\nX1:x0:\nZ0:0:\n";if(pg_count(unm)>=0){return 10;}
+    if(pg_count("OREPKG1\nR1:.0:\nT10:truncated")>=0){return 11;}
+    print("package rules OK");return 0;
+}

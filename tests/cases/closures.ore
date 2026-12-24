@@ -1,17 +1,17 @@
-fn make_counter() -> fn() -> int {
+fn make_counter() -> closure() -> int {
     var n = 0;
-    return fn() -> int {
+    return fn() -> int captures[move n] {
         n = n + 1;
         return n;
     };
 }
 
-fn apply(f: fn(int) -> int, x: int) -> int {
+fn apply(f: closure(int) -> int, x: int) -> int {
     return f(x);
 }
 
-fn adder(a: int) -> fn(int) -> int {
-    return fn(x: int) -> int { return a + x; };
+fn adder(a: int) -> closure(int) -> int {
+    return fn(x: int) -> int captures[a] { return a + x; };
 }
 
 fn main() -> int {
@@ -25,9 +25,9 @@ fn main() -> int {
     var add10 = adder(10);
     print(add5(1));
     print(add10(1));
-    var base = 100;
-    var outer = fn(x: int) -> int {
-        var inner = fn(y: int) -> int {
+    let base = 100;
+    var outer = fn(x: int) -> int captures[&base] {
+        var inner = fn(y: int) -> int captures[&base] {
             return base + y;
         };
         return inner(x);

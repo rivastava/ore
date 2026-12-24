@@ -1,0 +1,106 @@
+// i3_api.ore — I3 handle/authority preservation for the storage engine:
+// the 16-live-handle ceiling is pre-checked as NoSlot (never a mechanism
+// failure), a missing database pair formats explicitly, and engine errors
+// keep their classification instead of collapsing into Io. Hosted-only:
+// it needs a writable medium and 17 simultaneous opens.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    // 1: a missing database pair formats explicitly (StOk(0))
+    var db = sto_db_file("build/t2/i3_api.db", "build/t2/i3_api.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => {
+            if (a0 == 0) { np = np + 1; } else { tdb_fail("FAIL fmtA"); }
+        }
+        StErr(e1) => { tdb_fail("FAIL fmt"); }
+    }
+    // 2: a second open of the same pair is a clean re-open (0 applied)
+    var db1b = sto_db_file("build/t2/i3_api.db", "build/t2/i3_api.wal");
+    var o1b = sto_open(&mut db1b);
+    match (o1b) {
+        StOk(a1b) => {
+            if (a1b == 0) { np = np + 1; } else { tdb_fail("FAIL reA"); }
+        }
+        StErr(e1b) => { tdb_fail("FAIL reopen"); }
+    }
+    // 3: 16 live read handles exhaust the table (opened here and never
+    //    closed: without an explicit close the slot stays live, which is
+    //    the I1 no-implicit-close contract)
+    var opened = 0;
+    var i = 0;
+    while (i < 16) {
+        var r = vfs_open("build/t2/i3_api.db", cap_root(2));
+        match (r) {
+            Ok(h2) => { opened = opened + 1; }
+            Err(e2) => { tdb_fail("FAIL openN"); }
+        }
+        i = i + 1;
+    }
+    if (opened == 16) { np = np + 1; } else { tdb_fail("FAIL opened16"); }
+    // 4: the 17th open is NoSlot (pre-checked, not Io)
+    var r17 = vfs_open("build/t2/i3_api.db", cap_root(2));
+    match (r17) {
+        Ok(h3) => {
+            var cc3 = vfs_close(h3);
+            tdb_fail("FAIL slot17");
+        }
+        Err(e3) => {
+            match (e3) {
+                NoSlot => { np = np + 1; }
+                _ => { tdb_fail("FAIL slot17E"); }
+            }
+        }
+    }
+    // 5: open_write at exhaustion is also NoSlot
+    var w17 = vfs_open_write("build/t2/i3_api.db", cap_root(2));
+    match (w17) {
+        Ok(h4) => {
+            var cc4 = vfs_close(h4);
+            tdb_fail("FAIL wslot17");
+        }
+        Err(e4) => {
+            match (e4) {
+                NoSlot => { np = np + 1; }
+                _ => { tdb_fail("FAIL wslot17E"); }
+            }
+        }
+    }
+    // 6: the engine cannot open while the table is exhausted -> NoSlot
+    var db2 = sto_db_file("build/t2/i3_api.db", "build/t2/i3_api.wal");
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => { tdb_fail("FAIL engineOpen"); }
+        StErr(e5) => {
+            match (e5) {
+                TdbNoSlot => { np = np + 1; }
+                _ => { tdb_fail("FAIL engineOpenE"); }
+            }
+        }
+    }
+    // 7: an authority that is not the storage root is Denied before any
+    //    mechanism call (kind 2 with a range outside the storage root)
+    var zc = cap_create(2, 0x50000000, 0x50100000);
+    var z = vfs_open("build/t2/i3_api.db", zc);
+    match (z) {
+        Ok(h5) => {
+            var cc5 = vfs_close(h5);
+            tdb_fail("FAIL zerocap");
+        }
+        Err(e6) => {
+            match (e6) {
+                Denied => { np = np + 1; }
+                _ => { tdb_fail("FAIL zerocapE"); }
+            }
+        }
+    }
+    print("I3-API-OK");
+    print(np);
+    return 0;
+}

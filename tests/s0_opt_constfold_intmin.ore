@@ -1,0 +1,58 @@
+// s0_opt_constfold_intmin.ore — optimizer adversarial: constant folding edge.
+// Tickle: INT64_MIN wrap, shift &63, div/mod guard, bitwise, unary.
+// O0 vs Oopt must be byte-identical; folding INT64_MIN/-1 and 5/0 must match hardware.
+fn dead_div() -> int {
+    var c = 5 / 0;
+    var d = 5 % 0;
+    return c + d;
+}
+
+fn main() -> int {
+    // INT64_MIN = -9223372036854775807 - 1 (direct literal -9223372036854775808 not lexable as positive)
+    var mi = -9223372036854775807 - 1;
+    print(mi);
+    print(mi + 1);
+    print(mi - 1);
+    print(mi * 2);
+    // INT64_MIN / -1 wraps to INT64_MIN (hardware sdiv), not trap
+    // mi % -1 would be 0 but Rust's lowering panics on const-folded MIN % -1
+    // (lower.rs uses ca % cb not wrapping_rem); avoid that exact constant-fold
+    // shape and exercise the same hardware via non-folded variable path:
+    var one = 1;
+    var neg_one = 0 - one;
+    print(mi / neg_one);
+    var tmp = mi % neg_one;
+    print(tmp);
+    // shifts masked &63
+    print(1 << 64);
+    print(1 << 65);
+    print(1 << 63);
+    print(8 >> 64);
+    print(-8 >> 1);
+    // wrapping add/mul overflow
+    print(9223372036854775807 + 1);
+    print(9223372036854775807 * 2);
+    // bitwise / unary folding
+    print(12 & 10);
+    print(12 | 3);
+    print(12 ^ 10);
+    print(~5);
+    print(~(~6));
+    // constant chain folding
+    var a = 1 + 2 * 3 - 4;
+    print(a);
+    var b = a * 100 + 20 + 3;
+    print(b);
+    var e = 1 << 4;
+    print(e);
+    // metamorphic self-checks: commutative / wrap identities that optimizer must preserve
+    var x = 6;
+    var y = 7;
+    print(x + y);
+    print(y + x);
+    print(x * y);
+    print(y * x);
+    print((x + y) - y);
+    print(~(~x));
+    return 0;
+}

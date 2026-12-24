@@ -1,0 +1,11 @@
+// FI-REQ-013 negative (P0 gate-recursion): raw deref nested inside a larger
+// expression with no other S2 opener in the program must still FAIL. The
+// s2_shape gate recurses into EBin/ECall/EIndex/EFieldGet/ECons children,
+// so nesting cannot hide the deref from the authority check.
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    var i = 1;
+    let c = 0 + *p;
+    print(c + i);
+    return 0;
+}

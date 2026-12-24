@@ -1,0 +1,13 @@
+// r1_fatal.ore — T1 R1 checked-fatal OOM layer, FREESTANDING ONLY.
+//
+// new Arr(huge) routes through the infallible _malloc_or_die: malloc prints
+// its OOM census line and returns 0, the wrapper exits fatal (134). The
+// gate asserts PRE + OOM present and POST absent: failure is loud, never a
+// silent null success, never continued execution.
+fn main() -> int {
+    print("R1-FATAL-PRE");
+    var a = new Arr(300000000);
+    a[0] = 1;
+    print("R1-FATAL-POST");
+    return 0;
+}

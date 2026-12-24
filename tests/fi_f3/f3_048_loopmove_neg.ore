@@ -1,0 +1,15 @@
+// FI-REQ-048 negative: moving a borrowed move-only root inside a loop body
+// must FAIL even when ownership is restored before the backedge (the main
+// lane passes the restore; the borrow lane rejects the move of the live
+// loan). Loan is live past the loop via use_o(r).
+struct Own { c: Cap }
+fn mk() -> Own { return Own(cap_create(1, 2, 3)); }
+fn use_o(o: &Own) -> int { return 1; }
+fn main() -> int {
+    var o = mk();
+    let r = &o;
+    var i = 0;
+    while (i < 1) { let m = o; o = m; i = i + 1; }
+    print(use_o(r));
+    return 0;
+}

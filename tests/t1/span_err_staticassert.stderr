@@ -1,0 +1,2 @@
+static_assert failed at tests/t1/span_err_staticassert.ore:5:15
+TYPE CHECK FAILED

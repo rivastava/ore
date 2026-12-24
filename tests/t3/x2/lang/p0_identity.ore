@@ -1,0 +1,35 @@
+// X2 P0: identity allocation is monotonic and observable; re-entering the
+// current identity is a no-op success, never a suspension.
+#include "../../../../stdlib/sync.ore"
+fn showi(r: SyncResult<int, SyncError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return sync_err_code(e); }
+    }
+}
+fn main() -> int {
+    var c0 = task_current();
+    print(c0.id);
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    print(t1.id);
+    print(t2.id);
+    print(showi(task_enter(t1)));
+    var c1 = task_current();
+    print(c1.id);
+    print(showi(task_enter(t1)));
+    print(showi(task_enter(t2)));
+    var c2 = task_current();
+    print(c2.id);
+    return 0;
+}

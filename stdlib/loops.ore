@@ -141,12 +141,14 @@ fn nl_closed(f: ptr<IFn>) -> int {
 // newdom[b] = intersect(pred dom sets) + {b} until stable.
 
 // AND of column j over the given predecessor indices
+// FI-REQ-022 T3: checked lane (didx = pred*n+j, bounded by n*n).
 fn nl_and_col(dom: ptr, pr: ptr<IntNode>, n: int, j: int) -> int {
     var v = 1;
+    var nn = n * n;
     var q = pr;
     while (q != null) {
         var didx = q.v * n + j;
-        var dval = dom[didx];
+        var dval = checked_read(dom, nn, didx);
         if (dval == 0) { v = 0; }
         q = q.next;
     }
@@ -160,16 +162,16 @@ fn nl_row_step(f: ptr<IFn>, dom: ptr, tmp: ptr, n: int, i: int) -> int {
     if (pr == null) { return 0; }
     var j = 0;
     while (j < n) {
-        tmp[j] = nl_and_col(dom, pr, n, j);
+        checked_write(tmp, n, j, nl_and_col(dom, pr, n, j));
         j = j + 1;
     }
-    tmp[i] = 1;
+    checked_write(tmp, n, i, 1);
     var changed = 0;
     j = 0;
     while (j < n) {
         var didx = i * n + j;
-        var dval = dom[didx];
-        var tval = tmp[j];
+        var dval = checked_read(dom, n * n, didx);
+        var tval = checked_read(tmp, n, j);
         if (tval != dval) { changed = 1; }
         j = j + 1;
     }
@@ -177,14 +179,202 @@ fn nl_row_step(f: ptr<IFn>, dom: ptr, tmp: ptr, n: int, i: int) -> int {
         j = 0;
         while (j < n) {
             var didx2 = i * n + j;
-            dom[didx2] = tmp[j];
+            checked_write(dom, n * n, didx2, checked_read(tmp, n, j));
             j = j + 1;
         }
     }
     return changed;
 }
 
+// Fast dominator fixpoint: bitset rows + CSR predecessor lists built once.
+// Row i = intersect of predecessor rows, plus bit i; entry row = {0}; blocks
+// with no predecessors keep the initial all-ones row. The historical n*n
+// boolean matrix plus per-row predecessor rebuild cost gigabytes for large
+// functions and O(n^3)-O(n^4) time; this keeps the exact same fixpoint and
+// 128-iteration safety net, using n*ceil(n/32) words and O(E*W) per pass.
+// Non-dense/duplicate/negative ids or an nblocks/list mismatch fall back to
+// nl_dom_legacy (pointer/list based, exact legacy behavior on bad IR).
+fn nl_dom_has(dom: ptr, n: int, i: int, j: int) -> int {
+    var wc = (n + 31) / 32;
+    var nn = n * wc;
+    var word = checked_read(dom, nn, i * wc + (j / 32));
+    var bit = 1 << (j & 31);
+    if ((word & bit) != 0) { return 1; }
+    return 0;
+}
+
 fn nl_dom(f: ptr<IFn>) -> ptr {
+    var n = f.nblocks;
+    if (n <= 1) { return nl_dom_legacy(f); }
+    var maxid = 0;
+    var scan = f.blocks;
+    var cnt = 0;
+    while (scan != null) {
+        if (scan.id < 0) { return nl_dom_legacy(f); }
+        if (scan.id > maxid) { maxid = scan.id; }
+        cnt = cnt + 1;
+        scan = scan.next;
+    }
+    if (maxid > 4000000) { return nl_dom_legacy(f); }
+    if (cnt != n) { return nl_dom_legacy(f); }
+    var idcap = maxid + 1;
+    var idpos = new Arr(idcap);
+    var i = 0;
+    while (i < idcap) { checked_write(idpos, idcap, i, 0); i = i + 1; }
+    var b = f.blocks;
+    var p = 0;
+    while (b != null) {
+        if (checked_read(idpos, idcap, b.id) != 0) { return nl_dom_legacy(f); }
+        checked_write(idpos, idcap, b.id, p + 1);
+        b = b.next;
+        p = p + 1;
+    }
+    var s1 = new Arr(n);
+    var s2 = new Arr(n);
+    var predcnt = new Arr(n);
+    i = 0;
+    while (i < n) {
+        checked_write(s1, n, i, -1);
+        checked_write(s2, n, i, -1);
+        checked_write(predcnt, n, i, 0);
+        i = i + 1;
+    }
+    b = f.blocks;
+    p = 0;
+    while (b != null) {
+        var t = blk_last(b);
+        var cc = -2; var tt = null; var ee = null;
+        match (t) { IBr(c0, t0, e0) => { cc = c0; tt = t0; ee = e0; } _ => {} }
+        if (cc != -2) {
+            if (tt != null) {
+                if (tt.id >= 0 && tt.id < idcap) {
+                    var q1 = checked_read(idpos, idcap, tt.id);
+                    if (q1 == 0) { return nl_dom_legacy(f); }
+                    q1 = q1 - 1;
+                    checked_write(s1, n, p, q1);
+                    checked_write(predcnt, n, q1, checked_read(predcnt, n, q1) + 1);
+                } else { return nl_dom_legacy(f); }
+            }
+            if (cc >= 0 && ee != null) {
+                if (ee.id >= 0 && ee.id < idcap) {
+                    var q2 = checked_read(idpos, idcap, ee.id);
+                    if (q2 == 0) { return nl_dom_legacy(f); }
+                    q2 = q2 - 1;
+                    var a1 = checked_read(s1, n, p);
+                    if (q2 != a1) {
+                        checked_write(s2, n, p, q2);
+                        checked_write(predcnt, n, q2, checked_read(predcnt, n, q2) + 1);
+                    }
+                } else { return nl_dom_legacy(f); }
+            }
+        }
+        b = b.next;
+        p = p + 1;
+    }
+    var poff = new Arr(n + 1);
+    checked_write(poff, n + 1, 0, 0);
+    i = 0;
+    while (i < n) {
+        var acc = checked_read(poff, n + 1, i) + checked_read(predcnt, n, i);
+        checked_write(poff, n + 1, i + 1, acc);
+        i = i + 1;
+    }
+    var ne = checked_read(poff, n + 1, n);
+    var preds = new Arr(ne);
+    var curp = new Arr(n);
+    i = 0;
+    while (i < n) { checked_write(curp, n, i, 0); i = i + 1; }
+    p = 0;
+    while (p < n) {
+        var a1 = checked_read(s1, n, p);
+        if (a1 >= 0) {
+            var ix1 = checked_read(poff, n + 1, a1) + checked_read(curp, n, a1);
+            checked_write(preds, ne, ix1, p);
+            checked_write(curp, n, a1, checked_read(curp, n, a1) + 1);
+        }
+        var a2 = checked_read(s2, n, p);
+        if (a2 >= 0) {
+            var ix2 = checked_read(poff, n + 1, a2) + checked_read(curp, n, a2);
+            checked_write(preds, ne, ix2, p);
+            checked_write(curp, n, a2, checked_read(curp, n, a2) + 1);
+        }
+        p = p + 1;
+    }
+    var wcount = (n + 31) / 32;
+    var nn = n * wcount;
+    var dom = new Arr(nn);
+    var w = 0;
+    while (w < wcount) {
+        var val = -1;
+        if (w == wcount - 1) {
+            var rem = n & 31;
+            if (rem != 0) { val = (1 << rem) - 1; }
+        }
+        checked_write(dom, nn, w, val);
+        w = w + 1;
+    }
+    w = 0;
+    while (w < wcount) { checked_write(dom, nn, w, 0); w = w + 1; }
+    checked_write(dom, nn, 0, 1);
+    var tmp = new Arr(wcount);
+    var changed = 1;
+    var iters = 0;
+    while (changed == 1) {
+        changed = 0;
+        i = 1;
+        while (i < n) {
+            var lo = checked_read(poff, n + 1, i);
+            var hi = checked_read(poff, n + 1, i + 1);
+            if (hi > lo) {
+                var fp = checked_read(preds, ne, lo);
+                w = 0;
+                while (w < wcount) {
+                    var v = checked_read(dom, nn, fp * wcount + w);
+                    var q = lo + 1;
+                    while (q < hi) {
+                        var rp = checked_read(preds, ne, q);
+                        v = v & checked_read(dom, nn, rp * wcount + w);
+                        q = q + 1;
+                    }
+                    checked_write(tmp, wcount, w, v);
+                    w = w + 1;
+                }
+                var iw = i / 32;
+                var ib = i & 31;
+                var tv = checked_read(tmp, wcount, iw) | (1 << ib);
+                checked_write(tmp, wcount, iw, tv);
+                var row = i * wcount;
+                var different = 0;
+                w = 0;
+                while (w < wcount) {
+                    if (checked_read(tmp, wcount, w) != checked_read(dom, nn, row + w)) { different = 1; }
+                    w = w + 1;
+                }
+                if (different == 1) {
+                    w = 0;
+                    while (w < wcount) {
+                        checked_write(dom, nn, row + w, checked_read(tmp, wcount, w));
+                        w = w + 1;
+                    }
+                    changed = 1;
+                }
+            }
+            i = i + 1;
+        }
+        iters = iters + 1;
+        if (iters > 128) {
+            print("OPT: dominator fixpoint did not converge in 128 iterations (fn ");
+            print(f.name);
+            print("); loop optimization abandoned for this function\n");
+            return null;
+        }
+    }
+    return dom;
+}
+
+// Legacy boolean-matrix dominators (exact behavior for malformed IR and
+// n <= 1; nl_dom's fast path handles every verified multi-block function).
+fn nl_dom_legacy(f: ptr<IFn>) -> ptr {
     var n = f.nblocks;
     var dom = new Arr(n * n);
     var i = 0;
@@ -193,18 +383,18 @@ fn nl_dom(f: ptr<IFn>) -> ptr {
         j = 0;
         while (j < n) {
             var didx = i * n + j;
-            dom[didx] = 0;
+            checked_write(dom, n * n, didx, 0);
             j = j + 1;
         }
         i = i + 1;
     }
-    dom[0] = 1;
+    checked_write(dom, n * n, 0, 1);
     i = 1;
     while (i < n) {
         j = 0;
         while (j < n) {
             var didx2 = i * n + j;
-            dom[didx2] = 1;
+            checked_write(dom, n * n, didx2, 1);
             j = j + 1;
         }
         i = i + 1;
@@ -232,7 +422,7 @@ fn nl_dom(f: ptr<IFn>) -> ptr {
         // makes the bail-out visible instead of silent.
         if (iters > 128) {
             print("OPT: dominator fixpoint did not converge in 128 iterations (fn ");
-            print(itoa(f.id));
+            print(f.name);
             print("); loop optimization abandoned for this function\n");
             return null;
         }
@@ -249,9 +439,7 @@ fn nl_block_edges(f: ptr<IFn>, dom: ptr, n: int, out: ptr<IntNode>, b: ptr<IBloc
         var s = blk_succ(b, k);
         var si = nl_idx(f, s);
         if (si >= 0) {
-            var didx = p * n + si;
-            var dval = dom[didx];
-            if (dval == 1) { o = IntNode(p * n + si, o); }
+            if (nl_dom_has(dom, n, p, si) == 1) { o = IntNode(p * n + si, o); }
         }
         k = k + 1;
     }
@@ -300,7 +488,7 @@ fn nl_push_preds(f: ptr<IFn>, work: ptr<IntNode>, hi: int, bi: int) -> ptr<IntNo
 fn nl_collect(f: ptr<IFn>, hi: int, latch: int, blocks: ptr<IntNode>) -> ptr<IntNode> {
     var seen = new Arr(f.nblocks);
     var i = 0;
-    while (i < f.nblocks) { seen[i] = 0; i = i + 1; }
+    while (i < f.nblocks) { checked_write(seen, f.nblocks, i, 0); i = i + 1; }
     var out = blocks;
     var work = IntNode(latch, null);
     while (work != null) {
@@ -309,9 +497,9 @@ fn nl_collect(f: ptr<IFn>, hi: int, latch: int, blocks: ptr<IntNode>) -> ptr<Int
         var is_hdr = 0;
         if (bi == hi) { is_hdr = 1; }
         if (is_hdr == 0) {
-            var sv = seen[bi];
+            var sv = checked_read(seen, f.nblocks, bi);
             if (sv == 0) {
-                seen[bi] = 1;
+                checked_write(seen, f.nblocks, bi, 1);
                 out = IntNode(nl_blk_at(f, bi).id, out);
                 work = nl_push_preds(f, work, hi, bi);
             }
@@ -332,7 +520,11 @@ fn nl_retarget(blk: ptr<IBlock>, old: ptr<IBlock>, neu: ptr<IBlock>) {
                 if (cc >= 0) {
                     if (ne == old) { ne = neu; }
                 }
-                n.i = IBr(cc, nt, ne);
+                // Build a fresh IBr variant only when a target actually moved.
+                var chg = 0;
+                if (nt != tt) { chg = 1; }
+                if (ne != ee) { chg = 1; }
+                if (chg == 1) { n.i = IBr(cc, nt, ne); }
             }
             _ => {}
         }

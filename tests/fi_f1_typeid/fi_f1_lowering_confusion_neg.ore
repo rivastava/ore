@@ -1,0 +1,23 @@
+// fi_f1_lowering_confusion_neg.ore — FI-REQ-012/047 negative: lowering
+// keeps nested specialization identities apart. Box<Box<int>> and
+// Box<Box<S0>> resolve through the spec-aware constructor path at every
+// nesting level; passing one where the other is expected must be
+// rejected. Must fail to compile.
+struct Box<T> {
+    value: T,
+}
+struct S0 { v: int }
+fn wrap2<T>(x: T) -> Box<Box<T>> {
+    var inner = Box<T>(x);
+    return Box<Box<T>>(inner);
+}
+fn first<T>(x: Box<Box<T>>, y: Box<Box<T>>) -> Box<Box<T>> {
+    return x;
+}
+fn main() -> int {
+    var b = wrap2<int>(5);
+    var c = wrap2<S0>(S0(9));
+    var d = first<S0>(b, c);
+    print(d.value.value.v);
+    return 0;
+}

@@ -1,0 +1,12 @@
+fn increment(value: int) -> int {
+    return value + 1;
+}
+
+fn apply(callback: fn(int) -> int, value: int) -> int {
+    return callback(value);
+}
+
+fn main() -> int {
+    print(apply(increment, 4));
+    return 0;
+}

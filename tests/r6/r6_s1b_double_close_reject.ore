@@ -1,0 +1,14 @@
+// r6_s1b_double_close_reject — close consumes; a second close is moved-use.
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var r = vfs_open("tests/r6/empty.txt", cap_root(2));
+    match (r) {
+        Ok(h) => {
+            vfs_close(h);
+            vfs_close(h);
+            print(9401);
+        }
+        Err(e) => { print(0); }
+    }
+    return 0;
+}

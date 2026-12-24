@@ -1,0 +1,84 @@
+// d3_deep: 5-deep chain through one bound-1 channel with ordered value
+// handoff (each link drains its predecessor, then commits its own).
+#include "dag.ore"
+struct Nd {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn link(sid: int, ch: &Chan, g: &mut Dag, li: int, prev: int, v: int) -> int {
+    var rl = task_spawn<Nd>(sid, Nd(li));
+    match (rl) {
+        SyncOk(t) => {
+            var id = t.id;
+            print(showi(exec_poll(sid, id)));
+            if (li > 0) {
+                print(showi(async_chan_recv(id, &*ch)));
+            }
+            print(dag_enter(&mut *g, li));
+            print(showi(async_chan_send(id, &*ch, v)));
+            print(dag_complete(&mut *g, li, v));
+            print(showi(task_note_done(id, 0)));
+            var rj = task_join<Nd>(&t);
+            match (rj) {
+                SyncOk(x) => { print(x); }
+                SyncErr(e) => { print(900); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(901); return 1; }
+    }
+    return 1;
+}
+fn main() -> int {
+    var g = dag_new();
+    print(dag_add(&mut g, 0));
+    print(dag_add(&mut g, 1));
+    print(dag_add(&mut g, 3));
+    print(dag_add(&mut g, 7));
+    print(dag_add(&mut g, 15));
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    if (link(sid, &ch, &mut g, 0, 0, 50) != 0) { return 1; }
+                    if (link(sid, &ch, &mut g, 1, 50, 51) != 0) { return 1; }
+                    if (link(sid, &ch, &mut g, 2, 51, 52) != 0) { return 1; }
+                    if (link(sid, &ch, &mut g, 3, 52, 53) != 0) { return 1; }
+                    if (link(sid, &ch, &mut g, 4, 53, 54) != 0) { return 1; }
+                    var rl = task_spawn<Nd>(sid, Nd(9));
+                    match (rl) {
+                        SyncOk(t) => {
+                            print(showi(exec_poll(sid, t.id)));
+                            print(showi(async_chan_recv(t.id, &ch)));
+                            print(showi(task_note_done(t.id, 0)));
+                            var rj = task_join<Nd>(&t);
+                            match (rj) {
+                                SyncOk(x) => { print(x); }
+                                SyncErr(e) => { print(902); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(903); return 1; }
+                    }
+                    print(dag_take(&mut g, 4));
+                    print(dag_terminal(&g));
+                    var rf = scope_finish(&s);
+                    match (rf) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(904); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(905); return 1; }
+            }
+        }
+        SyncErr(e) => { print(906); return 1; }
+    }
+    return 0;
+}

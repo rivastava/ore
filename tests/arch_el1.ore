@@ -1,0 +1,59 @@
+// arch_el1.ore — M11.2 canonical EL1 consumers of the typed arch boundary.
+//
+// Booted directly (tools/boot_arch_el1.sh): loader + program + runtime, NO
+// kernel, so the program runs at the boot exception level of QEMU `virt`
+// (secure off => EL1; the kernel's own spsr_el1 eret-to-EL0 boot proves this
+// is the same level the leaves are legal at). This is where the EL1-only
+// control leaves can actually execute — an EL0 task would trap on them.
+//
+// Proves the EL1 control leaves are real mechanism, not declarations:
+//   - arch_read_timer(): the physical counter advances across a busy loop
+//     (hardware-visible, no host clock involved).
+//   - arch_set_timer(): arms the EL1 physical timer for a long countdown and
+//     returns — the write to CNTP_TVAL/CNTP_CTL is accepted at EL1. The
+//     countdown (0x70000000 ticks, ~30s at 62.5MHz) cannot fire before the
+//     host tears the guest down: this freestanding image has no vector table
+//     (vbar=0), so an interrupt at vbar=0 would re-enter the loader image.
+//   - arch_tlbi_all() / arch_pipeline_sync() / arch_data_barrier(): the
+//     exact MMU/TLB maintenance barrier sequence the kernel runs, executed
+//     here at EL1 without fault.
+//   - arch_set_vbar(0) / arch_read_esr() / arch_read_far(): vector install
+//     and raw exception-state reads execute at EL1.
+//
+// Expected output, one value per line via print:
+//   "1"        timer counter progressed (t1 > t0)
+//   "300000"   the busy-loop accumulator survived compilation
+//   "7"        every EL1 leaf executed and returned
+#include "stdlib/arch.ore"
+
+fn main() -> int {
+    var t0 = arch_read_timer();
+
+    // Busy loop the compiler cannot remove: acc is printed afterwards.
+    var i = 0;
+    var acc = 0;
+    while (i < 300000) {
+        acc = acc + 1;
+        i = i + 1;
+    }
+
+    var t1 = arch_read_timer();
+    var moved = 0;
+    if (t1 > t0) {
+        moved = 1;
+    }
+
+    // EL1 control leaves must all execute and return at this level.
+    arch_set_timer(0x70000000);
+    arch_tlbi_all();
+    arch_pipeline_sync();
+    arch_data_barrier();
+    arch_set_vbar(0);
+    var e = arch_read_esr();
+    var f = arch_read_far();
+
+    print(moved);
+    print(acc);
+    print(7);
+    return 0;
+}

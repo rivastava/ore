@@ -1,0 +1,445 @@
+// r5_map.ore -- T1 R5 HashMap functional proof (hosted + QEMU).
+// IntMap (scalar) + IntStrMap (owning String values): insert, lookup
+// present/absent, replace, remove present/absent, collisions, growth
+// + rehash preservation, deterministic replay, owning-value round
+// trips, probe-count bounds (structural, never wall-clock), linear
+// oracle differential, arena fixed-capacity. Each block ends with
+// pass = pass + 1; exact count pinned by t1_r5_gate. No
+// address-derived output: hosted and QEMU print the identical OK line.
+#include "../../stdlib/iter.ore"
+
+fn mkv(v: int) -> String {
+    var s = string_new();
+    var d = v;
+    if (d == 0) {
+        if (string_push_byte_unchecked(&mut s, 48) != 0) {
+            var z: ptr = null;
+            checked_write(null, 0, 0, 0);
+        }
+        return s;
+    }
+    var tmp = vec_new_int();
+    while (d > 0) {
+        vec_push_int(&mut tmp, 48 + (d % 10));
+        d = d / 10;
+    }
+    var i = tmp.len - 1;
+    while (i >= 0) {
+        if (string_push_byte_unchecked(&mut s, vec_get_int(&tmp, i)) != 0) {
+            checked_write(null, 0, 0, 0);
+        }
+        i = i - 1;
+    }
+    vec_destroy_int(tmp);
+    return s;
+}
+
+// Linear oracle: parallel key/value vecs with scan lookup.
+fn or_find(ok: &Vec<int>, ov: &Vec<int>, k: int) -> int {
+    var i = 0;
+    while (i < ok.len) {
+        if (vec_get_int(ok, i) == k) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn main() -> int {
+    var pass = 0;
+    // M1: insert new keys.
+    var m = intmap_new();
+    var ok = vec_new_int();
+    var ov = vec_new_int();
+    var k = 0;
+    while (k < 100) {
+        var key = k * 7 + 3;
+        var val = k * 3 + 1;
+        if (intmap_put(&mut m, key, val) != 0) { print("FAIL m1put"); return 1; }
+        vec_push_int(&mut ok, key);
+        vec_push_int(&mut ov, val);
+        k = k + 1;
+    }
+    if (intmap_len(&m) != 100) { print("FAIL m1len"); return 1; }
+    pass = pass + 1;
+    // M1: lookup present (map agrees with oracle on every key).
+    var i = 0;
+    while (i < 100) {
+        var key = vec_get_int(&ok, i);
+        var want = vec_get_int(&ov, i);
+        var g = intmap_get(&m, key);
+        match (g) {
+            Ok(v) => { if (v != want) { print("FAIL m1get"); return 1; } }
+            Err(e) => { print("FAIL m1gete"); return 1; }
+        }
+        i = i + 1;
+    }
+    pass = pass + 1;
+    // M1: lookup absent gives Err(7).
+    var a = 0;
+    while (a < 20) {
+        var g2 = intmap_get(&m, 1000000 + a);
+        match (g2) {
+            Ok(v) => { print("FAIL m1abs"); return 1; }
+            Err(e) => { if (e != 7) { print("FAIL m1code"); return 1; } }
+        }
+        a = a + 1;
+    }
+    pass = pass + 1;
+    // M2: replace existing (rc 1, new value visible, len unchanged,
+    // oracle updated in lockstep).
+    var r2 = 0;
+    while (r2 < 100) {
+        var key = vec_get_int(&ok, r2);
+        var nv = 5000 + r2;
+        if (intmap_put(&mut m, key, nv) != 1) { print("FAIL m2rc"); return 1; }
+        var g3 = intmap_get(&m, key);
+        match (g3) {
+            Ok(v) => { if (v != nv) { print("FAIL m2val"); return 1; } }
+            Err(e) => { print("FAIL m2gete"); return 1; }
+        }
+        i = 0;
+        while (i < ok.len) {
+            if (vec_get_int(&ok, i) == key) {
+                // oracle lockstep: rebuild via set (index write).
+                vec_set_int(&mut ov, i, nv);
+            }
+            i = i + 1;
+        }
+        r2 = r2 + 1;
+    }
+    if (intmap_len(&m) != 100) { print("FAIL m2len"); return 1; }
+    pass = pass + 1;
+    // M5: growth happened (100 entries need cap 256 at 3/4 load:
+    // doublings fire at lens 6, 12, 24, 48, 96).
+    if (intmap_cap(&m) != 256) { print("FAIL m5cap"); return 1; }
+    pass = pass + 1;
+    // M5: rehash preserved every live entry (oracle differential).
+    i = 0;
+    while (i < 100) {
+        var key = vec_get_int(&ok, i);
+        var want = vec_get_int(&ov, i);
+        var g4 = intmap_get(&m, key);
+        match (g4) {
+            Ok(v) => { if (v != want) { print("FAIL m5reh"); return 1; } }
+            Err(e) => { print("FAIL m5rehe"); return 1; }
+        }
+        i = i + 1;
+    }
+    pass = pass + 1;
+    // M3: remove present (old value read first: ints are Copy, so
+    // removal carries no transfer); absent-after; len.
+    var r3 = 0;
+    while (r3 < 50) {
+        var key = vec_get_int(&ok, r3);
+        var want = vec_get_int(&ov, r3);
+        var og = intmap_get(&m, key);
+        match (og) {
+            Ok(v) => { if (v != want) { print("FAIL m3val"); return 1; } }
+            Err(e) => { print("FAIL m3e"); return 1; }
+        }
+        if (intmap_remove(&mut m, key) != 0) { print("FAIL m3rm"); return 1; }
+        var g5 = intmap_get(&m, key);
+        match (g5) {
+            Ok(v) => { print("FAIL m3gone"); return 1; }
+            Err(e) => { if (e != 7) { print("FAIL m3code"); return 1; } }
+        }
+        r3 = r3 + 1;
+    }
+    if (intmap_len(&m) != 50) { print("FAIL m3len"); return 1; }
+    pass = pass + 1;
+    // M3: remove absent gives 7, table untouched.
+    if (intmap_remove(&mut m, 1000000) != 7) { print("FAIL m3abs"); return 1; }
+    if (intmap_len(&m) != 50) { print("FAIL m3kept"); return 1; }
+    var g6 = intmap_get(&m, vec_get_int(&ok, 99));
+    match (g6) {
+        Ok(v) => { if (v != vec_get_int(&ov, 99)) { print("FAIL m3kept2"); return 1; } }
+        Err(e) => { print("FAIL m3kept3"); return 1; }
+    }
+    pass = pass + 1;
+    // M4: collision-heavy input stays correct. Keys mutually colliding
+    // mod 64 (brute-forced through the real hash) plus distributed
+    // fillers forcing cap 64+.
+    var mc = intmap_new();
+    var target = map_hash_int(1000) % 64;
+    if (target < 0) { target = target + 64; }
+    var ck = 0;
+    var cn = 0;
+    while (ck < 2000 && cn < 24) {
+        var h = map_hash_int(ck) % 64;
+        if (h < 0) { h = h + 64; }
+        if (h == target) {
+            if (intmap_put(&mut mc, ck, ck * 11) != 0) { print("FAIL m4put"); return 1; }
+            cn = cn + 1;
+        }
+        ck = ck + 1;
+    }
+    if (cn != 24) { print("FAIL m4n"); return 1; }
+    var f = 0;
+    while (f < 60) {
+        if (intmap_put(&mut mc, 10000 + f, f) != 0) { print("FAIL m4fill"); return 1; }
+        f = f + 1;
+    }
+    ck = 0;
+    cn = 0;
+    while (ck < 2000 && cn < 24) {
+        var h = map_hash_int(ck) % 64;
+        if (h < 0) { h = h + 64; }
+        if (h == target) {
+            var gc = intmap_get(&mc, ck);
+            match (gc) {
+                Ok(v) => { if (v != ck * 11) { print("FAIL m4get"); return 1; } }
+                Err(e) => { print("FAIL m4gete"); return 1; }
+            }
+            cn = cn + 1;
+        }
+        ck = ck + 1;
+    }
+    f = 0;
+    while (f < 60) {
+        var gf = intmap_get(&mc, 10000 + f);
+        match (gf) {
+            Ok(v) => { if (v != f) { print("FAIL m4fill2"); return 1; } }
+            Err(e) => { print("FAIL m4fill3"); return 1; }
+        }
+        f = f + 1;
+    }
+    intmap_destroy(mc);
+    pass = pass + 1;
+    // M6: deterministic replay. Same op sequence on two maps: same
+    // gets, same probe counts, same iteration multiset.
+    var m1 = intmap_new();
+    var m2 = intmap_new();
+    var q = 0;
+    while (q < 60) {
+        var key = q * 13 + 1;
+        intmap_put(&mut m1, key, q);
+        intmap_put(&mut m2, key, q);
+        q = q + 1;
+    }
+    q = 0;
+    while (q < 60) {
+        var key = q * 13 + 1;
+        if (q % 3 == 0) {
+            intmap_remove(&mut m1, key);
+            intmap_remove(&mut m2, key);
+        }
+        q = q + 1;
+    }
+    q = 0;
+    var psum1 = 0;
+    var psum2 = 0;
+    while (q < 60) {
+        var key = q * 13 + 1;
+        var c1 = intmap_get_counted(&mut m1, key);
+        var p1 = intmap_probes(&m1);
+        var c2 = intmap_get_counted(&mut m2, key);
+        var p2 = intmap_probes(&m2);
+        if (p1 != p2) { print("FAIL m6probe"); return 1; }
+        psum1 = psum1 + p1;
+        psum2 = psum2 + p2;
+        match (c1) {
+            Ok(v1) => {
+                match (c2) {
+                    Ok(v2) => { if (v1 != v2) { print("FAIL m6val"); return 1; } }
+                    Err(e) => { print("FAIL m6div"); return 1; }
+                }
+            }
+            Err(e1) => {
+                match (c2) {
+                    Ok(v2) => { print("FAIL m6div2"); return 1; }
+                    Err(e2) => { if (e1 != e2) { print("FAIL m6code"); return 1; } }
+                }
+            }
+        }
+        q = q + 1;
+    }
+    if (psum1 != psum2) { print("FAIL m6sum"); return 1; }
+    if (intmap_len(&m1) != intmap_len(&m2)) { print("FAIL m6len"); return 1; }
+    // Iteration multisets agree both ways (take-style, exact counts).
+    var ita = map_iter();
+    var suma = 0;
+    var na = 0;
+    while (na < intmap_len(&m1)) {
+        var kv = intmap_iter_take(&mut ita, &m1);
+        suma = suma + kv;
+        na = na + 1;
+        var gb = intmap_get(&m2, kv);
+        match (gb) {
+            Ok(v) => {}
+            Err(e) => { print("FAIL m6mem"); return 1; }
+        }
+    }
+    var itb = map_iter();
+    var sumb = 0;
+    var nb = 0;
+    while (nb < intmap_len(&m2)) {
+        var kv = intmap_iter_take(&mut itb, &m2);
+        sumb = sumb + kv;
+        nb = nb + 1;
+        var ga2 = intmap_get(&m1, kv);
+        match (ga2) {
+            Ok(v) => {}
+            Err(e) => { print("FAIL m6mem2"); return 1; }
+        }
+    }
+    if (na != nb || suma != sumb) { print("FAIL m6multi"); return 1; }
+    intmap_destroy(m1);
+    intmap_destroy(m2);
+    pass = pass + 1;
+    // probe bounds on distributed keys (structural evidence:
+    // hashed lookup, not a scan). Calibrated to load <= 3/4 linear
+    // probing; bounds carry margin, never wall-clock.
+    var mp = intmap_new();
+    var qp = 0;
+    while (qp < 100) {
+        intmap_put(&mut mp, qp * 101 + 7, qp);
+        qp = qp + 1;
+    }
+    var pmax = 0;
+    var psum = 0;
+    qp = 0;
+    while (qp < 100) {
+        var cp = intmap_get_counted(&mut mp, qp * 101 + 7);
+        match (cp) {
+            Ok(v) => {}
+            Err(e) => { print("FAIL m12hit"); return 1; }
+        }
+        var pr = intmap_probes(&mp);
+        psum = psum + pr;
+        if (pr > pmax) { pmax = pr; }
+        qp = qp + 1;
+    }
+    if (pmax > 8) { print("FAIL m12max"); return 1; }
+    if (psum * 2 > 100 * 5) { print("FAIL m12avg"); return 1; }
+    // Absent lookups also terminate structurally bounded.
+    var ap = intmap_get_counted(&mut mp, 999999937);
+    match (ap) {
+        Ok(v) => { print("FAIL m12abshit"); return 1; }
+        Err(e) => {}
+    }
+    if (intmap_probes(&mp) > 16) { print("FAIL m12abs"); return 1; }
+    intmap_destroy(mp);
+    pass = pass + 1;
+    // M7: owning values round-trip byte-correct (incl. growth/repack
+    // across 30 varying-length values), then replace paths.
+    var sm = strmap_new();
+    var sv = 0;
+    while (sv < 30) {
+        var s = mkv(sv * sv + sv);
+        if (strmap_put(&mut sm, sv, s) != 0) { print("FAIL m7put"); return 1; }
+        sv = sv + 1;
+    }
+    if (strmap_len(&sm) != 30) { print("FAIL m7len"); return 1; }
+    sv = 0;
+    while (sv < 30) {
+        var want = mkv(sv * sv + sv);
+        var got = strmap_get(&sm, sv);
+        match (got) {
+            SOk(s) => {
+                if (string_len(&s) != string_len(&want)) { print("FAIL m7len2"); return 1; }
+                var bi = 0;
+                while (bi < string_len(&want)) {
+                    if (string_get(&s, bi) != string_get(&want, bi)) { print("FAIL m7byte"); return 1; }
+                    bi = bi + 1;
+                }
+                string_destroy(s);
+            }
+            SErr(e) => { print("FAIL m7gete"); return 1; }
+        }
+        string_destroy(want);
+        sv = sv + 1;
+    }
+    pass = pass + 1;
+    // M7: replace fitting (long->short) and non-fitting (short->long).
+    var big = mkv(123456789);
+    if (strmap_put(&mut sm, 1, big) != 1) { print("FAIL m7rep"); return 1; }
+    var g7 = strmap_get(&sm, 1);
+    match (g7) {
+        SOk(s) => {
+            var w2 = mkv(123456789);
+            if (string_len(&s) != string_len(&w2)) { print("FAIL m7rep2"); return 1; }
+            string_destroy(s);
+            string_destroy(w2);
+        }
+        SErr(e) => { print("FAIL m7rep3"); return 1; }
+    }
+    var small = mkv(5);
+    if (strmap_put(&mut sm, 2, small) != 1) { print("FAIL m7rep4"); return 1; }
+    var g8 = strmap_get(&sm, 2);
+    match (g8) {
+        SOk(s) => {
+            if (string_len(&s) != 1) { print("FAIL m7rep5"); return 1; }
+            if (string_get(&s, 0) != 53) { print("FAIL m7rep6"); return 1; }
+            string_destroy(s);
+        }
+        SErr(e) => { print("FAIL m7rep7"); return 1; }
+    }
+    pass = pass + 1;
+    // M7: remove returns the bytes; absent-after; absent SErr(7).
+    var rm7 = strmap_remove(&mut sm, 3);
+    match (rm7) {
+        SOk(s) => {
+            var w3 = mkv(3 * 3 + 3);
+            if (string_len(&s) != string_len(&w3)) { print("FAIL m7rm"); return 1; }
+            string_destroy(s);
+            string_destroy(w3);
+        }
+        SErr(e) => { print("FAIL m7rme"); return 1; }
+    }
+    var g9 = strmap_get(&sm, 3);
+    match (g9) {
+        SOk(s) => { print("FAIL m7rmgone"); return 1; }
+        SErr(e) => { if (e != 7) { print("FAIL m7rmcode"); return 1; } }
+    }
+    var g10 = strmap_get(&sm, 424242);
+    match (g10) {
+        SOk(s) => { print("FAIL m7abs"); return 1; }
+        SErr(e) => { if (e != 7) { print("FAIL m7abscode"); return 1; } }
+    }
+    if (strmap_len(&sm) != 29) { print("FAIL m7len3"); return 1; }
+    strmap_destroy(sm);
+    pass = pass + 1;
+    // M9-arena (functional): fixed-capacity fills, over-capacity -2,
+    // survivors intact. Region exit reclaims; no explicit destroy
+    // (the R3 arena shape).
+    region marena {
+        var ma = intmap_new_in(marena, 8);
+        var fa = 0;
+        while (fa < 8) {
+            if (intmap_put(&mut ma, fa, fa * 2) != 0) { print("FAIL m9put"); return 1; }
+            fa = fa + 1;
+        }
+        if (intmap_put(&mut ma, 100, 200) != -2) { print("FAIL m9full"); return 1; }
+        fa = 0;
+        while (fa < 8) {
+            var ga3 = intmap_get(&ma, fa);
+            match (ga3) {
+                Ok(v) => { if (v != fa * 2) { print("FAIL m9kept"); return 1; } }
+                Err(e) => { print("FAIL m9kept2"); return 1; }
+            }
+            fa = fa + 1;
+        }
+    }
+    // M9-zero: zero-capacity arena tables take nothing (Err(-2), no
+    // storage claimed, never a divide-by-zero): the r3_arena A6 shape
+    // for both maps.
+    region marena0 {
+        var m0 = intmap_new_in(marena0, 0);
+        if (intmap_put(&mut m0, 1, 2) != -2) { print("FAIL m9z"); return 1; }
+        if (intmap_len(&m0) != 0) { print("FAIL m9zlen"); return 1; }
+    }
+    region marena0s {
+        var s0 = strmap_new_in(marena0s, 0, 0);
+        var zs = mkv(1);
+        if (strmap_put(&mut s0, 1, zs) != -2) { print("FAIL m9zs"); return 1; }
+        if (strmap_len(&s0) != 0) { print("FAIL m9zslen"); return 1; }
+    }
+    pass = pass + 1;
+    if (pass != 15) { print("FAIL count"); return 1; }
+    vec_destroy_int(ok);
+    vec_destroy_int(ov);
+    intmap_destroy(m);
+    print("R5-MAP-OK passes=");
+    print(pass);
+    return 0;
+}

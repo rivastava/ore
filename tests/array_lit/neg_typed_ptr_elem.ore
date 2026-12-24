@@ -1,0 +1,7 @@
+struct P { x: int }
+
+fn main() -> int {
+    var raw = ptr<P>(new Arr(2));
+    var ps = [raw, raw];
+    return 0;
+}

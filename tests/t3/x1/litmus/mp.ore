@@ -1,0 +1,42 @@
+// T3 X1 litmus L1 — message publication (release/acquire).
+// Writer (CPU0): DATA = 42; release-store FLAG = 1.
+// Reader (CPU1): acquire-load FLAG until 1, then read DATA.
+// Allowed: DATA == 42. Forbidden: DATA != 42 (release/acquire forbids it).
+#include "x1_litmus_common.ore"
+
+static DATA: int;
+static FLAG: Atomic<int>;
+static OBS: int;
+
+fn main() -> int {
+    // keep CPU1's entry alive: the compiler drops unreferenced functions
+    let keep_secondary = x1_secondary;
+    let r0 = start_cpu1();
+    if (r0 != 0) { putc(69); putc(10); return 1; }
+    var ok = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 64) {
+        DATA = 42;
+        atomic_store(FLAG, 1, Release);
+        hs_go(i + 1);
+        hs_wait_done(i + 1);
+        if (OBS == 42) { ok = ok + 1; } else { bad = bad + 1; }
+        atomic_store(FLAG, 0, Relaxed);
+        i = i + 1;
+    }
+    putc(76); putc(49); putc(58); putc(32);
+    print_census(ok, bad);
+    return 0;
+}
+
+fn x1_secondary() {
+    var i = 0;
+    while (i < 64) {
+        hs_wait_go(i + 1);
+        while (atomic_load(FLAG, Acquire) == 0) { }
+        OBS = DATA;
+        hs_done(i + 1);
+        i = i + 1;
+    }
+}

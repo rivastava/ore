@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+// Ordered public counter schema shared by the compiler and profile reader.
+fn perf_keys_count()->int {return 25;}
+fn perf_key(i:int)->str {
+    if(i==0){return "PERF gvn_dom=";}
+    if(i==1){return " gvn_load=";}
+    if(i==2){return " gvn_pure=";}
+    if(i==3){return " gvn_alias=";}
+    if(i==4){return " gvn_path=";}
+    if(i==5){return " gvn_reach=";}
+    if(i==6){return " gvn_accept=";}
+    if(i==7){return " licm=";}
+    if(i==8){return " licm_skip=";}
+    if(i==9){return " licm_dov=";}
+    if(i==10){return " ur_try=";}
+    if(i==11){return " ur_accept=";}
+    if(i==12){return " ur_fn=";}
+    if(i==13){return " ur_nl=";}
+    if(i==14){return " ur_dead=";}
+    if(i==15){return " ur2_try=";}
+    if(i==16){return " ur2_accept=";}
+    if(i==17){return " ur2_fn=";}
+    if(i==18){return " lay_try=";}
+    if(i==19){return " lay_accept=";}
+    if(i==20){return " iv=";}
+    if(i==21){return " lsr=";}
+    if(i==22){return " srounds=";}
+    if(i==23){return " edge=";}
+    if(i==24){return " digest=";}
+    return "";
+}

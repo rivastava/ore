@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+// Physical hosted wrapper fixture: valid malloc pointers only. Native ORE
+// decides whether to call libc and owns exact failure counts.
+extern fn free_raw(p:int);
+extern fn heap_realloc(p:int,n:int)->int;
+extern fn heap_memalign(align:int,n:int)->int;
+extern fn heap_usable_size(p:int)->int;
+extern fn heap_nfail()->int;
+fn main()->int {
+    var f=heap_nfail();
+    // malloc/null wrapper, plus live nonnull zero resize.
+    var p=heap_realloc(0,0);
+    if(p==0 || heap_usable_size(p)<1){return 1;}
+    p=heap_realloc(p,0);
+    if(p==0 || heap_usable_size(p)<1 || heap_nfail()!=f){return 2;}
+    free_raw(p);
+    // Small power-of-two alignment remains satisfiable under POSIX.
+    var a=heap_memalign(2,0);
+    if(a==0 || (a&1)!=0 || heap_usable_size(a)<1 || heap_nfail()!=f){return 3;}
+    free_raw(a);
+    var b=heap_realloc(0,16);
+    if(b==0){return 4;}
+    var s=slice_from_ptr(b,2);
+    s[0]=91;s[1]=73;
+    if(heap_realloc(b,-1)!=0 || heap_nfail()!=f+1){return 5;}
+    if(heap_realloc(b,0x7fffffffffffffff)!=0 || heap_nfail()!=f+2){return 6;}
+    if(s[0]!=91 || s[1]!=73 || heap_usable_size(b)<16){return 7;}
+    free_raw(b);
+    if(heap_memalign(0,8)!=0 || heap_nfail()!=f+3){return 8;}
+    if(heap_memalign(3,8)!=0 || heap_nfail()!=f+4){return 9;}
+    if(heap_memalign(8,-1)!=0 || heap_nfail()!=f+5){return 10;}
+    if(heap_memalign(4096,0x7fffffffffffffff)!=0 || heap_nfail()!=f+6){return 11;}
+    a=heap_memalign(64,16);
+    if(a==0 || (a&63)!=0 || heap_usable_size(a)<16 || heap_nfail()!=f+6){return 12;}
+    free_raw(a);
+    if(heap_usable_size(0)!=0 || heap_nfail()!=f+6){return 13;}
+    print("ORE-HOST-HEAP-POLICY-PASS");return 0;
+}

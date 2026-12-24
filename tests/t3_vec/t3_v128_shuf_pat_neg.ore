@@ -1,0 +1,10 @@
+// negative: shuffle pattern byte >= 32 must fail closed.
+// Expected: RC!=0 with the pattern diagnostic.
+fn main() -> int {
+    var e = new Arr(4);
+    var src = v128_splat_u8(7);
+    var pat = v128_const_u8(40, 0);
+    v128_store_u8(e, v128_tbl_u8(src, src, pat));
+    print(e[0]);
+    return 0;
+}

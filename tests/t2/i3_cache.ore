@@ -1,0 +1,173 @@
+// i3_cache.ore — I3 chunk-2 proof: cache discipline, header/node,
+// framing, ram backend (hosted + freestanding identical).
+#include "../../stdlib/store.ore"
+
+fn main() -> int {
+    var np = 0;
+    var db7 = sto_db_ram(8, 65536);
+    // 1: header make/check round-trip
+    var hdrb = bytebuf_zeroed(4096);
+    var hdr = bytebuf_as_slice(&hdrb);
+    sto_header_make(hdr, 1, 1, 0, 1);
+    var hc = sto_header_check(hdr);
+    match (hc) {
+        StOk(x) => { np = np + 1; }
+        StErr(e) => { print("FAIL hdrC"); }
+    }
+    if (sto_get_lane(hdr, 32) == 1) { np = np + 1; } else { print("FAIL hdrR"); }
+    // 2: header corruptions rejected distinctly
+    var h2b = bytebuf_zeroed(4096);
+    var h2 = bytebuf_as_slice(&h2b);
+    sto_copy_image(h2, hdr);
+    sto_set_lane(h2, 0, 0x4445524E);
+    var c1 = sto_header_check(h2);
+    match (c1) {
+        StOk(x2) => { print("FAIL hdrM"); }
+        StErr(e2) => {
+            match (e2) {
+                TdbBadMagic => { np = np + 1; }
+                _ => { print("FAIL hdrMe"); }
+            }
+        }
+    }
+    sto_copy_image(h2, hdr);
+    sto_set_lane(h2, 16, 2);
+    var c2 = sto_header_check(h2);
+    match (c2) {
+        StOk(x3) => { print("FAIL hdrV"); }
+        StErr(e3) => {
+            match (e3) {
+                TdbBadVersion => { np = np + 1; }
+                _ => { print("FAIL hdrVe"); }
+            }
+        }
+    }
+    sto_copy_image(h2, hdr);
+    sto_set8(h2, 33, ((sto_get8(h2, 33) + 1) & 255));
+    var c3 = sto_header_check(h2);
+    match (c3) {
+        StOk(x4) => { print("FAIL hdrX"); }
+        StErr(e4) => {
+            match (e4) {
+                TdbCorrupt => { np = np + 1; }
+                _ => { print("FAIL hdrXe"); }
+            }
+        }
+    }
+    // 3: node make/seal/check + entry lanes
+    var ndb = bytebuf_zeroed(4096);
+    var nd = bytebuf_as_slice(&ndb);
+    sto_node_make(nd, 7, 3, 1);
+    sto_node_set_key(nd, 0, 42);
+    sto_node_set_val(nd, 0, 4200);
+    sto_node_set_kid(nd, 0, 9);
+    sto_node_seal(nd);
+    var nc = sto_node_check(nd, 7);
+    match (nc) {
+        StOk(x5) => { np = np + 1; }
+        StErr(e5) => { print("FAIL ndC"); }
+    }
+    if (sto_node_key(nd, 0) == 42) { np = np + 1; } else { print("FAIL ndK"); }
+    if (sto_node_val(nd, 0) == 4200) { np = np + 1; } else { print("FAIL ndV"); }
+    if (sto_node_kid(nd, 0) == 9) { np = np + 1; } else { print("FAIL ndD"); }
+    var nc2 = sto_node_check(nd, 8);
+    match (nc2) {
+        StOk(x6) => { print("FAIL ndP"); }
+        StErr(e6) => {
+            match (e6) {
+                TdbCorrupt => { np = np + 1; }
+                _ => { print("FAIL ndPe"); }
+            }
+        }
+    }
+    // 4: frame/commit records + crc discrimination
+    var fh = sto_frame_head(&mut db7);
+    sto_frame_make(fh, 5, 7, nd);
+    if (sto_hget(fh, 0) == 0x57414C46) { np = np + 1; } else { print("FAIL frM"); }
+    if (sto_hget(fh, 8) == 5) { np = np + 1; } else { print("FAIL frT"); }
+    if (sto_hget(fh, 16) == 7) { np = np + 1; } else { print("FAIL frP"); }
+    var fc = sto_frame_crc(fh, nd);
+    if (fc == sto_hget(fh, 32)) { np = np + 1; } else { print("FAIL frC"); }
+    var ch = sto_frame_head(&mut db7);
+    sto_commit_make(ch, 5);
+    if (sto_hget(ch, 0) == 0x434D4954) { np = np + 1; } else { print("FAIL cmM"); }
+    if (sto_commit_crc(ch) == sto_hget(ch, 32)) { np = np + 1; } else { print("FAIL cmC"); }
+    // 5: ram backend page round-trip + bounds
+    if (sto_ram_bounds_ok(8, 65536) == 1) { np = np + 1; } else { print("FAIL ramI"); }
+    var wr = sto_ram_write_page(&mut db7, 3, nd);
+    match (wr) {
+        StOk(x8) => { np = np + 1; }
+        StErr(e8) => { print("FAIL ramW"); }
+    }
+    var backb = bytebuf_zeroed(4096);
+    var back = bytebuf_as_slice(&backb);
+    var rd = sto_ram_read_page(&mut db7, 3, back);
+    match (rd) {
+        StOk(x9) => { np = np + 1; }
+        StErr(e9) => { print("FAIL ramR"); }
+    }
+    var ncb = sto_node_check(back, 7);
+    match (ncb) {
+        StOk(x10) => { np = np + 1; }
+        StErr(e10) => { print("FAIL ramN"); }
+    }
+    var rb = sto_ram_read_page(&mut db7, 8, back);
+    match (rb) {
+        StOk(x11) => { print("FAIL ramB"); }
+        StErr(e11) => {
+            match (e11) {
+                TdbBadRange => { np = np + 1; }
+                _ => { print("FAIL ramBe"); }
+            }
+        }
+    }
+    // 6: ram WAL append + load
+    var wa = sto_ram_wal_append(&mut db7, fh, nd, 0);
+    match (wa) {
+        StOk(x12) => { np = np + 1; }
+        StErr(e12) => { print("FAIL walA"); }
+    }
+    var wb = sto_ram_wal_load(&mut db7);
+    if (wb.len == 4136) { np = np + 1; } else { print("FAIL walL"); }
+    var wc = sto_ram_wal_append(&mut db7, ch, nd, 1);
+    match (wc) {
+        StOk(x13) => { np = np + 1; }
+        StErr(e13) => { print("FAIL walC"); }
+    }
+    var wd = sto_ram_wal_load(&mut db7);
+    if (wd.len == 4176) { np = np + 1; } else { print("FAIL walL2"); }
+    var wt = sto_ram_wal_trunc(&mut db7);
+    match (wt) {
+        StOk(x14) => { np = np + 1; }
+        StErr(e14) => { print("FAIL walT"); }
+    }
+    var we = sto_ram_wal_load(&mut db7);
+    if (we.len == 0) { np = np + 1; } else { print("FAIL walZ"); }
+    // 7: cache placement: lookup hit/miss, distinct slots, capacity
+    sto_cache_reset();
+    var r7 = sto_db_ram(64, 262144);
+    var f1 = sto_cache_fill(&mut db7, 5);
+    var s1 = -1;
+    match (f1) {
+        StOk(s) => {
+            s1 = s;
+            if (sto_cache_lookup(5) == s) { np = np + 1; } else { print("FAIL lookup"); }
+        }
+        StErr(e15) => { print("FAIL fill1"); }
+    }
+    if (sto_cache_lookup(6) == -1) { np = np + 1; } else { print("FAIL miss"); }
+    var f2 = sto_cache_fill(&mut db7, 6);
+    match (f2) {
+        StOk(s2) => {
+            if (s2 != s1) { np = np + 1; } else { print("FAIL distinct"); }
+        }
+        StErr(e16) => { print("FAIL fill2"); }
+    }
+    var ci = sto_cache_image(&mut db7, s1);
+    sto_set8(ci, 0, 171);
+    var ci2 = sto_cache_image(&mut db7, sto_cache_lookup(5));
+    if (sto_get8(ci2, 0) == 171) { np = np + 1; } else { print("FAIL cimg"); }
+    print("I3-CACHE-OK");
+    print(np);
+    return 0;
+}

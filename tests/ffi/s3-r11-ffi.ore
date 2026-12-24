@@ -1,0 +1,19 @@
+struct Pair {
+    left: int,
+    right: int,
+}
+
+extern "C" fn ore_apply(cb: fn(int) -> int, value: int) -> int;
+extern "C" fn ore_pair_sum(pair: ptr<Pair>) -> int;
+
+fn add_one(value: int) -> int {
+    return value + 1;
+}
+
+fn main() -> int {
+    var pair = Pair(5, 7);
+    var callback: fn(int) -> int = add_one;
+    print(ore_apply(callback, 41));
+    print(ore_pair_sum(pair));
+    return 0;
+}

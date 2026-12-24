@@ -1,0 +1,28 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4e-E: conditional consume+return. Return paths never join;
+// the open path keeps ownership; loop-exit merge stays live so the
+// cond-false discharge skips (no spurious drop).
+fn scen(c: int) -> int {
+    var o = mk();
+    var i = 0;
+    while (i < 3) {
+        i = i + 1;
+        if (i == c) { return takes(o); }
+    }
+    return takes(o);
+}
+fn main() -> int {
+    print(scen(1));
+    print(scen(9));
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

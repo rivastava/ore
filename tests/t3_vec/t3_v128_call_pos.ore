@@ -1,0 +1,10 @@
+// positive: direct vector call (was FAIL-closed in T3.2a).
+// Expected: RC=0 (calls the function, ignores the vector, returns 0).
+fn take(v: V128<i32>) -> int { return 0; }
+fn main() -> int {
+    var a = new Arr(4);
+    var v = v128_load_i32(a);
+    print(take(v));
+    print("\n");
+    return 0;
+}

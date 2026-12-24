@@ -1,0 +1,44 @@
+// F-433 regression: loop-body defers run once per iteration (per-iteration
+// scope), on fallthrough, break, and continue paths alike — never zero
+// times, never repeated at function end.
+static g_regs: int = 0;
+static g_runs: int = 0;
+fn reg_one() { g_regs = g_regs + 1; }
+fn run_one() { g_runs = g_runs + 1; }
+fn main() -> int {
+    var bad = 0;
+    g_regs = 0;
+    g_runs = 0;
+    var i = 0;
+    while (i < 5) {
+        reg_one();
+        defer { run_one(); }
+        i = i + 1;
+    }
+    if (g_regs != 5) { bad = bad + 1; }
+    if (g_runs != 5) { bad = bad + 1; }
+    g_regs = 0;
+    g_runs = 0;
+    var j = 0;
+    while (j < 5) {
+        reg_one();
+        defer { run_one(); }
+        if (j == 2) { break; }
+        j = j + 1;
+    }
+    if (g_regs != 3) { bad = bad + 1; }
+    if (g_runs != 3) { bad = bad + 1; }
+    g_regs = 0;
+    g_runs = 0;
+    var k = 0;
+    while (k < 5) {
+        reg_one();
+        defer { run_one(); }
+        k = k + 1;
+        if (k == 2) { continue; }
+    }
+    if (g_regs != 5) { bad = bad + 1; }
+    if (g_runs != 5) { bad = bad + 1; }
+    if (bad == 0) { print(780); }
+    return bad;
+}

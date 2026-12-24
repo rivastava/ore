@@ -1,0 +1,16 @@
+// T3 X1 A-layer: legal atomic vocabulary accepted and runnable.
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    let ok = atomic_compare_exchange(a, 0, 1, AcqRel, Acquire);
+    atomic_store(a, 7, Release);
+    let v = atomic_load(a, Acquire);
+    let old = atomic_exchange(a, 9, AcqRel);
+    let fa = atomic_fetch_add(a, 1, Relaxed);
+    let fo = atomic_fetch_or(a, 2, SeqCst);
+    atomic_fence(Acquire);
+    atomic_fence(Release);
+    atomic_fence(AcqRel);
+    atomic_fence(SeqCst);
+    print(ok); print(v); print(old); print(fa); print(fo);
+    return 0;
+}

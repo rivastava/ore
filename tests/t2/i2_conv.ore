@@ -1,0 +1,107 @@
+// i2_conv.ore — T2 I2 ticks -> nanoseconds conversion contract. Synthetic
+// bases only: the public unit, floor exactness, the representable horizon,
+// and the reject paths. The "C" lines are the exact conversion table the
+// gate's independent Python oracle re-derives with arbitrary-precision
+// integers (the ORE test itself asserts the hardcoded expected values).
+#include "stdlib/clock.ore"
+
+fn check_conv(ticks: int, num: int, den: int, want: int) -> int {
+    var c = clock_convert(ticks, num, den);
+    match (c) {
+        COk(v) => {
+            if (v == want) { return 1; }
+            print("FAIL i2c_val");
+            return 0;
+        }
+        CErr(e) => { print("FAIL i2c_err"); return 0; }
+    }
+    return 0;
+}
+fn check_ovf(ticks: int, num: int, den: int) -> int {
+    var c = clock_convert(ticks, num, den);
+    match (c) {
+        COk(v) => { print("FAIL i2c_ovf"); return 0; }
+        CErr(e) => {
+            match (e) {
+                Overflow => { return 1; }
+                _ => { print("FAIL i2c_ovfe"); return 0; }
+            }
+        }
+    }
+    return 0;
+}
+fn check_unavail(ticks: int, num: int, den: int) -> int {
+    var c = clock_convert(ticks, num, den);
+    match (c) {
+        COk(v) => { print("FAIL i2c_una"); return 0; }
+        CErr(e) => {
+            match (e) {
+                Unavailable => { return 1; }
+                _ => { print("FAIL i2c_unae"); return 0; }
+            }
+        }
+    }
+    return 0;
+}
+// Exact conversion table for the gate oracle: prints the inputs and either
+// the computed ns or "E" for a rejected conversion.
+fn emit_c(ticks: int, num: int, den: int) {
+    var c = clock_convert(ticks, num, den);
+    print("C");
+    print(ticks);
+    print(num);
+    print(den);
+    match (c) {
+        COk(v) => { print(v); }
+        CErr(e) => { print("E"); }
+    }
+}
+
+fn main() -> int {
+    var np = 0;
+    // 1: identity base.
+    np = np + check_conv(1000000000, 1000000000, 1000000000, 1000000000);
+    // 2: 62.5 MHz freestanding base: exactly one second.
+    np = np + check_conv(62500000, 1000000000, 62500000, 1000000000);
+    // 3: 24 MHz timebase (hosted numer/denom = 125/3): exactly one second.
+    np = np + check_conv(24000000, 125, 3, 1000000000);
+    // 4: exact small value (3 ticks of 125/3).
+    np = np + check_conv(3, 125, 3, 125);
+    // 5: floor (1 tick of 125/3 = 41.66 -> 41).
+    np = np + check_conv(1, 125, 3, 41);
+    // 6: zero ticks is exactly zero.
+    np = np + check_conv(0, 125, 3, 0);
+    // 7: the horizon edge is representable exactly (num = den = 1).
+    np = np + check_conv(9223372036854775807, 1, 1, 9223372036854775807);
+    // 8: one past the horizon with num = 2 must be rejected, never wrapped.
+    np = np + check_ovf(9223372036854775807, 2, 1);
+    // 9: a negative raw counter is outside the signed public domain.
+    np = np + check_ovf(-1, 125, 3);
+    // 10: a zero denominator (invalid mechanism base) reports Unavailable,
+    // never a fake zero timestamp.
+    np = np + check_unavail(10, 1000000000, 0);
+    // 11: a zero numerator is the same invalid-base fact.
+    np = np + check_unavail(10, 0, 3);
+    // 12: the largest exactly representable second-scale product.
+    np = np + check_conv(9223372036000000000, 1000000000, 1000000000, 9223372036000000000);
+    // 13: remainder-only path (q = 0) at scale.
+    np = np + check_conv(999999999, 1000000000, 1000000000, 999999999);
+    // 14: an ordinary small value at scale.
+    np = np + check_conv(1500000, 1000000000, 1000000000, 1500000);
+
+    // Oracle table (gate re-derives each Ok line with exact big integers).
+    emit_c(62500000, 1000000000, 62500000);
+    emit_c(1, 125, 3);
+    emit_c(2, 125, 3);
+    emit_c(4, 125, 3);
+    emit_c(1000000000, 125, 3);
+    emit_c(100, 1000000000, 62500000);
+    emit_c(9223372036000000000, 1000000000, 1000000000);
+    emit_c(-1, 125, 3);
+    emit_c(10, 1, 0);
+    emit_c(4222124650659840, 1000000000, 1);
+
+    print("I2-CONV-OK");
+    print(np);
+    return 0;
+}

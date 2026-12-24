@@ -1,0 +1,13 @@
+// FI-REQ-023 negative: redeclaring a name in the SAME block scope must
+// FAIL (the nested floor keeps same-block redeclare loud; only shadowing
+// in a NESTED scope is allowed). Must be rejected at compile time.
+fn main() -> int {
+    var x = 1;
+    {
+        var y = 2;
+        var y = 3;
+        print(y);
+    }
+    print(x);
+    return 0;
+}

@@ -1,0 +1,137 @@
+// i3_kv.ore — I3 chunk-5 proof: transactional btree consumer (file).
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    var db = sto_db_file("build/t2/i3_kv.db", "build/t2/i3_kv.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a0) => { np = np + 1; }
+        StErr(e0) => { tdb_fail("FAIL open"); }
+    }
+    // 40 ordered inserts in 10 txns of 4 (splits expected)
+    var k = 1;
+    while (k <= 40) {
+        var b = sto_begin(&mut db);
+        var tx = 0;
+        match (b) {
+            StOk(t) => { tx = t; }
+            StErr(e1) => { tdb_fail("FAIL begin"); }
+        }
+        var j = 0;
+        while (j < 4) {
+            var ins = sto_btree_insert(&mut db, tx, k, k * 100);
+            match (ins) {
+                StOk(x) => {}
+                StErr(e2) => { tdb_fail("FAIL insert"); }
+            }
+            k = k + 1;
+            j = j + 1;
+        }
+        var cm = sto_commit(&mut db, tx);
+        match (cm) {
+            StOk(t2) => {}
+            StErr(e3) => { tdb_fail("FAIL commit"); }
+        }
+        var ck = sto_checkpoint(&mut db);
+        match (ck) {
+            StOk(x2) => {}
+            StErr(e4) => { tdb_fail("FAIL ckpt"); }
+        }
+    }
+    np = np + 1;
+    // splits happened: more than the 2 format pages
+    if (db.page_count > 2) { np = np + 1; } else { tdb_fail("FAIL split"); }
+    print(db.page_count);
+    // read back every key (find outside any txn)
+    var bad = 0;
+    var q = 1;
+    while (q <= 40) {
+        var f = sto_btree_find(&mut db, q);
+        match (f) {
+            StOk(v) => {
+                if (v != q * 100) { bad = 1; }
+            }
+            StErr(e5) => { bad = 1; }
+        }
+        q = q + 1;
+    }
+    if (bad == 0) { np = np + 1; } else { tdb_fail("FAIL findall"); }
+    // missing key is NotFound, never 0/success
+    var m = sto_btree_find(&mut db, 41);
+    match (m) {
+        StOk(v2) => { tdb_fail("FAIL missing"); }
+        StErr(e6) => {
+            match (e6) {
+                TdbNotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL missingE"); }
+            }
+        }
+    }
+    // upsert replaces
+    var b3 = sto_begin(&mut db);
+    var t3 = 0;
+    match (b3) {
+        StOk(t) => { t3 = t; np = np + 1; }
+        StErr(e7) => { tdb_fail("FAIL begin3"); }
+    }
+    var u = sto_btree_insert(&mut db, t3, 7, 7777);
+    match (u) {
+        StOk(x3) => { np = np + 1; }
+        StErr(e8) => { tdb_fail("FAIL upsert"); }
+    }
+    var c3 = sto_commit(&mut db, t3);
+    match (c3) {
+        StOk(t4) => { np = np + 1; }
+        StErr(e9) => { tdb_fail("FAIL commit3"); }
+    }
+    var k3 = sto_checkpoint(&mut db);
+    match (k3) {
+        StOk(x4) => { np = np + 1; }
+        StErr(e10) => { tdb_fail("FAIL ckpt3"); }
+    }
+    var f7 = sto_btree_find(&mut db, 7);
+    match (f7) {
+        StOk(v3) => {
+            if (v3 == 7777) { np = np + 1; } else { tdb_fail("FAIL upsertV"); }
+        }
+        StErr(e11) => { tdb_fail("FAIL upsertF"); }
+    }
+    // integrity clean + reopen + full re-verify
+    var ig = sto_integrity(&mut db);
+    match (ig) {
+        StOk(p) => {
+            if (p == 0) { np = np + 1; } else { tdb_fail("FAIL pend"); }
+        }
+        StErr(e12) => { tdb_fail("FAIL integ"); }
+    }
+    var db2 = sto_db_file("build/t2/i3_kv.db", "build/t2/i3_kv.wal");
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => { np = np + 1; }
+        StErr(e13) => { tdb_fail("FAIL open2"); }
+    }
+    var bad2 = 0;
+    var q2 = 1;
+    while (q2 <= 40) {
+        var want = q2 * 100;
+        if (q2 == 7) { want = 7777; }
+        var f2 = sto_btree_find(&mut db2, q2);
+        match (f2) {
+            StOk(v4) => {
+                if (v4 != want) { bad2 = 1; }
+            }
+            StErr(e14) => { bad2 = 1; }
+        }
+        q2 = q2 + 1;
+    }
+    if (bad2 == 0) { np = np + 1; } else { tdb_fail("FAIL refind"); }
+    print("I3-KV-OK");
+    print(np);
+    return 0;
+}

@@ -1,0 +1,5 @@
+module alpha;
+
+pub fn aval() -> int {
+    return 40;
+}

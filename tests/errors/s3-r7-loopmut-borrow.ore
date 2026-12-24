@@ -1,0 +1,16 @@
+// Loop-borrow negative + ablation probe: a body mutation of a value whose
+// loan is live across the loop backedge (the condition dereferences it) must
+// be rejected. Used by tools/s3_ablation.sh: with the loop lane AND the
+// plain-assign lane neutralized the program becomes accepted, proving the
+// loop lane is load-bearing (not redundant).
+fn main() -> int {
+    var x = 5;
+    let r = &x;
+    var i = 0;
+    while (i < *r) {
+        x = 6;
+        i = i + 1;
+    }
+    print(*r);
+    return 0;
+}

@@ -1,0 +1,55 @@
+// Y2 §30 cancel blocked sender: fill cap-1, park the second send, cancel.
+// The waiter unregisters (edge cleared: pending 0); the next poll runs the
+// step for cleanup; no item was committed (ring still holds exactly the
+// first); the uncommitted payload stays sender-owned (usable below).
+#include "../../../stdlib/async.ore"
+struct St {
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var ra = task_spawn<St>(sid, St(0));
+                    match (ra) {
+                        SyncOk(t) => {
+                            var ida = t.id;
+                            var st = t.state;
+                            print(showi(sched_poll(sid, ida)));
+                            print(showi(async_chan_send(ida, &ch, 11)));
+                            print(showi(async_chan_send(ida, &ch, 12)));
+                            print(async_chan_pending(ida));
+                            print(showi(task_cancel(ida)));
+                            print(showi(sched_poll(sid, ida)));
+                            st.cleaned = st.cleaned + 1;
+                            print(async_chan_pending(ida));
+                            print(showi(task_note_done(ida, 2)));
+                            print(st.cleaned);
+                            print(task_at(4, ida - 1) + task_at(6, ida - 1));
+                            print(chan_count(ch.id));
+                            var rj = task_join<St>(&t);
+                            match (rj) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(900); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(901); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e) => { print(903); return 1; }
+    }
+    return 0;
+}

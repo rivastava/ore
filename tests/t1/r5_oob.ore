@@ -1,0 +1,17 @@
+// r5_oob.ore -- T1 R5 capacity-overflow trap proof (QEMU-only).
+// An arena StrMap data capacity past MAX/8 words traps loud at
+// construction through the checked bounds lane (explicit failure, never a
+// silent wrap): PRE prints, the "index out of range" diagnostic follows,
+// POST never prints. Pinned by t1_r5_gate (present/present/absent),
+// mirroring r4_oob.
+#include "../../stdlib/iter.ore"
+
+fn main() -> int {
+    region ar {
+        print("R5-OOB-PRE");
+        var m = strmap_new_in(ar, 8, 9223372036854775807);
+        print("R5-OOB-POST");
+        strmap_destroy(m);
+    }
+    return 0;
+}

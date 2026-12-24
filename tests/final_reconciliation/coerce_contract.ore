@@ -1,0 +1,154 @@
+// coerce_contract.ore — final reconciliation coverage for S1.5 numeric
+// type-flow. Accepted contract (S1_CLOSURE float type-flow + current bytes):
+//   * lossless int -> float widening in mixed arithmetic, mixed comparisons
+//     and call arguments (lowered through FCvt);
+//   * no implicit float -> int narrowing in return position, assignment or
+//     call arguments;
+//   * narrow integer widths (anything but int/i64) do not implicitly widen to
+//     float in mixed arithmetic in either operand order (`narrow int cannot
+//     implicitly widen to float`); mixed comparisons and call arguments do
+//     accept narrow ints toward float (S1.5/FI-F5/F6); f32 and f64 remain
+//     distinct widths;
+//   * explicit conversions (int(x)/float(x)/u8(x)/as) still work, including
+//     the explicit cast produced by an annotated initializer.
+// Positive runtime assertions below execute the lowered code; the front-end
+// acceptance/rejection cases call the same check_src entry point the
+// compiler drivers use. Every negative source is first lexed/parsed directly
+// to prove the rejection is a type-check failure, not a parse failure.
+
+#include "stdlib/array.ore"
+#include "stdlib/front.ore"
+
+static g_cc_failures: int = 0;
+
+fn half(x: float) -> float { return x / 2.0; }
+fn plus_int(x: float) -> float { return x + 1.5; }
+
+fn cc_expect(ok: bool, label: str) {
+    if (!ok) {
+        g_cc_failures = g_cc_failures + 1;
+        print("FAIL: ");
+        print(label);
+        print("\n");
+    }
+}
+
+fn cc_parses_cleanly(s: str) -> int {
+    var n = len(s) + 2;
+    var kinds = fresh_int_slice(n);
+    var starts = fresh_int_slice(n);
+    var ends = fresh_int_slice(n);
+    var nt = lex_all(s, kinds, starts, ends);
+    if (nt <= 0) { return 0; }
+    var p = Parser(s, kinds, starts, ends, nt, 0, 0, 0);
+    var prog = parse_program(p);
+    if (g_parse_nerr == 0) { return 1; }
+    return 0;
+}
+
+fn cc_expect_accept(s: str, label: str) {
+    var rc = check_src(s, 0);
+    if (rc != 0) {
+        g_cc_failures = g_cc_failures + 1;
+        print("FAIL: positive rejected: ");
+        print(label);
+        print("\n");
+    }
+}
+
+fn cc_expect_reject(s: str, label: str) {
+    if (cc_parses_cleanly(s) == 0) {
+        g_cc_failures = g_cc_failures + 1;
+        print("FAIL: negative source did not parse: ");
+        print(label);
+        print("\n");
+    }
+    var rc = check_src(s, 0);
+    if (rc == 0) {
+        g_cc_failures = g_cc_failures + 1;
+        print("FAIL: negative accepted: ");
+        print(label);
+        print("\n");
+    }
+}
+
+fn main() -> int {
+    // ---- runtime positives: implicit int -> float widening ----
+    cc_expect((5 + 2.5) == 7.5, "mixed-add-int-literal-left");
+    cc_expect((2.5 + 5) == 7.5, "mixed-add-int-literal-right");
+    cc_expect((10.0 / 4) == 2.5, "mixed-div-int-literal-right");
+    cc_expect((3 * 1.5) == 4.5, "mixed-mul-int-literal-left");
+    cc_expect((7 - 2.5) == 4.5, "mixed-sub-int-literal-left");
+    cc_expect((2.5 - 7) == -4.5, "mixed-sub-int-literal-right");
+    var i = 4;
+    var f = 2.5;
+    cc_expect((i + f) == 6.5, "mixed-add-int-var-left");
+    cc_expect((f + i) == 6.5, "mixed-add-int-var-right");
+    cc_expect((i * f) == 10.0, "mixed-mul-int-var-left");
+    cc_expect((f * i) == 10.0, "mixed-mul-int-var-right");
+    cc_expect((i - f) == 1.5, "mixed-sub-int-var-left");
+    cc_expect((f - i) == -1.5, "mixed-sub-int-var-right");
+    cc_expect((10 / 4.0) == 2.5, "mixed-div-int-var-left");
+    cc_expect((f / i) == 0.625, "mixed-div-int-var-right");
+    // mixed int/float comparisons
+    cc_expect(i > 2.5, "cmp-int-gt-float");
+    cc_expect(2.5 < i, "cmp-float-lt-int");
+    cc_expect(2 == 2.0, "cmp-int-eq-float");
+    cc_expect(2.0 == 2, "cmp-float-eq-int");
+    cc_expect(2.5 != 2, "cmp-float-ne-int");
+    cc_expect(f <= i, "cmp-float-le-int");
+    cc_expect(i >= f, "cmp-int-ge-float");
+    cc_expect(!(i < f), "cmp-int-lt-float-false");
+    // int arguments to float parameters
+    cc_expect(half(7) == 3.5, "call-int-literal-to-float-param");
+    cc_expect(half(i) == 2.0, "call-int-var-to-float-param");
+    cc_expect(plus_int(2) == 3.5, "call-int-literal-to-float-param-2");
+    // narrow integer widths are accepted toward float in comparisons/calls
+    var x32 = 1 as i32;
+    cc_expect(x32 < 2.5, "cmp-narrow-i32-lt-float");
+    cc_expect(2.5 > x32, "cmp-float-gt-narrow-i32");
+    cc_expect(half(x32) == 0.5, "call-narrow-i32-to-float-param");
+    // explicit conversions keep working
+    cc_expect(int(2.99) == 2, "cast-int-float-literal");
+    cc_expect(int(3.7) == 3, "cast-int-float-literal-2");
+    cc_expect(float(3) == 3.0, "cast-float-int-literal");
+    cc_expect(int(u8(300)) == 44, "cast-u8-truncate");
+    var w: u8 = 300 as u8;
+    cc_expect(int(w) == 44, "cast-as-u8-truncate");
+    cc_expect(int(7 as i32) == 7, "cast-as-i32-roundtrip");
+    var n = 3;
+    var nf = n as float;
+    cc_expect(nf == 3.0, "cast-as-float-int-var");
+    var t = 2.5;
+    var ti = int(t);
+    cc_expect(ti == 2, "cast-int-float-var");
+    cc_expect(int(char(65)) == 65, "cast-char-roundtrip");
+    // an annotated initializer is the explicit cast form: int(2.5) == 2
+    var from_float: int = 2.5;
+    cc_expect(from_float == 2, "annotated-init-explicit-cast");
+    print("runtime-positive: done\n");
+
+    // ---- front-end acceptance positives ----
+    cc_expect_accept("fn main() -> int { var x = 5 + 2.5; var i = 3; var y = i * 1.5; return 0; }", "mixed-arithmetic");
+    cc_expect_accept("fn main() -> int { var i = 3; if (i < 2.5) { return 1; } return 0; }", "mixed-comparison");
+    cc_expect_accept("fn h(x: float) -> float { return x; } fn main() -> int { var i = 2; var z = h(i); return 0; }", "int-arg-float-param");
+    cc_expect_accept("fn main() -> int { var x = 1 as i32; if (x < 2.5) { return 1; } if (2.5 > x) { return 2; } return 0; }", "narrow-i32-float-comparison");
+    cc_expect_accept("fn h(x: float) -> float { return x; } fn main() -> int { var x = 1 as i32; var y = h(x); return 0; }", "narrow-i32-to-float-call-arg");
+    cc_expect_accept("fn main() -> int { var a = int(2.5); var b = float(3); var c = u8(300); var d = 1 as i32; return a + int(b) + int(c) + int(d); }", "explicit-casts");
+
+    // ---- front-end rejection negatives (parse cleanly, then type-rejected) ----
+    cc_expect_reject("fn bad() -> int { return 2.5; }", "implicit-float-to-int-return");
+    cc_expect_reject("fn main() -> int { var x = 1; x = 2.5; return x; }", "implicit-float-to-int-assign");
+    cc_expect_reject("fn need(x: int) -> int { return x; } fn main() -> int { return need(2.5); }", "implicit-float-to-int-arg");
+    cc_expect_reject("fn main() -> int { var x = 1 as i32; print(x + 2.5); return 0; }", "narrow-i32-to-float-arith");
+    cc_expect_reject("fn main() -> int { var x = 1 as i32; print(2.5 + x); return 0; }", "narrow-i32-float-left-arith");
+    cc_expect_reject("fn main() -> int { var a = 1.5f32; var b = 2.5; print(a + b); return 0; }", "mixed-f32-f64-arith");
+
+    print("coerce-contract: ");
+    if (g_cc_failures == 0) {
+        print("PASS\n");
+    } else {
+        print("FAIL\n");
+    }
+    return g_cc_failures;
+}

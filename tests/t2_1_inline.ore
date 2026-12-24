@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_1_inline.ore — T2.1 inline/drop/CFG differential corpus.
+//
+// Small single-site call (splice-or-keep must both be correct), dead
+// function (drop must be silent), unreachable block (elimination must be
+// silent). Gate requires identical output under O0/T0/legacy.
+fn twice(x: int) -> int {
+    return x + x;
+}
+fn dead_fn(x: int) -> int {
+    return x * 7;
+}
+fn main() -> int {
+    print(twice(21));
+    var c = 1;
+    if (c == 2) {
+        print(100);
+    } else {
+        print(200);
+    }
+    var i = 0;
+    var s = 0;
+    while (i < 5) {
+        s = s + i;
+        i = i + 1;
+    }
+    print(s);
+    return 0;
+}

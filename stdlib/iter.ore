@@ -1,0 +1,317 @@
+// iter.ore — general iterator model as ordinary library (T1 R5 / M1).
+//
+// One coherent semantic model, not six ad-hoc loops: every traversal
+// is EXPLICIT CURSOR STATE plus per-step reborrows through the
+// existing borrow-checked accessors. This is the R4 cursor doctrine
+// generalized (cursor_read_u8(b: &ByteBuf, c: &mut Cursor) is the
+// shape all of this follows):
+//
+//   - Iterator state NEVER holds a borrow. Probe-proven language facts
+//     force this: interior addresses are inexpressible (& requires a
+//     static name), and borrow-typed nominal fields/payloads are now
+//     rejected loudly (R5-M1 rule: the loan tracker cannot see through
+//     nominal construction, so stored borrows would smuggle loans past
+//     escape checks). Cursors hold indices only (copyable ints):
+//     rehash and growth can never dangle them, escape is impossible by
+//     construction, and zero-allocation is structural.
+//   - Stepping is take-style plain-int functions (exact external
+//     count outside, take inside): take returns the element VALUE
+//     (ints) or traps loud on exhaustion (vec_get OOB shape). A take
+//     step performs zero heap allocation: no enum shell, no object,
+//     only field reads and one indexed load. This is the honest
+//     zero-allocation protocol the plan requires: per-step heap is
+//     literally zero, proven by exact census deltas. The one cursor
+//     shell per traversal is task-lifetime (T0 doctrine, same as R4
+//     read-Result shells) and is constructed in setup, outside every
+//     measured span. Result-returning next() steps are deliberately
+//     ABSENT: every generic-Result step costs one task-lifetime shell
+//     (census-proven +48 live per construction), which would make the
+//     zero-allocation claim theater.
+//   - Borrowed traversal: take(&mut cursor, &collection) reborrows per
+//     step. The owner is never consumed and stays valid throughout and
+//     after; element views obey the existing rules because every access
+//     IS an existing checked access. Scalar elements yield by value
+//     (Copy); owning values are reached by key plus explicit copy-out
+//     (strmap_get: traversal and materialization are honestly
+//     separated).
+//   - Mutable traversal: positional. The cursor exposes its position;
+//     writes go through checked setters (&mut per call, single live
+//     exclusive borrow, existing conflict rules apply). Each write
+//     addresses the real element; changes persist; read-back proves it.
+//     Structural mutation during an active traversal is fenced by
+//     contract (stated in map.ore): indices are re-validated per step,
+//     so in-place element writes are safe, while the visit set under
+//     concurrent structural mutation (insert/remove/rehash) is
+//     unspecified. No interior pointer is ever held, so the fence can
+//     never be a soundness hole, only a visit-order question.
+//   - Consuming traversal: owning drains (VecDrain holds Vec<int> by
+//     value, StrMapDrain holds IntStrMap by value: the R4-nested-proven
+//     envelope). Construction moves the source (caller marked moved;
+//     reuse rejected statically). Scalar elements take out by value
+//     (plain int, zero-alloc); owning values yield through the
+//     dedicated SDOk(k, v) multi-payload variant and whole-move exactly
+//     once (partial moves out of arm-bound payloads do not suppress
+//     the residual drop: known lowering boundary, loud double-free,
+//     whole-move design used throughout). Unconsumed remainders die
+//     exactly once through the automatic structural walk (field
+//     witnesses free the buffers); early drop is census-pinned.
+//   - Range traversal: Range{lo,cur,hi,done} over the existing C-style
+//     for/while surface (there is no other range surface: no for-in,
+//     no Range type existed). Empty/single/normal/boundary pinned;
+//     termination is structural (cur == hi yields then stops: hi + 1
+//     is never computed, so INT64_MAX bounds terminate). Integer
+//     overflow semantics unchanged (wrapping lanes, never relied on
+//     here).
+//   - Error-aware traversal: fallible steps inline as operators plus
+//     early Err returns at loop-body level (the R4 cursor style), or
+//     compose through ? in borrow-free chains (pinned). Reborrow
+//     -expression calls and generic-enum construction do not resolve
+//     in one function, and borrow-taking calls poison ? in the same
+//     function (known boundaries with minimal repros: inference fails,
+//     loudly). Success, mid-stream Err with exact codes, owned
+//     -transfer and remainder cleanup are all proven around them. No
+//     new error machinery.
+//
+// Take-on-empty traps loud (null-store idiom, vec_get shape): callers
+// drive takes with an exact external count (len / remaining / done),
+// so exhaustion is a logic error, never a silent skip. Err(7) stays
+// the map-absent code (map.ore).
+
+#include "map.ore"
+
+// ---- scalar Vec<int> borrowed traversal ----
+
+struct VecIter {
+    idx: int
+}
+
+fn vec_iter() -> VecIter {
+    return VecIter(0);
+}
+
+fn vec_iter_pos(it: &VecIter) -> int {
+    return it.idx;
+}
+
+// Take: plain-int step (bounds trap loud, vec_get shape). Zero heap:
+// field reads plus one indexed load, no enum shell, no object.
+fn vec_iter_take(it: &mut VecIter, v: &Vec<int>) -> int {
+    if (it.idx < 0 || it.idx >= v.len) {
+        var z: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var out = checked_read(v.buf, v.len, it.idx);
+    it.idx = it.idx + 1;
+    return out;
+}
+
+// ---- ByteBuf borrowed traversal (u8 lane) ----
+
+struct BufIter {
+    idx: int
+}
+
+fn buf_iter() -> BufIter {
+    return BufIter(0);
+}
+
+fn buf_iter_pos(it: &BufIter) -> int {
+    return it.idx;
+}
+
+fn buf_iter_take(it: &mut BufIter, b: &ByteBuf) -> int {
+    if (it.idx < 0 || it.idx >= b.len) {
+        var z: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var w = bytebuf_word_read(b.buf, b.len, it.idx >> 3);
+    var by = (w >> ((it.idx & 7) << 3)) & 255;
+    it.idx = it.idx + 1;
+    return by;
+}
+
+// ---- mutable traversal: checked positional write ----
+//
+// vec_set_int is M1-owned (added here, not in the closed R3 file):
+// bounds trap loud (vec_get shape), scalar overwrite needs no
+// drop (member-free int lanes). Mutable traversal = iterate
+// positions, write through &mut per step, read back to prove.
+fn vec_set_int(v: &mut Vec<int>, i: int, x: int) -> int {
+    if (i < 0 || i >= v.len) {
+        var z: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    checked_write(v.buf, v.cap, i, x);
+    return 0;
+}
+
+// ---- map borrowed traversal: positional live-key scan ----
+
+struct MapIter {
+    idx: int
+}
+
+fn map_iter() -> MapIter {
+    return MapIter(0);
+}
+
+// Live-key takes: scan forward for the next live slot, advance past
+// it, yield the key. Tombstones skipped; exhaustion traps loud
+// (callers drive takes with intmap_len/strmap_len counts).
+fn intmap_iter_take(it: &mut MapIter, m: &IntMap) -> int {
+    while (it.idx >= 0 && it.idx < m.cap) {
+        var i = it.idx;
+        it.idx = it.idx + 1;
+        if (checked_read(m.states, m.cap, i) == 1) {
+            return checked_read(m.keys, m.cap, i);
+        }
+    }
+    var z: ptr = null;
+    checked_write(null, 0, 0, 0);
+    return 0 - 1;
+}
+
+fn strmap_iter_take(it: &mut MapIter, m: &IntStrMap) -> int {
+    while (it.idx >= 0 && it.idx < m.cap) {
+        var i = it.idx;
+        it.idx = it.idx + 1;
+        if (checked_read(m.states, m.cap, i) == 1) {
+            return checked_read(m.keys, m.cap, i);
+        }
+    }
+    var z: ptr = null;
+    checked_write(null, 0, 0, 0);
+    return 0 - 1;
+}
+
+// ---- consuming traversal: owning drains ----
+
+struct VecDrain {
+    v: Vec<int>,
+    idx: int
+}
+
+// Construction moves the source by value (caller marked moved: reuse
+// is rejected statically). The Vec field's witness frees the buffer
+// at final drop; yielded scalars are copies, so nothing is skipped.
+fn vec_drain(v: Vec<int>) -> VecDrain {
+    return VecDrain(v, 0);
+}
+
+// Scalar consuming take: plain int, zero heap, traps on empty
+// (callers drive takes with drain_remaining counts).
+fn vec_drain_take(d: &mut VecDrain) -> int {
+    if (d.idx < 0 || d.idx >= d.v.len) {
+        var z: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var out = checked_read(d.v.buf, d.v.len, d.idx);
+    d.idx = d.idx + 1;
+    return out;
+}
+
+fn drain_remaining(d: &VecDrain) -> int {
+    return d.v.len - d.idx;
+}
+
+struct StrMapDrain {
+    m: IntStrMap,
+    idx: int
+}
+
+// Multi-payload yield: key plus the value String travel TOGETHER in
+// one variant, so consumers whole-move the value (string_destroy(s))
+// and never partially move out of an arm-bound payload (partial moves
+// out of arm bindings do not suppress the residual drop: known
+// lowering boundary, loud double-free, repro in findings).
+enum StrDrainRes {
+    SDOk(k: int, v: String),
+    SDEnd
+}
+
+fn strmap_drain(m: IntStrMap) -> StrMapDrain {
+    return StrMapDrain(m, 0);
+}
+
+// Consuming step over owning values: the value is copied out (same
+// honest lane as strmap_get) and the slot is tombstoned with dlive
+// decremented, so the table drop reclaims the orphaned span exactly
+// once. Single owner at all times; early drop frees the remainder.
+fn strdrain_next(d: &mut StrMapDrain) -> StrDrainRes {
+    while (d.idx >= 0 && d.idx < d.m.cap) {
+        var i = d.idx;
+        d.idx = d.idx + 1;
+        if (checked_read(d.m.states, d.m.cap, i) == 1) {
+            var k = checked_read(d.m.keys, d.m.cap, i);
+            var l = checked_read(d.m.vlens, d.m.cap, i);
+            var src = checked_read(d.m.offs, d.m.cap, i);
+            var out = string_new();
+            if (string_grow_for(&mut out, l) != 0) {
+                string_destroy(out);
+                return SDEnd;
+            }
+            var j = 0;
+            var bad = 0;
+            while (j < l) {
+                var rw = checked_read(d.m.data, (d.m.dcap + 7) / 8, (src + j) >> 3);
+                var by = (rw >> (((src + j) & 7) << 3)) & 255;
+                if (string_push_byte_unchecked(&mut out, by) != 0) {
+                    bad = 1;
+                    break;
+                }
+                j = j + 1;
+            }
+            if (bad != 0) {
+                string_destroy(out);
+                return SDEnd;
+            }
+            checked_write(d.m.states, d.m.cap, i, 2);
+            checked_write(d.m.keys, d.m.cap, i, 0);
+            checked_write(d.m.offs, d.m.cap, i, 0);
+            checked_write(d.m.vlens, d.m.cap, i, 0);
+            d.m.len = d.m.len - 1;
+            d.m.tomb = d.m.tomb + 1;
+            d.m.dlive = d.m.dlive - l;
+            return SDOk(k, out);
+        }
+    }
+    return SDEnd;
+}
+
+// ---- range traversal over the existing for/while surface ----
+
+struct Range {
+    lo: int,
+    cur: int,
+    hi: int,
+    done: int
+}
+
+fn range_new(lo: int, hi: int) -> Range {
+    if (lo > hi) {
+        return Range(lo, lo, hi, 1);
+    }
+    return Range(lo, lo, hi, 0);
+}
+
+fn range_done(r: &Range) -> int {
+    return r.done;
+}
+
+// Plain-int range take: traps on empty (callers drive takes with
+// range_done counts or exact spans).
+fn range_take(r: &mut Range) -> int {
+    if (r.done == 1) {
+        var z: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var out = r.cur;
+    if (r.cur == r.hi) {
+        // Boundary terminates WITHOUT computing hi + 1 (INT64_MAX
+        // bounds terminate structurally).
+        r.done = 1;
+    } else {
+        r.cur = r.cur + 1;
+    }
+    return out;
+}

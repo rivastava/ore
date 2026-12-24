@@ -1,0 +1,121 @@
+// textio.ore — the text boundary over the byte file API (T2 I3/BLK-T2-01).
+//
+// File DATA is bytes (stdlib/vfs.ore operates on explicit byte ranges).
+// Text is bytes that the text layer validates and terminates exactly once,
+// here: this file is the only place a file's bytes become a `str`, and the
+// only consumers are text owners (compiler sources, machine conf, image
+// plan/syms, ramdisk text packers).
+//
+// The load-bearing check is NUL-freedom. `len` is strlen and `cat`/`slice`
+// stop at (or trap past) the first NUL, so a file whose bytes contain an
+// embedded NUL would be read back TRUNCATED if it crossed this boundary as
+// text. Non-text content is rejected loudly (Err(NotText) / a tool-diagnostic
+// exit) — never silently truncated. Character-level rules (UTF-8 validity,
+// escapes, the language grammar) stay with the parser that owns them.
+//
+// This file deliberately does not include vec.ore: it needs one raw byte
+// range, not the general byte container, and keeping it lean keeps the
+// compiler's struct-id space clear. The buffer is a process-lifetime
+// allocation owned by its text consumer (the same ownership the retired
+// whole-file helper had).
+
+#include "vfs.ore"
+
+// Mechanical leaf (definitions in tools/vfs_host.s hosted, and
+// stdlib/arch_aarch64.s for the ORE machine): wrap a validated byte buffer
+// as a NUL-terminated str.
+extern fn arch_str_term(p: int, n: int) -> str;
+
+// Validate buf[0..n) as NUL-free text.
+fn text_is_text(buf: Slice<u8>, n: int) -> int {
+    if (n < 0) { return 0; }
+    if (n > slice_len(buf)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if ((buf[i] as int) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Whole-file text read: open -> size -> byte range -> NUL-free check ->
+// terminate. Missing/denied files and non-text files are Err; empty files
+// load as empty text. A file whose size changes between measurement and
+// read reports Err(Eof), never silent truncation.
+fn vfs_read_text(path: str, cap: Cap) -> Result<str, FileError> {
+    var ro = vfs_open(path, cap);
+    match (ro) {
+        Ok(h) => { return vfs_read_text_h(h); }
+        Err(e) => { return Err(e); }
+    }
+    return Err(Io);
+}
+fn vfs_read_text_h(h: Handle) -> Result<str, FileError> {
+    var szr = vfs_file_size(&h);
+    match (szr) {
+        Ok(sz) => { return vfs_read_text_sz(h, sz); }
+        Err(e) => {
+            var c1 = vfs_close(h);
+            return text_err(e);
+        }
+    }
+    return text_err(Io);
+}
+fn vfs_read_text_sz(h: Handle, sz: int) -> Result<str, FileError> {
+    // The range carries sz + 1 bytes so the terminator has a byte of its
+    // own. OOM is fatal inside the raw allocation (the retired
+    // vfs_buf_alloc contract), so no failure path exists here.
+    var base = new Arr((sz + 8) / 8);
+    var bv = slice_from_ptr(ptr<u8>(base), sz + 1);
+    var rr = vfs_read_exact(&h, bv, sz);
+    match (rr) {
+        Ok(k) => { return vfs_read_text_ok(h, base, bv, sz); }
+        Err(e2) => {
+            var c2 = vfs_close(h);
+            return text_err(e2);
+        }
+    }
+    return text_err(Io);
+}
+fn vfs_read_text_ok(h: Handle, base: ptr, bv: Slice<u8>, sz: int) -> Result<str, FileError> {
+    if (text_is_text(bv, sz) == 0) {
+        var c0 = vfs_close(h);
+        return Err(NotText);
+    }
+    bv[sz] = 0 as u8;
+    var c = vfs_close(h);
+    match (c) {
+        Ok(x) => { return Ok(text_term(base as int, sz)); }
+        Err(e) => { return Err(e); }
+    }
+    return Err(Io);
+}
+// Fatal variant for tools: a missing, denied, or non-text input ends the
+// tool with a message (never ""), while empty files correctly load empty.
+fn vfs_read_text_or_die(path: str, cap: Cap, what: str) -> str {
+    var r = vfs_read_text(path, cap);
+    match (r) {
+        Ok(s) => { return s; }
+        Err(e) => { return text_fail(what); }
+    }
+    return "";
+}
+// Outlined so match arms stay single-return: an arm holding a call
+// statement before its return miscompiles (pre-existing lowering
+// restriction, met here; straight-line bodies are unaffected).
+fn text_fail(what: str) -> str {
+    write_bytes(cat(what, ": cannot read input\n"), len(what) + 21);
+    exit(1);
+    return "";
+}
+// Shape-safe Result constructor: constructing a generic enum variant after
+// an explicit `&owned` call is a documented frontend boundary, so it lives
+// in a function with no borrow-expression calls.
+fn text_err(e: FileError) -> Result<str, FileError> {
+    return Err(e);
+}
+// Wrap a validated, NUL-free byte buffer as a str (the mechanical step;
+// callers must have validated first).
+fn text_term(p: int, n: int) -> str {
+    return arch_str_term(p, n);
+}

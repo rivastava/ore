@@ -1,12 +1,16 @@
-// filetest.ore — the ORE program reads ITS OWN SOURCE FILE from
-// the kernel ramdisk via ore_read_file (which lowers to _open/_lseek/_read/
-// _close svc syscalls), then prints the file's byte length. The kernel serves
-// the ramdisk from its own image; the file bytes land in the EL0 task's heap.
-// Expected: prints a number (the ramdisk's filetest.ore length).
-extern fn ore_read_file(path: str) -> str;
+// filetest.ore — the ORE program reads ITS OWN SOURCE FILE through the
+// canonical text boundary (vfs_read_text names storage authority
+// explicitly; missing files are Err, never ""), then prints the byte
+// length of the validated text (file size for a text source).
+// Hosted it reads from the host fs; freestanding from the kernel ramdisk
+// (the boot packs the program itself). Expected: prints the byte length.
+#include "stdlib/textio.ore"
 
 fn main() -> int {
-    var src = ore_read_file("tests/filetest.ore");
-    print(len(src));
+    var r = vfs_read_text("tests/filetest.ore", cap_root(2));
+    match (r) {
+        Ok(src) => { print(len(src)); }
+        Err(e) => { print(9001); }
+    }
     return 0;
 }

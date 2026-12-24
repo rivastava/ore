@@ -1,0 +1,5 @@
+// M11.1 rejection: a static initializer must be a compile-time constant
+// (deterministic .quad layout; no runtime computation in data). A function
+// call is not a constant, so this must fail the build.
+static x : int = main();
+fn main() -> int { return 0; }

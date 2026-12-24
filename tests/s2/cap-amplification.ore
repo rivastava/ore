@@ -1,0 +1,12 @@
+// cap-amplification: child rights > parent (amplification)
+fn main() -> int {
+    let parent: Cap = cap_create(1, 0x1000, 0x2000);
+    let child: Cap = cap_derive(parent, 3, 0x1000, 0x1800);
+    unsafe(child) {
+        let v = volatile_load(child, 0x1000);
+        print(v);
+    }
+    destroy(child);
+    destroy(parent);
+    return 0;
+}

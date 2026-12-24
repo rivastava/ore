@@ -1,0 +1,9 @@
+module main;
+import "modules/collision-a.ore" as first;
+import "modules/collision-ab.ore" as second;
+
+fn main() -> int {
+    print(first::b__f());
+    print(second::f());
+    return 0;
+}

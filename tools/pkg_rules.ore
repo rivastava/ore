@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "dev_lex.ore"
+// Mechanical transport supplies raw file names/bytes in a length-framed
+// snapshot. ORE owns record exclusion, sorting, digest inputs and acceptance.
+struct PgField { a:int, b:int, after:int, ok:int, }
+struct PgTable { size:int, used:int, roots:int, tag:ptr, root:ptr, a:ptr, b:ptr, d:ptr, e:ptr, order:ptr, }
+fn pg_field(s:str,i:int,n:int)->PgField {
+    var p=i;var v=0;if(p>=n){return PgField(0,0,0,0);}
+    if(dev_digit(code(s,p))==0){return PgField(0,0,0,0);}
+    while(p<n){var c=code(s,p);if(dev_digit(c)==0){break;}
+        var d=c-48;if(v>n/10){return PgField(0,0,0,0);}v=v*10+d;
+        if(v>n){return PgField(0,0,0,0);}p=p+1;}
+    if(p>=n){return PgField(0,0,0,0);}if(code(s,p)!=58){return PgField(0,0,0,0);}
+    p=p+1;if(v>n-p){return PgField(0,0,0,0);}return PgField(p,p+v,p+v,1);
+}
+fn pg_span_eq(s:str,a:int,b:int,t:str,c:int,d:int)->int {
+    if(b-a!=d-c){return 0;}var i=0;while(a+i<b){if(code(s,a+i)!=code(t,c+i)){return 0;}i=i+1;}return 1;
+}
+fn pg_prefix(s:str,a:int,b:int,t:str)->int {
+    if(b-a<len(t)){return 0;}return pg_span_eq(s,a,a+len(t),t,0,len(t));
+}
+fn pg_cmp(s:str,a:int,b:int,t:str,c:int,d:int)->int {
+    var i=a;var j=c;while(i<b && j<d){var u=code(s,i);var v=code(t,j);if(u<v){return -1;}if(u>v){return 1;}i=i+1;j=j+1;}
+    if(i<b){return 1;}if(j<d){return -1;}return 0;
+}
+fn pg_name_ok(s:str,a:int,b:int)->int {
+    var p=a;if(a>=b){return 0;}
+    while(p<b){var q=p;while(q<b){if(code(s,q)==47){break;}q=q+1;}
+        if(q==p || pg_span_eq(s,p,q,".",0,1)==1 || pg_span_eq(s,p,q,"..",0,2)==1){return 0;}
+        if(q==b){return 1;}p=q+1;}
+    return 0;
+}
+fn pg_nibble(c:int)->int {if(c>=48 && c<=57){return c-48;}if(c>=97 && c<=102){return c-87;}return -1;}
+fn pg_hex_ok(s:str,a:int,b:int)->int {
+    if((b-a)%2!=0){return 0;}var i=a;while(i<b){if(pg_nibble(code(s,i))<0){return 0;}i=i+1;}return 1;
+}
+fn pg_count(s:str)->int {
+    var n=len(s);if(pg_prefix(s,0,n,"OREPKG1\n")==0){return -1;}var p=8;var count=0;var roots=0;
+    while(p<n){var k=code(s,p);var f=pg_field(s,p+1,n);if(f.ok==0){return -1;}var g=pg_field(s,f.after,n);
+        if(g.ok==0){return -1;}if(g.after>=n){return -1;}if(code(s,g.after)!=10){return -1;}p=g.after+1;
+        if(k==90){if(f.a!=f.b || g.a!=g.b || p!=n || roots==0){return -1;}return count;}
+        if(k==82){if(f.a==f.b || g.a!=g.b){return -1;}roots=roots+1;}
+        else {
+            if(roots==0 || pg_name_ok(s,f.a,f.b)==0){return -1;}
+            if(k!=84 && k!=66){return -1;}
+            if(k==66){if(pg_hex_ok(s,g.a,g.b)==0){return -1;}}
+        }
+        count=count+1;
+    }return -1;
+}
+fn pg_new(n:int)->PgTable {return PgTable(n,0,0,new Arr(n),new Arr(n),new Arr(n),new Arr(n),new Arr(n),new Arr(n),new Arr(n));}
+fn pg_load(tab:PgTable,s:str) {
+    var n=len(s);var p=8;var row=0;var root=-1;
+    while(row<tab.size){var k=code(s,p);var f=pg_field(s,p+1,n);var g=pg_field(s,f.after,n);p=g.after+1;
+        if(k==82){root=row;tab.roots=tab.roots+1;}
+        checked_write(tab.tag,tab.size,row,k);checked_write(tab.root,tab.size,row,root);
+        checked_write(tab.a,tab.size,row,f.a);checked_write(tab.b,tab.size,row,f.b);
+        checked_write(tab.d,tab.size,row,g.a);checked_write(tab.e,tab.size,row,g.b);
+        checked_write(tab.order,tab.size,row,row);row=row+1;
+    }tab.used=row;
+}
+fn pg_ord(tab:PgTable,s:str,x:int,y:int)->int {
+    var n=tab.size;var rx=checked_read(tab.root,n,x);var ry=checked_read(tab.root,n,y);
+    if(rx<ry){return -1;}if(rx>ry){return 1;}
+    if(x==rx){if(y==ry){return 0;}return -1;}if(y==ry){return 1;}
+    return pg_cmp(s,checked_read(tab.a,n,x),checked_read(tab.b,n,x),s,checked_read(tab.a,n,y),checked_read(tab.b,n,y));
+}
+fn pg_sort(tab:PgTable,s:str)->int {
+    var n=tab.size;var width=1;var tmp=new Arr(n);
+    while(width<n){var l=0;
+        while(l<n){var m=l+width;if(m>n){m=n;}var end=m+width;if(end>n){end=n;}
+            var i=l;var j=m;var p=l;
+            while(p<end){var use=0;if(i<m){if(j>=end){use=1;}else {
+                if(pg_ord(tab,s,checked_read(tab.order,n,i),checked_read(tab.order,n,j))<=0){use=1;}}}
+                if(use==1){checked_write(tmp,n,p,checked_read(tab.order,n,i));i=i+1;}else {checked_write(tmp,n,p,checked_read(tab.order,n,j));j=j+1;}p=p+1;
+            }l=end;
+        }
+        var old=tab.order;tab.order=tmp;tmp=old;width=width*2;
+    }
+    var k=1;while(k<n){if(pg_ord(tab,s,checked_read(tab.order,n,k-1),checked_read(tab.order,n,k))==0){return 0;}k=k+1;}return 1;
+}
+fn pg_base_marker(s:str,a:int,b:int)->int {var i=b;while(i>a){if(code(s,i-1)==47){break;}i=i-1;}return pg_span_eq(s,i,b,".orepkg_id",0,10);}
+fn pg_data_len(tab:PgTable,row:int)->int {var n=tab.size;var v=checked_read(tab.e,n,row)-checked_read(tab.d,n,row);if(checked_read(tab.tag,n,row)==66){return v/2;}return v;}
+fn pg_byte(tab:PgTable,s:str,row:int,i:int)->int {var n=tab.size;var p=checked_read(tab.d,n,row);
+    if(checked_read(tab.tag,n,row)==66){return pg_nibble(code(s,p+2*i))*16+pg_nibble(code(s,p+2*i+1));}return code(s,p+i);}
+fn pg_id(tab:PgTable,s:str)->str {
+    var n=tab.size;var i=0;var room=0;
+    while(i<n){var r=checked_read(tab.order,n,i);i=i+1;if(checked_read(tab.tag,n,r)==82){continue;}
+        var a=checked_read(tab.a,n,r);var b=checked_read(tab.b,n,r);if(pg_base_marker(s,a,b)==1){continue;}room=room+b-a+66;}
+    var all=new Arr(room+1);var out=0;i=0;
+    while(i<n){var r=checked_read(tab.order,n,i);i=i+1;if(checked_read(tab.tag,n,r)==82){continue;}
+        var a=checked_read(tab.a,n,r);var b=checked_read(tab.b,n,r);if(pg_base_marker(s,a,b)==1){continue;}
+        var size=pg_data_len(tab,r);var bytes=new Arr(size+1);var j=0;
+        while(j<size){checked_write(bytes,size+1,j,pg_byte(tab,s,r,j));j=j+1;}
+        var dig=sha256_of_arr(bytes,size);
+        j=a;while(j<b){checked_write(all,room+1,out,code(s,j));out=out+1;j=j+1;}
+        checked_write(all,room+1,out,0);out=out+1;j=0;while(j<64){checked_write(all,room+1,out,code(dig,j));out=out+1;j=j+1;}
+        checked_write(all,room+1,out,0);out=out+1;
+    }
+    return sha256_of_arr(all,out);
+}
+fn pg_count_members(tab:PgTable,s:str)->int {var i=0;var count=0;var n=tab.size;while(i<n){if(checked_read(tab.tag,n,i)!=82){
+    if(pg_base_marker(s,checked_read(tab.a,n,i),checked_read(tab.b,n,i))==0){count=count+1;}}i=i+1;}return count;}
+fn pg_marker(tab:PgTable,s:str)->int {
+    var i=0;var n=tab.size;while(i<n){if(checked_read(tab.tag,n,i)!=82){if(pg_span_eq(s,checked_read(tab.a,n,i),checked_read(tab.b,n,i),".orepkg_id",0,10)==1){return i;}}i=i+1;}return -1;
+}

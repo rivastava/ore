@@ -1,0 +1,29 @@
+// Valid: heap-owning generic move-only value moved and broken out of a loop
+// (destruction balance is owned by c1 under the kernel; this is the hosted
+// compile+run witness).
+#include "../../stdlib/vec.ore"
+fn eat(x: Vec<int>) -> int { return x.len; }
+fn mk() -> Vec<int> { var v = vec_new_int(); var p = vec_push_int(&mut v, 7); return v; }
+fn main() -> int {
+    var done = 0;
+    var total = 0;
+    while (done == 0) {
+        var v = mk();
+        var e = eat(v);
+        total = total + e;
+        done = 1;
+        break;
+    }
+    var a = mk();
+    var n = 0;
+    while (n < 3) {
+        var b = eat(a);
+        total = total + b;
+        a = mk();
+        n = n + 1;
+    }
+    var e3 = eat(a);
+    if (total + e3 != 5) { print("FAIL v11"); return 1; }
+    print("T3-ENTRY-V11-OK");
+    return 0;
+}

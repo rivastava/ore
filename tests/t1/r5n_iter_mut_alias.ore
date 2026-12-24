@@ -1,0 +1,13 @@
+// r5n_iter_mut_alias.ore -- two overlapping exclusive borrows reject.
+// Mutable iteration holds at most one live &mut per step; a second
+// live exclusive borrow over the same root is illegal (I4 negative).
+#include "../../stdlib/iter.ore"
+
+fn main() -> int {
+    var vv = vec_new_int();
+    vec_push_int(&mut vv, 1);
+    let r1 = &mut vv;
+    let r2 = &mut vv;
+    let a = *r1;
+    return 0;
+}

@@ -1,0 +1,50 @@
+fn add3(a: int, b: int, c: int) -> int {
+    return a + b + c;
+}
+
+fn nine(a: int, b: int, c: int, d: int, e: int, f: int, g2: int, h: int, i: int) -> int {
+    return a + b + c + d + e + f + g2 + h + i;
+}
+
+fn fib(n: int) -> int {
+    if (n <= 1) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn log_val(x: int) {
+    print(x);
+}
+
+fn combine(x: int) -> int {
+    return add3(x, x * 2, x * 3);
+}
+
+fn identity(x: int) -> int {
+    return x;
+}
+
+fn chooser(n: int) -> int {
+    if (n > 10) { return 100; }
+    if (n > 0) { return 50; }
+    return -50;
+}
+
+fn main() -> int {
+    print(add3(1, 2, 3));
+    print(nine(1, 2, 3, 4, 5, 6, 7, 8, 9));
+    print(combine(5));
+    print(fib(10));
+    print(fib(0));
+    print(fib(1));
+    print(identity(42));
+    print(chooser(20));
+    print(chooser(5));
+    print(chooser(-3));
+    // void call
+    log_val(7);
+    log_val(8);
+    // nested calls
+    print(add3(combine(1), combine(2), combine(3)));
+    print(nine(1,1,1,1,1,1,1,1,1));
+    return 0;
+}

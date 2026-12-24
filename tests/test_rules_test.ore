@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Check sanitizer verdicts without running untrusted or unchecked programs.
+#include "tools/test_rules.ore"
+fn main()->int {
+    if(tr_san("clean","0","30\n","30\n")!=0 || tr_san("clean","0","20\n","30\n")==0){return 1;}
+    if(tr_san("checked-trap","134","index out of range\n","")!=0){return 2;}
+    if(tr_san("checked-trap","1","index out of range\n","")==0 || tr_san("checked-trap","134","","")==0){return 3;}
+    if(tr_san("checked-trap","0","slice out of range\n","")==0 || tr_san("invalid","0","","")!=2){return 4;}
+    return 0;
+}

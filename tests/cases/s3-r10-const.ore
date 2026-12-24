@@ -1,0 +1,14 @@
+const WIDTH: int = 2 + 3 * 4;
+const ENABLED: bool = WIDTH > 10 && true;
+
+struct Buffer {
+    data: [WIDTH]int,
+}
+
+fn main() -> int {
+    print(WIDTH);
+    print(ENABLED);
+    print(sizeof("Buffer"));
+    print(strideof("Buffer"));
+    return 0;
+}

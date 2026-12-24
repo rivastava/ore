@@ -1,0 +1,7 @@
+fn main() -> int {
+  region arena {
+    let p = arena.alloc<int>(42);
+    print(p);
+  }
+  return 0;
+}

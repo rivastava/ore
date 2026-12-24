@@ -1,0 +1,11 @@
+// f3_u7_cap_revoked_neg.ore — U7 probe B (authority-revoked anchor).
+// UNRESOLVED as a U7 pair (probe A keeps the lexical question open), but
+// this half is stable under BOTH rulings: a destroyed capability cannot
+// be used afterwards; revocation is enforced by the move lattice.
+// Expected: RC=1 `unsafe with moved cap`.
+fn main() -> int {
+    var c = cap_create(1, 0x1000, 0x2000);
+    destroy(c);
+    unsafe(c) { print(8); }
+    return 0;
+}

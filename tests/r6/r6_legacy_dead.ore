@@ -1,0 +1,17 @@
+// r6_legacy_dead — SVC 5-8 stay dead on the production path: direct
+// legacy calls (test-only declarations, mirroring the M13 extern pattern)
+// must all fail closed. The D ablation (re-delegating dispatch) flips
+// these RED.
+extern fn arch_svc_open(path: str) -> int;
+extern fn arch_svc_read(fd: int, buf: str, n: int) -> int;
+extern fn arch_svc_lseek(fd: int, off: int, whence: int) -> int;
+extern fn arch_svc_close(fd: int) -> int;
+fn main() -> int {
+    print(arch_svc_open("tests/r6/r6_legacy_dead.ore"));
+    var buf = cat("                ", "");
+    print(arch_svc_read(0, buf, 4));
+    print(arch_svc_lseek(0, 0, 0));
+    print(arch_svc_close(0));
+    print(777);
+    return 0;
+}

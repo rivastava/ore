@@ -1,0 +1,10 @@
+fn main() -> int {
+    var sum = 0;
+    let add = fn(n: int) -> int captures[&mut sum] {
+        sum = sum + n;
+        return sum;
+    };
+    print(add(2));
+    print(add(3));
+    return 0;
+}

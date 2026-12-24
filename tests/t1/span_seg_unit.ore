@@ -1,0 +1,60 @@
+// T1 span-segment arithmetic unit test. Copies of the PURE segment math
+// from stdlib/span.ore (file-table TextChunk parts excluded: they need
+// front.ore; exercised through the real seed at closure). If these copies
+// ever diverge from span.ore, the snapshot goldens catch it.
+#include "../../stdlib/array.ore"
+static t_n: int = 0;
+static t_lines: ptr = null;
+static t_files: ptr = null;
+static t_flines: ptr = null;
+fn t_seg_add(start_line: int, fid: int, file_line: int) {
+    if (t_n >= 64) { return; }
+    checked_write(t_lines, 64, t_n, start_line);
+    checked_write(t_files, 64, t_n, fid);
+    checked_write(t_flines, 64, t_n, file_line);
+    t_n = t_n + 1;
+}
+fn t_fid(line: int) -> int {
+    var best = 0;
+    var i = 0;
+    while (i < t_n) {
+        if (checked_read(t_lines, 64, i) <= line) { best = checked_read(t_files, 64, i); }
+        i = i + 1;
+    }
+    return best;
+}
+fn t_fline(line: int) -> int {
+    var bestf = 1;
+    var bests = 1;
+    var i = 0;
+    while (i < t_n) {
+        if (checked_read(t_lines, 64, i) <= line) { bestf = checked_read(t_flines, 64, i); bests = checked_read(t_lines, 64, i); }
+        i = i + 1;
+    }
+    return bestf + (line - bests);
+}
+fn main() -> int {
+    t_lines = new Arr(64);
+    t_files = new Arr(64);
+    t_flines = new Arr(64);
+    // span_multi.ore scenario: root lines 1..9, line 1 splices 3-line chunk
+    // (expanded 1-3 inc, 4 empty join, 5+ root-from-line-2).
+    t_seg_add(1, 1, 1);
+    t_seg_add(1, 2, 1);
+    t_seg_add(5, 1, 2);
+    var fails = 0;
+    // expanded -> (fid, fline): 1->(2,1) 2->(2,2) 3->(2,3) 4->(2,4) 5->(1,2) 8->(1,5)
+    if (t_fid(1) != 2) { print(101); fails = 1; }
+    if (t_fline(1) != 1) { print(102); fails = 1; }
+    if (t_fid(3) != 2) { print(103); fails = 1; }
+    if (t_fline(3) != 3) { print(104); fails = 1; }
+    if (t_fid(4) != 2) { print(105); fails = 1; }
+    if (t_fline(4) != 4) { print(106); fails = 1; }
+    if (t_fid(5) != 1) { print(107); fails = 1; }
+    if (t_fline(5) != 2) { print(108); fails = 1; }
+    if (t_fid(8) != 1) { print(109); fails = 1; }
+    if (t_fline(8) != 5) { print(110); fails = 1; }
+    if (t_fline(6) != 3) { print(111); fails = 1; }
+    if (fails == 0) { print(0); }
+    return fails;
+}

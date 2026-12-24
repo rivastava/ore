@@ -4,50 +4,161 @@
 // over a source file and reports OK or ERROR.
 //   usage: orec <file.ore>
 
+#include "array.ore"
 #include "front.ore"
+#include "module.ore"
 
 extern fn ore_argc() -> int;
 extern fn ore_arg(i: int) -> str;
-extern fn ore_read_file(path: str) -> str;
+// vfs.ore arrives via module.ore (single inclusion per binary).
 
 // Expand #include "path" lines by splicing the included file's text.
-// Recurses; returns the fully expanded source (no include lines remain).
-fn expand_includes(src: str, depth: int) -> str {
-    var out = "";
+// The no-include path returns the original string directly; the old
+// line-at-a-time cat loop copied the accumulated source for every line.
+fn include_prefix_at(src: str, s: int, e: int) -> int {
+    if (s + 9 > e) { return 0; }
+    var needle = "#include ";
     var i = 0;
+    while (i < 9) {
+        if (code(src, s + i) != code(needle, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn has_include_line(src: str) -> int {
     var n = len(src);
     var line_start = 0;
     while (line_start < n) {
         var line_end = line_start;
         while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
-        // check for "#include \"" at line_start
+        if (include_prefix_at(src, line_start, line_end) == 1) { return 1; }
+        line_start = line_end + 1;
+    }
+    return 0;
+}
+// F1-O3: idempotent textual inclusion (mirrors obec-ir.ore). Diamond
+// includes splice each resolved file once per compilation; re-inclusion
+// splices nothing. Failed resolutions keep legacy behavior.
+static g_inc_head: ptr<TextChunk> = null;
+
+fn path_pop(p: str) -> str {
+    var last = -1;
+    var k = 0;
+    while (k < len(p)) {
+        if (code(p, k) == 47) { last = k; }
+        k = k + 1;
+    }
+    if (last < 0) { return ""; }
+    return slice(p, 0, last);
+}
+
+fn path_normalize(path: str) -> str {
+    var absolute = 0;
+    if (len(path) > 0 && code(path, 0) == 47) { absolute = 1; }
+    var out = "";
+    var i = 0;
+    var n = len(path);
+    while (i <= n) {
+        var j = i;
+        while (j < n && code(path, j) != 47) { j = j + 1; }
+        var seg = slice(path, i, j);
+        if (len(seg) > 0 && strcmp(seg, ".") != 0 && strcmp(seg, "..") != 0) {
+            if (len(out) > 0) { out = cat(out, "/"); }
+            out = cat(out, seg);
+        } else if (strcmp(seg, "..") == 0 && len(seg) > 0) {
+            if (len(out) == 0) {
+                out = "..";
+            } else {
+                var tail = out;
+                var tl = len(tail);
+                var isdots = 1;
+                var q = 0;
+                while (q < tl) {
+                    if (code(tail, q) != 46 && code(tail, q) != 47) { isdots = 0; }
+                    q = q + 1;
+                }
+                if (isdots == 1) {
+                    out = cat(out, "/..");
+                } else {
+                    out = path_pop(out);
+                }
+            }
+        }
+        i = j + 1;
+    }
+    if (absolute == 1) { out = cat("/", out); }
+    return out;
+}
+
+fn inc_visited_has(key: str) -> int {
+    var cur = g_inc_head;
+    while (cur != null) {
+        if (strcmp(cur.text, key) == 0) { return 1; }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+fn inc_visited_add(key: str) {
+    g_inc_head = TextChunk(key, g_inc_head);
+}
+
+fn expand_includes(src: str, base: str, depth: int) -> str {
+    if (len(src) == 0 || depth >= 8 || has_include_line(src) == 0) { return src; }
+    var acc = new_text_list();
+    var n = len(src);
+    var line_start = 0;
+    while (line_start < n) {
+        var line_end = line_start;
+        while (line_end < n && code(src, line_end) != 10) { line_end = line_end + 1; }
         var is_inc = 0;
-        if (line_start + 9 <= line_end) {
-            var s1 = slice(src, line_start, line_start + 9);
-            if (strcmp(s1, "#include ") == 0) {
-                var ci = line_start + 9;
-                if (ci < line_end && code(src, ci) == 34) {
-                    var ce = ci + 1;
-                    while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+        if (include_prefix_at(src, line_start, line_end) == 1) {
+            var ci = line_start + 9;
+            if (ci < line_end && code(src, ci) == 34) {
+                var ce = ci + 1;
+                while (ce < line_end && code(src, ce) != 34) { ce = ce + 1; }
+                if (ce < line_end) {
                     var path = slice(src, ci + 1, ce);
-                    var inc = ore_read_file(path);
-                    if (depth < 8 && len(inc) > 0) {
-                        var exp = expand_includes(inc, depth + 1);
-                        if (len(out) > 0) { out = cat(out, "\n"); }
-                        out = cat(out, exp);
-                        is_inc = 1;
+                    // Includes are bare filenames resolved against the
+                    // including file's directory (e.g. stdlib/front.ore ->
+                    // stdlib/span.ore); fall back to the legacy cwd-relative
+                    // lookup when the directory-qualified path is absent.
+                    var full = path;
+                    if (len(base) > 0 && (len(path) == 0 || code(path, 0) != 47)) {
+                        full = cat(cat(base, "/"), path);
+                    }
+                    var inc = "";
+                    var incr = vfs_read_text(full, cap_root(2));
+                    match (incr) {
+                        Ok(x) => { inc = x; }
+                        Err(e) => {}
+                    }
+                    if (len(inc) == 0 && strcmp(full, path) != 0) {
+                        var incr2 = vfs_read_text(path, cap_root(2));
+                        match (incr2) {
+                            Ok(x2) => { inc = x2; }
+                            Err(e2) => {}
+                        }
+                    }
+                    if (len(inc) > 0) {
+                        var nkey = path_normalize(full);
+                        if (inc_visited_has(nkey) == 1) {
+                            is_inc = 1;
+                        } else {
+                            inc_visited_add(nkey);
+                            acc = text_list_add(acc, expand_includes(inc, path_pop(full), depth + 1));
+                            is_inc = 1;
+                        }
                     }
                 }
             }
         }
         if (is_inc == 0) {
-            var ln = slice(src, line_start, line_end);
-            if (len(out) > 0) { out = cat(out, "\n"); }
-            out = cat(out, ln);
+            acc = text_list_add(acc, slice(src, line_start, line_end));
         }
         line_start = line_end + 1;
     }
-    return out;
+    return text_list_finish(acc);
 }
 
 fn main() -> int {
@@ -57,15 +168,46 @@ fn main() -> int {
         return 1;
     }
     var path = ore_arg(1);
-    var src = ore_read_file(path);
+    var srcr = vfs_read_text(path, cap_root(2));
+    var src = "";
+    match (srcr) {
+        Ok(x) => { src = x; }
+        Err(e) => { src = ""; }
+    }
     if (len(src) == 0) {
         print("orec: cannot read '");
         print(path);
-        print("'\n");
+        print("n");
         return 1;
     }
-    var expanded = expand_includes(src, 0);
-    var rc = check_src(expanded, 0);
+    var modules = resolve_modules(src, path);
+    if (len(modules.err) > 0) {
+        print("MODULE-FAIL: ");
+        print(modules.err);
+        print("\n");
+        return 1;
+    }
+    g_inc_head = null;
+    var expanded = expand_includes(modules.text, path_pop(path), 0);
+    // The driver is compiled with array.ore + front.ore + module.ore, so
+    // self-check the requested source against the same explicit array
+    // prelude. Without this environment a standalone front.ore check rejects
+    // its legitimate calls to array_intern/array_elem as unknown functions.
+    var prelude = "";
+    var prer = vfs_read_text("stdlib/array.ore", cap_root(2));
+    match (prer) {
+        Ok(x) => { prelude = x; }
+        Err(e) => {
+            var prer2 = vfs_read_text("array.ore", cap_root(2));
+            match (prer2) {
+                Ok(x2) => { prelude = x2; }
+                Err(e2) => {}
+            }
+        }
+    }
+    var checked = expanded;
+    if (len(prelude) > 0) { checked = cat(prelude, cat("\n", expanded)); }
+    var rc = check_src(checked, 0);
     if (rc == 0) {
         print("OK\n");
         return 0;

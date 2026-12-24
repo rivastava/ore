@@ -1,0 +1,8 @@
+// FI-REQ-013 negative: raw deref hidden in a defer body without unsafe
+// authority must FAIL (deref gate must traverse SDefer bodies).
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    defer { let v = *p; print(v); }
+    print(1);
+    return 0;
+}

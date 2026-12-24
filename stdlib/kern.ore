@@ -1,0 +1,2160 @@
+// SPDX-License-Identifier: Apache-2.0
+// S2-LEGACY: kern.ore EL1 primitives — load64/store64/zero_range/kputchar are
+// intentional EL1 memory primitives (SOV-034). They are the irreducible
+// mechanism; S2 authority (Cap) is enforced at SVC dispatch (has_uart_authority,
+// fd_validate, dyn_alloc_with_auth) and at the new kputchar_cap demo via
+// unsafe(Cap). The `// S2-LEGACY` markers below exempt these specific
+// primitive lines from the S2 volatile gate, which requires unsafe(Cap) for
+// *uses* of Device/MMIO in safe EL0 code, not for EL1's own primitives.
+// Access to privileged registers goes through architecture leaves.
+// kern.ore - ORE-native kernel/service semantics (M11.4).
+#include "arch.ore"
+#include "vm_desc.ore"
+extern static current : int;
+extern static kfree_head : int;
+extern static rd_base : int;
+extern static rd_size : int;
+extern static ram_top : int;
+extern static kalloc_start : int;
+extern static kalloc_end : int;
+// T1 machine-truth bindings (MANDATORY GENERATED, patched from the ORE
+// machine plan; zero is poison and the builder refuses unpatched images):
+// the dynamic pool range and the task-image authority root. kern.ore reads
+// these slots and never restates their addresses as literals.
+extern static dyn_pool_base : int;
+extern static dyn_pool_end : int;
+extern static task_img_base : int;
+extern static task_img_end : int;
+extern static uart_base : int;
+extern static task_ab : int;
+extern static authority_expected_hash : int;
+extern fn get_alloc_tab() -> int;
+extern fn get_rd_fds() -> int;
+extern fn get_tcb(idx: int) -> int;
+extern fn get_kfree_head() -> int;
+extern fn get_authority_tab() -> int;
+extern fn get_dyn_region() -> int;
+extern fn get_authority_next_id() -> int;
+extern fn get_authority_count() -> int;
+extern fn get_fd_next_handle() -> int;
+extern fn get_mbox() -> int;
+extern fn get_fd_table() -> int;
+extern fn get_kalloc_owner_tab() -> int;
+fn TCB_ENTRY() -> int { return 8; }
+fn TCB_FRAME() -> int { return 32; }
+fn TCB_TTBR0() -> int { return 40; }
+fn TCB_FLOOR() -> int { return 48; }
+fn TCB_PRINCIPAL() -> int { return 56; }
+fn AUTH_ENTRY_SIZE() -> int { return 72; }
+fn AUTH_MAX() -> int { return 64; }
+fn AUTH_LIVE_OFF() -> int { return 0; }
+fn AUTH_ID_OFF() -> int { return 8; }
+fn AUTH_KIND_OFF() -> int { return 16; }
+fn AUTH_BASE_OFF() -> int { return 24; }
+fn AUTH_END_OFF() -> int { return 32; }
+fn AUTH_RIGHTS_OFF() -> int { return 40; }
+fn AUTH_HOLDER_OFF() -> int { return 48; }
+fn AUTH_PARENT_OFF() -> int { return 56; }
+fn AUTH_CAN_DELEGATE_OFF() -> int { return 64; }
+fn dyn_pool_base_val() -> int { return dyn_pool_base; }
+fn dyn_pool_end_val() -> int { return dyn_pool_end; }
+// NOTE: these accessors must NOT be named DYN_POOL_BASE/END (or any other
+// spelling that matches the _dyn_pool_base/_dyn_pool_end data slots under
+// case-insensitive comparison). The production assembler folds symbol case
+// (assembler.ore eq_span/hash_span), so an accessor label _DYN_POOL_BASE
+// collides with the MANDATORY GENERATED BINDING slot _dyn_pool_base in
+// kernel.s and the image fails with "duplicate symbol definition". The
+// _val suffix keeps the emitted labels distinct from every slot.
+fn DYN_ALLOC_MAX() -> int { return 32; }
+fn DYN_ALLOC_ENTRY() -> int { return 32; }
+fn DYN_MAP_MAX() -> int { return 32; }
+fn DYN_MAP_ENTRY() -> int { return 48; }
+fn DYN_ALLOC_LIVE() -> int { return 0; }
+fn DYN_ALLOC_ID() -> int { return 8; }
+fn DYN_ALLOC_BASE() -> int { return 16; }
+fn DYN_ALLOC_SIZE() -> int { return 24; }
+fn DYN_MAP_LIVE() -> int { return 0; }
+fn DYN_MAP_ID() -> int { return 8; }
+fn DYN_MAP_VADDR() -> int { return 16; }
+fn DYN_MAP_SIZE() -> int { return 24; }
+fn DYN_MAP_RIGHTS() -> int { return 32; }
+fn DYN_MAP_HOLDER() -> int { return 40; }
+fn FRAME_X0() -> int { return 0; }
+fn FRAME_X1() -> int { return 8; }
+fn FRAME_X2() -> int { return 16; }
+fn FRAME_X3() -> int { return 24; }
+fn FRAME_X4() -> int { return 32; }
+fn FRAME_X5() -> int { return 40; }
+fn FRAME_X8() -> int { return 64; }
+fn FRAME_SP_EL0() -> int { return 248; }
+fn FRAME_ELR() -> int { return 256; }
+fn FRAME_SPSR() -> int { return 264; }
+fn load64(addr: int) -> int { return arch_mmio_read64(addr); } // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+fn store64(addr: int, v: int) { arch_mmio_write64(addr, v); } // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+fn tcb_load(tcb: int, off: int) -> int { return load64(tcb + off); }
+fn tcb_store(tcb: int, off: int, v: int) { store64(tcb + off, v); }
+fn frame_load(frame: int, off: int) -> int { return load64(frame + off); }
+fn frame_store(frame: int, off: int, v: int) { store64(frame + off, v); }
+fn current_principal() -> int {
+    var cur = current;
+    var tcb = get_tcb(cur);
+    return tcb_load(tcb, TCB_PRINCIPAL());
+}
+fn auth_entry_addr(idx: int) -> int { return get_authority_tab() + idx * AUTH_ENTRY_SIZE(); }
+fn auth_load(a: int, off: int) -> int { return load64(a + off); }
+fn auth_store(a: int, off: int, v: int) { store64(a + off, v); }
+fn auth_find_by_id(id: int) -> int {
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        var live = auth_load(e, AUTH_LIVE_OFF());
+        if (live == 1) {
+            var eid = auth_load(e, AUTH_ID_OFF());
+            if (eid == id) { return e; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn is_descendant_kern(id: int, ancestor: int) -> int {
+    var cur = auth_find_by_id(id);
+    if (cur == 0) { return 0; }
+    var pid = auth_load(cur, AUTH_PARENT_OFF());
+    var steps = 0;
+    while (pid != -1) {
+        if (pid == ancestor) { return 1; }
+        var p = auth_find_by_id(pid);
+        if (p == 0) { return 0; }
+        pid = auth_load(p, AUTH_PARENT_OFF());
+        steps = steps + 1;
+        if (steps > AUTH_MAX()) { return 0; }
+    }
+    return 0;
+}
+fn has_uart_authority() -> int {
+    var cur = current_principal();
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        if (load64(e + AUTH_LIVE_OFF()) == 1) {
+            var kind = load64(e + AUTH_KIND_OFF());
+            var rights = load64(e + AUTH_RIGHTS_OFF());
+            var holder = load64(e + AUTH_HOLDER_OFF());
+            var base = load64(e + AUTH_BASE_OFF());
+            var end = load64(e + AUTH_END_OFF());
+            // Exact UART resource: MachineGraph RK_DEVICE_UART 0x09000000-0x09001000 DEVICE_RW
+            if (kind == 8 && rights == 3 && holder == cur && base == 0x09000000 && end == 0x09001000) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn mbox_entry_addr(principal: int) -> int {
+    if (principal < 0 || principal > 3) { return 0; }
+    return get_mbox() + principal * 16;
+}
+fn mbox_send(target: int, cmd: int, arg: int) -> int {
+    if (target < 0 || target > 3) { return -1; }
+    if (cmd == 0) { return -1; }
+    var me = mbox_entry_addr(target);
+    if (me == 0) { return -1; }
+    store64(me, cmd);
+    store64(me + 8, arg);
+    return 0;
+}
+fn mbox_recv() -> int {
+    var cur = current_principal();
+    var me = mbox_entry_addr(cur);
+    if (me == 0) { return 0; }
+    var cmd = load64(me);
+    if (cmd == 0) { return 0; }
+    var arg = load64(me + 8);
+    store64(me, 0);
+    store64(me + 8, 0);
+    return (cmd << 32) | (arg & 0xffffffff);
+}
+fn fd_table_entry_addr(idx: int) -> int { return get_fd_table() + idx * 56; }
+fn fd_find_by_handle(handle: int) -> int {
+    var i = 0;
+    while (i < 16) {
+        var e = fd_table_entry_addr(i);
+        if (load64(e) == 1) {
+            if (load64(e + 8) == handle) { return e; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn fd_validate(handle: int) -> int {
+    var e = fd_find_by_handle(handle);
+    if (e == 0) { return 0; }
+    var holder = load64(e + 16);
+    if (holder != current_principal()) { return 0; }
+    var aid = load64(e + 24);
+    var auth = auth_find_by_id(aid);
+    if (auth == 0) { return 0; }
+    if (load64(auth + AUTH_LIVE_OFF()) != 1) { return 0; }
+    var kind = load64(auth + AUTH_KIND_OFF());
+    var rights = load64(auth + AUTH_RIGHTS_OFF());
+    var aholder = load64(auth + AUTH_HOLDER_OFF());
+    if (aholder != current_principal()) { return 0; }
+    if (kind != 2) { return 0; }
+    if (rights != 2) { return 0; }
+    // Exact MachineGraph storage resource root: the authority entry must
+    // COVER the plan-derived task-image window (abase <= base and end <=
+    // aend). Whole-resource seed records (e.g. task 0x40800000-0x40C00000)
+    // legitimately exceed a tight per-image derivation (e.g. demo ending at
+    // 0x40A00000); exact equality would reject them. Forged narrow ranges
+    // still fail here, and file bytes stay bounded by the rd blob plus the
+    // entry window below, so coverage never amplifies authority.
+    var abase = load64(auth + AUTH_BASE_OFF());
+    var aend = load64(auth + AUTH_END_OFF());
+    if (abase > task_img_base) { return 0; }
+    if (task_img_end > aend) { return 0; }
+    var fbase = load64(e + 32);
+    var fsize = load64(e + 40);
+    if (fsize < 0) { return 0; }
+    if (fbase + fsize < fbase) { return 0; }
+    var rd_b = rd_base;
+    var rd_s = rd_size;
+    if (rd_b == 0) { return 0; }
+    if (rd_s <= 0) { return 0; }
+    var rd_end = rd_b + rd_s;
+    if (rd_end < rd_b) { return 0; }
+    if (fbase < rd_b) { return 0; }
+    if (fbase + fsize > rd_end) { return 0; }
+    // Bounds contain [fbase,fbase+fsize) inside authority window:
+    // file offset within the rd blob must fit inside authority's size (4MiB).
+    // Absolute fbase is at kernel blob (0x400...), so check offset/size vs
+    // authority window size rather than absolute address, which would reject
+    // the legitimate TASK_IMAGE authority for the kernel-side blob. A forged
+    // A forged sub-range authority (base..base+1, size 1) fails because
+    // offset 22 + fsize 32 > 1.
+    var auth_size = aend - abase;
+    if (fsize > auth_size) { return 0; }
+    var off = fbase - rd_b;
+    if (off < 0) { return 0; }
+    if (off + fsize > auth_size) { return 0; }
+    return e;
+}
+fn dyn_alloc_entry_addr(idx: int) -> int { return load64(get_dyn_region() + 24) + idx * DYN_ALLOC_ENTRY(); }
+fn dyn_map_entry_addr(idx: int) -> int { return load64(get_dyn_region() + 24) + 1024 + idx * DYN_MAP_ENTRY(); }
+fn dyn_pool_l3_addr() -> int {
+    var base = load64(get_dyn_region() + 24);
+    var l3 = (base + 4095) & (0 - 4096);
+    if (l3 < base + 2560) { l3 = l3 + 4096; }
+    return l3;
+}
+fn dyn_alloc_find(id: int) -> int {
+    var i = 0;
+    while (i < DYN_ALLOC_MAX()) {
+        var e = dyn_alloc_entry_addr(i);
+        if (load64(e + DYN_ALLOC_LIVE()) == 1) {
+            if (load64(e + DYN_ALLOC_ID()) == id) { return e; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn dyn_map_find_by_vaddr(va: int) -> int {
+    var i = 0;
+    while (i < DYN_MAP_MAX()) {
+        var e = dyn_map_entry_addr(i);
+        if (load64(e + DYN_MAP_LIVE()) == 1) {
+            var v = load64(e + DYN_MAP_VADDR());
+            var s = load64(e + DYN_MAP_SIZE());
+            if (va >= v && va < v + s) { return e; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn overlaps(a_base: int, a_end: int, b_base: int, b_end: int) -> int {
+    if (a_end <= b_base) { return 0; }
+    if (b_end <= a_base) { return 0; }
+    return 1;
+}
+fn dyn_pool_alloc(size: int) -> int {
+    if (size <= 0) { return 0; }
+    var r = (size + 4095) & (0 - 4096);
+    if (r <= 0) { return 0; }
+    var pool_start = load64(get_dyn_region() + 0);
+    var pool_end = load64(get_dyn_region() + 8);
+    if (pool_start == 0 || pool_end == 0) {
+        pool_start = dyn_pool_base_val();
+        pool_end = dyn_pool_end_val();
+    }
+    var head_addr = get_dyn_region() + 16;
+    var head = load64(head_addr);
+    if (head == 0) { return 0; }
+    var prevp = head_addr;
+    var cur = head;
+    while (cur != 0) {
+        var bsize = load64(cur);
+        if (bsize >= r) {
+            var nxt = load64(cur + 8);
+            var block_end = cur + bsize;
+            if (block_end > pool_end) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            if (bsize >= r + 16) {
+                var new_base = cur + r;
+                var new_size = bsize - r;
+                store64(new_base, new_size);
+                store64(new_base + 8, nxt);
+                store64(prevp, new_base);
+            } else {
+                store64(prevp, nxt);
+            }
+            return cur;
+        }
+        prevp = cur + 8;
+        cur = load64(cur + 8);
+    }
+    return 0;
+}
+fn dyn_pool_free(base: int, size: int) -> int {
+    var pool_start = load64(get_dyn_region() + 0);
+    var pool_end = load64(get_dyn_region() + 8);
+    if (pool_start == 0) { pool_start = dyn_pool_base_val(); }
+    if (pool_end == 0) { pool_end = dyn_pool_end_val(); }
+    if (base < pool_start) { return -1; }
+    if (base >= pool_end) { return -1; }
+    if ((base & 4095) != 0) { return -1; }
+    var r = (size + 4095) & (0 - 4096);
+    if (r <= 0) { return -1; }
+    if (base + r > pool_end) { return -1; }
+    store64(base, r);
+    var head_addr = get_dyn_region() + 16;
+    var cur = load64(head_addr);
+    var prevp = head_addr;
+    while (cur != 0) {
+        if (cur > base) { break; }
+        prevp = cur + 8;
+        cur = load64(cur + 8);
+    }
+    store64(base + 8, cur);
+    store64(prevp, base);
+    var nxt = load64(base + 8);
+    if (nxt != 0 && base + r == nxt) {
+        var nsize = load64(nxt);
+        store64(base, r + nsize);
+        r = r + nsize;
+        var nnxt = load64(nxt + 8);
+        store64(base + 8, nnxt);
+    }
+    var head = load64(head_addr);
+    cur = head;
+    while (cur != 0) {
+        var csize = load64(cur);
+        var cend = cur + csize;
+        if (cend == base && cur != base) {
+            var bsize = load64(base);
+            store64(cur, csize + bsize);
+            var bnext = load64(base + 8);
+            store64(cur + 8, bnext);
+            break;
+        }
+        cur = load64(cur + 8);
+    }
+    return 0;
+}
+fn pte_desc_page(pa: int, ap: int, xn: int) -> int {
+    // Bit policy owned by vm_desc.ore (shared with the construction-time
+    // generator); the kernel runtime always maps Normal memory here.
+    return vm_desc_page(pa, ap, xn, 1);
+}
+fn find_l2_for_va(va: int) -> int {
+    var ttbr = arch_read_ttbr0();
+    ttbr = ttbr & 281474976710655;
+    var l0idx = (va >> 39) & 511;
+    var l0e = load64(ttbr + l0idx * 8);
+    if ((l0e & 3) != 3) { return 0; }
+    var l1base = l0e & 281474976706560;
+    var l1idx = (va >> 30) & 511;
+    var l1e = load64(l1base + l1idx * 8);
+    if ((l1e & 3) != 3) { return 0; }
+    var l2base = l1e & 281474976706560;
+    var l2idx = (va >> 21) & 511;
+    return l2base + l2idx * 8;
+}
+fn dyn_map_pages(vaddr: int, paddr: int, size: int, ap: int) -> int {
+    if ((vaddr & 4095) != 0) { return -1; }
+    if ((paddr & 4095) != 0) { return -1; }
+    if (size <= 0 || (size & 4095) != 0) { return -1; }
+    var l2e_addr = find_l2_for_va(vaddr);
+    if (l2e_addr == 0) { return -1; }
+    var l2e = load64(l2e_addr);
+    var l3base = 0;
+    if ((l2e & 3) == 1) {
+        var pool_l3 = dyn_pool_l3_addr();
+        var block_pa = l2e & 0xFFFFFFFFFFE00000;
+        var i = 0;
+        while (i < 512) {
+            var pa = block_pa + i * 4096;
+            var el1 = pte_desc_page(pa, 0, 1);
+            store64(pool_l3 + i * 8, el1);
+            i = i + 1;
+        }
+        var tab_desc = pool_l3 | 3;
+        store64(l2e_addr, tab_desc);
+        l3base = pool_l3;
+        arch_tlbi_all();
+    } else if ((l2e & 3) == 3) {
+        l3base = l2e & 281474976706560;
+    } else if ((l2e & 3) == 0) {
+        var pool_l3b = dyn_pool_l3_addr();
+        var k = 0;
+        while (k < 512) {
+            var pa = dyn_pool_base_val() + k * 4096;
+            var el1b = pte_desc_page(pa, 0, 1);
+            store64(pool_l3b + k * 8, el1b);
+            k = k + 1;
+        }
+        var tab2 = pool_l3b | 3;
+        store64(l2e_addr, tab2);
+        l3base = pool_l3b;
+        arch_tlbi_all();
+    } else {
+        return -1;
+    }
+    var pages = size >> 12;
+    var idx0 = (vaddr >> 12) & 511;
+    var p = 0;
+    while (p < pages) {
+        var off = (idx0 + p) * 8;
+        if (idx0 + p >= 512) { return -1; }
+        var desc = pte_desc_page(paddr + p * 4096, ap, 1);
+        store64(l3base + off, desc);
+        p = p + 1;
+    }
+    arch_tlbi_all();
+    return 0;
+}
+fn dyn_unmap_pages(vaddr: int, size: int) -> int {
+    if ((vaddr & 4095) != 0) { return -1; }
+    if (size <= 0 || (size & 4095) != 0) { return -1; }
+    var l2e_addr = find_l2_for_va(vaddr);
+    if (l2e_addr == 0) { return 0; }
+    var l2e = load64(l2e_addr);
+    if ((l2e & 3) != 3) { return 0; }
+    var l3base = l2e & 281474976706560;
+    var pages = size >> 12;
+    var idx0 = (vaddr >> 12) & 511;
+    var p = 0;
+    while (p < pages) {
+        if (idx0 + p >= 512) { break; }
+        var pa = vaddr + p * 4096;
+        var el1 = pte_desc_page(pa, 0, 1);
+        store64(l3base + (idx0 + p) * 8, el1);
+        p = p + 1;
+    }
+    arch_tlbi_all();
+    return 0;
+}
+fn zero_range(base: int, size: int) {
+    var i = 0;
+    while (i < size) {
+        arch_mmio_write8(base + i, 0); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+        i = i + 1;
+    }
+}
+fn dyn_init_pool() {
+    var head_addr = get_dyn_region() + 16;
+    var start = dyn_pool_base_val();
+    var end = dyn_pool_end_val();
+    var h = load64(head_addr);
+    if (h == 0) {
+        var sz = end - start;
+        store64(get_dyn_region() + 0, start);
+        store64(get_dyn_region() + 8, end);
+        store64(start, sz);
+        store64(start + 8, 0);
+        store64(head_addr, start);
+        var tables = ore_kalloc(8192);
+        if (tables == 0) {
+            kuart_str("DYN-TABLE-ALLOC-FAIL\n");
+            while (true) {}
+        }
+        store64(get_dyn_region() + 24, tables);
+        var q = 0;
+        while (q < 8192) {
+            store64(tables + q, 0);
+            q = q + 8;
+        }
+    } else {
+        if (load64(get_dyn_region() + 0) == 0) { store64(get_dyn_region() + 0, start); }
+        if (load64(get_dyn_region() + 8) == 0) { store64(get_dyn_region() + 8, end); }
+        if (load64(get_dyn_region() + 24) == 0) {
+            var tables2 = ore_kalloc(8192);
+            if (tables2 == 0) {
+                kuart_str("DYN-TABLE-ALLOC-FAIL2\n");
+                while (true) {}
+            }
+            store64(get_dyn_region() + 24, tables2);
+            var q2 = 0;
+            while (q2 < 8192) {
+                store64(tables2 + q2, 0);
+                q2 = q2 + 8;
+            }
+        }
+    }
+    var l2e_addr = find_l2_for_va(start);
+    if (l2e_addr != 0) {
+        var l2e = load64(l2e_addr);
+        if ((l2e & 3) == 1) {
+            var l3 = dyn_pool_l3_addr();
+            var i = 0;
+            var block_pa = l2e & 0xFFFFFFFFFFE00000;
+            while (i < 512) {
+                var pa = block_pa + i * 4096;
+                var el1 = pte_desc_page(pa, 0, 1);
+                store64(l3 + i * 8, el1);
+                i = i + 1;
+            }
+            var tab = l3 | 3;
+            store64(l2e_addr, tab);
+            arch_tlbi_all();
+        } else if ((l2e & 3) == 0) {
+            var l3b = dyn_pool_l3_addr();
+            var i2 = 0;
+            while (i2 < 512) {
+                var pa2 = start + i2 * 4096;
+                var el1b = pte_desc_page(pa2, 0, 1);
+                store64(l3b + i2 * 8, el1b);
+                i2 = i2 + 1;
+            }
+            var tab2 = l3b | 3;
+            store64(l2e_addr, tab2);
+            arch_tlbi_all();
+        }
+    }
+}
+fn dyn_alloc_with_auth(parentId: int, holder: int, size: int, rights: int, canDelegate: int) -> int {
+    if (load64(get_dyn_region() + 24) == 0) { dyn_init_pool(); }
+    var cur = current_principal();
+    var parent = auth_find_by_id(parentId);
+    if (parent == 0) { return -1; }
+    if (load64(parent + AUTH_HOLDER_OFF()) != cur) { return -1; }
+    if (load64(parent + AUTH_CAN_DELEGATE_OFF()) != 1) { return -1; }
+    var pres = load64(parent + AUTH_KIND_OFF());
+    if (pres != 4) { return -1; } // M13.4F: dynamic pool must be derived from heap (RK_HEAP 4), not any non-device
+    var pbase = load64(parent + AUTH_BASE_OFF());
+    var pend = load64(parent + AUTH_END_OFF());
+    var prights = load64(parent + AUTH_RIGHTS_OFF());
+    if (holder != 0 && holder != 1 && holder != 2 && holder != 3) { return -1; }
+    if (size <= 0) { return -1; }
+    var rsize = (size + 4095) & (0 - 4096);
+    if (rsize <= 0) { return -1; }
+    if (rights < 0 || rights > 5) { return -1; }
+    var ok = 0;
+    if (prights == rights) { ok = 1; }
+    else if (rights == 2 && (prights == 0 || prights == 1)) { ok = 1; }
+    if (ok == 0) { return -1; }
+    if (canDelegate != 0 && canDelegate != 1) { return -1; }
+    if (canDelegate == 1 && load64(parent + AUTH_CAN_DELEGATE_OFF()) == 0) { return -1; }
+    // The task bump heap and the EL1 dynamic pool are distinct machine
+    // resources.  The heap authority is the delegable policy root for
+    // dynamic allocations, but the pool is intentionally outside the task
+    // heap range so a compiler bump allocation can never overwrite pool
+    // metadata.  Require the pool to be a valid, disjoint machine range;
+    // do not apply ordinary child-bound containment to this two-allocator
+    // transition.
+    var pool_s = load64(get_dyn_region() + 0);
+    var pool_e = load64(get_dyn_region() + 8);
+    if (pool_s == 0 || pool_e == 0) {
+        pool_s = dyn_pool_base_val();
+        pool_e = dyn_pool_end_val();
+    }
+    if (pool_s >= pool_e) { return -1; }
+    if (overlaps(pool_s, pool_e, pbase, pend) == 1) { return -1; }
+    if (pool_s < kalloc_end || pool_e > ram_top) { return -1; }
+    var phys = dyn_pool_alloc(rsize);
+    if (phys == 0) { return -1; }
+    var next_id = load64(get_authority_next_id());
+    var count = load64(get_authority_count());
+    if (count >= AUTH_MAX()) { dyn_pool_free(phys, rsize); return -1; }
+    if (auth_find_by_id(next_id) != 0) { dyn_pool_free(phys, rsize); return -1; }
+    var idx = 0;
+    var found = 0;
+    var eaddr = 0;
+    while (idx < AUTH_MAX()) {
+        var e = auth_entry_addr(idx);
+        if (load64(e + AUTH_LIVE_OFF()) == 0) { eaddr = e; found = 1; break; }
+        idx = idx + 1;
+    }
+    if (found == 0) { dyn_pool_free(phys, rsize); return -1; }
+    var aidx = 0;
+    var afound = 0;
+    var aaddr = 0;
+    while (aidx < DYN_ALLOC_MAX()) {
+        var ae = dyn_alloc_entry_addr(aidx);
+        if (load64(ae + DYN_ALLOC_LIVE()) == 0) { aaddr = ae; afound = 1; break; }
+        aidx = aidx + 1;
+    }
+    if (afound == 0) { dyn_pool_free(phys, rsize); return -1; }
+    store64(eaddr + AUTH_LIVE_OFF(), 1);
+    store64(eaddr + AUTH_ID_OFF(), next_id);
+    store64(eaddr + AUTH_KIND_OFF(), pres);
+    store64(eaddr + AUTH_BASE_OFF(), phys);
+    store64(eaddr + AUTH_END_OFF(), phys + rsize);
+    store64(eaddr + AUTH_RIGHTS_OFF(), rights);
+    store64(eaddr + AUTH_HOLDER_OFF(), holder);
+    store64(eaddr + AUTH_PARENT_OFF(), parentId);
+    store64(eaddr + AUTH_CAN_DELEGATE_OFF(), canDelegate);
+    store64(get_authority_next_id(), next_id + 1);
+    store64(get_authority_count(), count + 1);
+    store64(aaddr + DYN_ALLOC_LIVE(), 1);
+    store64(aaddr + DYN_ALLOC_ID(), next_id);
+    store64(aaddr + DYN_ALLOC_BASE(), phys);
+    store64(aaddr + DYN_ALLOC_SIZE(), rsize);
+    zero_range(phys, rsize);
+    return next_id;
+}
+fn dyn_map_with_auth(authId: int, vaddr: int, size: int, rights: int) -> int {
+    var cur = current_principal();
+    var auth = auth_find_by_id(authId);
+    if (auth == 0) { return -1; }
+    if (load64(auth + AUTH_HOLDER_OFF()) != cur) { return -1; }
+    var abase = load64(auth + AUTH_BASE_OFF());
+    var aend = load64(auth + AUTH_END_OFF());
+    var arights = load64(auth + AUTH_RIGHTS_OFF());
+    if (vaddr < abase || vaddr + size > aend) { return -1; }
+    if ((vaddr & 4095) != 0) { return -1; }
+    var rsize = (size + 4095) & (0 - 4096);
+    if (rsize <= 0) { return -1; }
+    if (vaddr + rsize < vaddr) { return -1; }
+    if (rights < 0 || rights > 5) { return -1; }
+    var ok = 0;
+    if (arights == rights) { ok = 1; }
+    else if (rights == 2 && (arights == 0 || arights == 1)) { ok = 1; }
+    if (ok == 0) { return -1; }
+    var kind = load64(auth + AUTH_KIND_OFF());
+    if (kind != 4) { return -1; } // must be heap
+    if (vaddr < dyn_pool_base_val() || vaddr + rsize > dyn_pool_end_val()) { return -1; }
+    // Allocation-ownership check: the mapped range must be covered by the
+    // authority's own dyn allocation or that of an ancestor (a derived
+    // child maps within its parent's allocation). Walking the parent chain
+    // keeps the hole-B closure (mapping via the raw heap authority, which
+    // has no allocation entry anywhere in its chain, stays rejected) while
+    // permitting the dyn_memory_proof derived-child maps (M4-P5, M13.4G).
+    var cov_id = authId;
+    var cov_ok = 0;
+    var cov_guard = 0;
+    while (cov_guard < 64) {
+        var cae = dyn_alloc_find(cov_id);
+        if (cae != 0) {
+            var cb = load64(cae + DYN_ALLOC_BASE());
+            var cs = load64(cae + DYN_ALLOC_SIZE());
+            if (vaddr >= cb && vaddr + rsize <= cb + cs) { cov_ok = 1; }
+            break;
+        }
+        var ca = auth_find_by_id(cov_id);
+        if (ca == 0) { break; }
+        var cpid = auth_load(ca, AUTH_PARENT_OFF());
+        if (cpid == 0) { break; }
+        cov_id = cpid;
+        cov_guard = cov_guard + 1;
+    }
+    if (cov_ok == 0) { return -1; }
+    var i = 0;
+    while (i < DYN_MAP_MAX()) {
+        var me = dyn_map_entry_addr(i);
+        if (load64(me + DYN_MAP_LIVE()) == 1) {
+            var ov = load64(me + DYN_MAP_VADDR());
+            var os = load64(me + DYN_MAP_SIZE());
+            if (overlaps(vaddr, vaddr + rsize, ov, ov + os) == 1) { return -1; }
+        }
+        i = i + 1;
+    }
+    var midx = 0;
+    var mfound = 0;
+    var maddr = 0;
+    while (midx < DYN_MAP_MAX()) {
+        var me2 = dyn_map_entry_addr(midx);
+        if (load64(me2 + DYN_MAP_LIVE()) == 0) { maddr = me2; mfound = 1; break; }
+        midx = midx + 1;
+    }
+    if (mfound == 0) { return -1; }
+    // RO (rights==2) must be hardware RO (AP=3): every EL0 principal shares
+    // TTBR0, so an EL0-RW PTE would let any principal write an RO-mapped
+    // page directly — authority-layer checks alone cannot stop a raw store.
+    var ap = 1;
+    if (rights == 2) { ap = 3; }
+    var rc = dyn_map_pages(vaddr, vaddr, rsize, ap);
+    if (rc != 0) { return -1; }
+    store64(maddr + DYN_MAP_LIVE(), 1);
+    store64(maddr + DYN_MAP_ID(), authId);
+    store64(maddr + DYN_MAP_VADDR(), vaddr);
+    store64(maddr + DYN_MAP_SIZE(), rsize);
+    store64(maddr + DYN_MAP_RIGHTS(), rights);
+    store64(maddr + DYN_MAP_HOLDER(), cur);
+    return 0;
+}
+fn dyn_tables_ready() -> int {
+    // The dyn-region tables pointer is allocated by dyn_init_pool on the
+    // first dyn ALLOC. Until then no dynamic mapping or allocation can
+    // exist, and every entry-address computation below would dereference
+    // a near-null base (observed as load64(0x400) from auth_revoke).
+    return load64(get_dyn_region() + 24);
+}
+fn dyn_unmap_for_auth(authId: int) {
+    if (dyn_tables_ready() == 0) { return; }
+    var i = 0;
+    while (i < DYN_MAP_MAX()) {
+        var me = dyn_map_entry_addr(i);
+        if (load64(me + DYN_MAP_LIVE()) == 1) {
+            var aid = load64(me + DYN_MAP_ID());
+            if (aid == authId || is_descendant_kern(aid, authId) == 1) {
+                var va = load64(me + DYN_MAP_VADDR());
+                var sz = load64(me + DYN_MAP_SIZE());
+                dyn_unmap_pages(va, sz);
+                store64(me + DYN_MAP_LIVE(), 0);
+            }
+        }
+        i = i + 1;
+    }
+}
+fn dyn_free_with_auth(authId: int) -> int {
+    var cur = current_principal();
+    var auth = auth_find_by_id(authId);
+    if (auth == 0) { return -1; }
+    // The allocator (the holder of the parent authority at allocation time)
+    // may reclaim its own allocation even when the authority's holder is
+    // another principal (the M4-P4 cleanup frees a holder=1 authority as
+    // cur=3; the dyn_memory_proof layout depends on that block returning
+    // to the pool). The holder may also free. Any other principal is
+    // rejected.
+    var ok_free = 0;
+    if (load64(auth + AUTH_HOLDER_OFF()) == cur) { ok_free = 1; }
+    if (ok_free == 0) {
+        var pid = load64(auth + AUTH_PARENT_OFF());
+        var pa = auth_find_by_id(pid);
+        if (pa != 0 && load64(pa + AUTH_HOLDER_OFF()) == cur) { ok_free = 1; }
+    }
+    if (ok_free == 0) { return -1; }
+    var aent = dyn_alloc_find(authId);
+    if (aent == 0) { return -1; }
+    var base = load64(aent + DYN_ALLOC_BASE());
+    var sz = load64(aent + DYN_ALLOC_SIZE());
+    dyn_unmap_for_auth(authId);
+    var j = 0;
+    while (j < DYN_ALLOC_MAX()) {
+        var ae = dyn_alloc_entry_addr(j);
+        if (load64(ae + DYN_ALLOC_LIVE()) == 1) {
+            var aid = load64(ae + DYN_ALLOC_ID());
+            if (aid != authId && is_descendant_kern(aid, authId) == 1) {
+                var b = load64(ae + DYN_ALLOC_BASE());
+                var s = load64(ae + DYN_ALLOC_SIZE());
+                zero_range(b, s);
+                dyn_pool_free(b, s);
+                store64(ae + DYN_ALLOC_LIVE(), 0);
+            }
+        }
+        j = j + 1;
+    }
+    zero_range(base, sz);
+    dyn_pool_free(base, sz);
+    store64(aent + DYN_ALLOC_LIVE(), 0);
+    var k = 0;
+    while (k < AUTH_MAX()) {
+        var e = auth_entry_addr(k);
+        if (load64(e + AUTH_LIVE_OFF()) == 1) {
+            var eid = load64(e + AUTH_ID_OFF());
+            if (eid == authId || is_descendant_kern(eid, authId) == 1) {
+                store64(e + AUTH_LIVE_OFF(), 0);
+                var cnt = load64(get_authority_count());
+                store64(get_authority_count(), cnt - 1);
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+fn kputchar(c: int) {
+    var fr = uart_base + 24;
+    var busy = 1;
+    while (busy != 0) {
+        var st = arch_mmio_read32(fr); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+        busy = st & 32;
+    }
+    arch_mmio_write8(uart_base, c); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+}
+fn kuart_str(s: str) {
+    var i = 0;
+    var n = len(s);
+    while (i < n) {
+        kputchar(code(s, i));
+        i = i + 1;
+    }
+}
+fn kuart_hex2(v: int) {
+    var x = v & 255;
+    var i = 0;
+    while (i < 2) {
+        var shift = 4;
+        if (i == 1) { shift = 0; }
+        var d = (x >> shift) & 15;
+        if (d > 9) { kputchar(d + 55); } else { kputchar(d + 48); }
+        i = i + 1;
+    }
+}
+fn kuart_hex8(v: int) {
+    var s = 28;
+    while (s >= 0) {
+        var d = (v >> s) & 15;
+        if (d > 9) { kputchar(d + 55); } else { kputchar(d + 48); }
+        s = s - 4;
+    }
+}
+fn pt_check_el0_rw(va: int) -> int {
+    var top = ram_top;
+    if (va >= top) { return 1; }
+    var blk = va >> 21;
+    var ttbr = arch_read_ttbr0();
+    ttbr = ttbr & 281474976710655;
+    var l0idx = (blk >> 18) & 511;
+    var l0e = load64(ttbr + l0idx * 8);
+    if ((l0e & 3) != 3) { return 1; }
+    var l1base = l0e & 281474976706560;
+    var l1idx = (blk >> 9) & 511;
+    var l1e = load64(l1base + l1idx * 8);
+    // heap extension: identity above 0xC0000000 is mapped with 1 GiB
+    // L1 block entries (EL0 RW XN, heap, never exec). Accept them under the
+    // same AP/attr policy as L2 blocks (EL0+EL1 RW, non-device); unmapped or
+    // device/EL1-only blocks stay denied. Table entries fall through below.
+    if ((l1e & 3) == 1) {
+        var ap1 = (l1e >> 6) & 3;
+        if (ap1 != 1) { return 1; }
+        var attr1 = (l1e >> 2) & 7;
+        if (attr1 == 0) { return 1; }
+        return 0;
+    }
+    if ((l1e & 3) != 3) { return 1; }
+    var l2base = l1e & 281474976706560;
+    var l2idx = blk & 511;
+    var l2e = load64(l2base + l2idx * 8);
+    if ((l2e & 3) == 1) {
+        var ap = (l2e >> 6) & 3;
+        if (ap != 1) { return 1; }
+        var attr = (l2e >> 2) & 7;
+        if (attr == 0) { return 1; }
+        return 0;
+    }
+    if ((l2e & 3) != 3) { return 1; }
+    var l3base = l2e & 281474976706560;
+    var pidx = (va >> 12) & 511;
+    var l3e = load64(l3base + pidx * 8);
+    if ((l3e & 3) != 3) { return 1; }
+    var ap2 = (l3e >> 6) & 3;
+    if (ap2 != 1) { return 1; }
+    var attr2 = (l3e >> 2) & 7;
+    if (attr2 == 0) { return 1; }
+    return 0;
+}
+// T0 R5: kalloc ownership tags. Slot i of the 256-entry alloc table carries
+// a holder tag in the parallel owner table: 0 = kernel-internal/untracked
+// (never reclaimed, never SVC-freed), else holder principal + 1. SVC3 tags
+// the slot with the caller's principal; SVC4 frees only caller-owned slots;
+// ore_reclaim_task frees every slot owned by a dead principal. Without tags
+// any task could free another principal's live block and dead tasks would
+// drain the static pool permanently (D5 machine-resource leak).
+fn kalloc_owner_at(i: int) -> int {
+    return load64(get_kalloc_owner_tab() + i * 8);
+}
+fn kalloc_owner_set(i: int, tag: int) {
+    store64(get_kalloc_owner_tab() + i * 8, tag);
+}
+fn kalloc_slot_of(base: int) -> int {
+    var tab = get_alloc_tab();
+    var i = 0;
+    while (i < 256) {
+        if (load64(tab + i * 16) == base) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+fn ore_kalloc(size: int) -> int {
+    if (size <= 0) { return 0; }
+    var tmp = size + 15;
+    if (tmp < size) { return 0; }
+    var r = tmp & (0 - 16);
+    if (r == 0) { return 0; }
+    if (r < 0) { return 0; }
+    var tab = get_alloc_tab();
+    var slot_addr = 0;
+    var found = 0;
+    var i = 0;
+    while (i < 256) {
+        if (found == 0) {
+            var b = load64(tab + i * 16);
+            if (b == 0) {
+                slot_addr = tab + i * 16;
+                found = 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (found == 0) { return 0; }
+    var head_addr = get_kfree_head();
+    var head = load64(head_addr);
+    if (head == 0) { return 0; }
+    var prevp = head_addr;
+    var cur = head;
+    var result = 0;
+    while (cur != 0) {
+        var bsize = load64(cur);
+        if (bsize <= 0) {
+            prevp = cur + 8;
+            cur = load64(cur + 8);
+            continue;
+        }
+        if (bsize >= r) {
+            var nxt = load64(cur + 8);
+            var start = kalloc_start;
+            var end = kalloc_end;
+            if (cur < start) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            if (cur >= end) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            var block_end = cur + bsize;
+            if (block_end < cur) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            // M13.4F: the dyn pool (dyn_pool_base_val/end_val, plan-derived) is HEAP, not kalloc; never hand out overlapping frames
+            if (cur < dyn_pool_end_val() && block_end > dyn_pool_base_val()) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            if (block_end > end) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            var rend = cur + r;
+            if (rend < cur) { return 0; }
+            if (rend > end) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            if (rend > block_end) {
+                prevp = cur + 8;
+                cur = nxt;
+                continue;
+            }
+            var need = r + 16;
+            var can_split = 0;
+            if (need >= r) {
+                if (bsize >= need) {
+                    can_split = 1;
+                }
+            }
+            if (can_split == 1) {
+                var new_base = cur + r;
+                if (new_base < cur) { return 0; }
+                if (new_base < start) { return 0; }
+                if (new_base >= end) { return 0; }
+                var new_size = bsize - r;
+                if (new_size < 0) { return 0; }
+                var new_end = new_base + new_size;
+                if (new_end < new_base) { return 0; }
+                if (new_end > end) { return 0; }
+                if (new_base + 16 > end) { return 0; }
+                store64(new_base, new_size);
+                store64(new_base + 8, nxt);
+                store64(prevp, new_base);
+                result = cur;
+            } else {
+                store64(prevp, nxt);
+                result = cur;
+            }
+            if (result < start) { return 0; }
+            var rend2 = result + r;
+            if (rend2 < result) { return 0; }
+            if (rend2 > end) { return 0; }
+            store64(slot_addr, result);
+            store64(slot_addr + 8, r);
+            return result;
+        }
+        prevp = cur + 8;
+        cur = load64(cur + 8);
+    }
+    return 0;
+}
+fn ore_kfree(base: int, size: int) -> int {
+    var start = kalloc_start;
+    var end = kalloc_end;
+    if (base < start) { return -1; }
+    if (base >= end) { return -1; }
+    if ((base & 15) != 0) { return -1; }
+    if (size <= 0) { return -1; }
+    var tmp = size + 15;
+    if (tmp < size) { return -1; }
+    var r = tmp & (0 - 16);
+    if (r == 0) { return -1; }
+    if (r < 0) { return -1; }
+    var e = base + r;
+    if (e < base) { return -1; }
+    if (e > end) { return -1; }
+    var tab = get_alloc_tab();
+    var slot_addr = 0;
+    var found = 0;
+    var i = 0;
+    while (i < 256) {
+        var b = load64(tab + i * 16);
+        if (b == base) {
+            var s = load64(tab + i * 16 + 8);
+            if (s == r) {
+                slot_addr = tab + i * 16;
+                found = 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (found == 0) { return -1; }
+    store64(slot_addr, 0);
+    store64(slot_addr + 8, 0);
+    store64(base, r);
+    var head_addr = get_kfree_head();
+    var cur = load64(head_addr);
+    var prevp = head_addr;
+    while (cur != 0) {
+        if (cur > base) { break; }
+        prevp = cur + 8;
+        cur = load64(cur + 8);
+    }
+    store64(base + 8, cur);
+    store64(prevp, base);
+    var nxt = load64(base + 8);
+    if (nxt != 0) {
+        var bend = base + r;
+        if (bend == nxt) {
+            var nsize = load64(nxt);
+            if (nsize < 0) { return -1; }
+            var ns = r + nsize;
+            if (ns < r) { return -1; }
+            store64(base, ns);
+            r = ns;
+            var nnxt = load64(nxt + 8);
+            store64(base + 8, nnxt);
+        }
+    }
+    var head = load64(head_addr);
+    cur = head;
+    while (cur != 0) {
+        var csize = load64(cur);
+        if (csize < 0) { cur = load64(cur + 8); continue; }
+        var cend = cur + csize;
+        if (cend < cur) { cur = load64(cur + 8); continue; }
+        if (cend == base) {
+            var bsize = load64(base);
+            if (bsize < 0) { return -1; }
+            var nsize = csize + bsize;
+            if (nsize < csize) { return -1; }
+            store64(cur, nsize);
+            var bnext = load64(base + 8);
+            store64(cur + 8, bnext);
+            break;
+        }
+        cur = load64(cur + 8);
+    }
+    return 0;
+}
+fn fd_base(idx: int) -> int {
+    var base = get_rd_fds();
+    return base + idx * 24;
+}
+fn ore_fs_open(path: int) -> int {
+    if (path == 0) { return -1; }
+    if (pt_check_el0_rw(path) != 0) { return -1; }
+    var blob = rd_base;
+    var bsz = rd_size;
+    if (blob == 0) { return -1; }
+    var bend = blob + bsz;
+    if (bend <= blob) { return -1; }
+    var nfiles = load64(blob);
+    if (nfiles > 64) { return -1; }
+    var cursor = blob + 8;
+    var i = 0;
+    while (i < nfiles) {
+        if (cursor + 8 > bend) { return -1; }
+        var nlen = load64(cursor);
+        if (nlen == 0) { return -1; }
+        if (nlen < 0) { return -1; }
+        var name = cursor + 8;
+        var name_end = name + nlen;
+        if (name_end > bend) { return -1; }
+        var last = path + nlen - 1;
+        if (pt_check_el0_rw(last) != 0) { return -1; }
+        var eq = 1;
+        var k = 0;
+        while (k < nlen) {
+            var a = arch_mmio_read8(path + k); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+            var b = arch_mmio_read8(name + k); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+            if (a != b) { eq = 0; }
+            k = k + 1;
+        }
+        var dlen_addr = name + nlen;
+        if (dlen_addr + 8 > bend) { return -1; }
+        var dlen = load64(dlen_addr);
+        if (dlen < 0) { return -1; }
+        var dptr = dlen_addr + 8;
+        var dend = dptr + dlen;
+        if (dend > bend) { return -1; }
+        cursor = dend;
+        if (eq == 1) {
+            var fd = 0;
+            while (fd < 4) {
+                var fbase = fd_base(fd);
+                var bb = load64(fbase);
+                if (bb == 0) {
+                    store64(fbase, dptr);
+                    store64(fbase + 8, dlen);
+                    store64(fbase + 16, 0);
+                    return fd;
+                }
+                fd = fd + 1;
+            }
+            return -1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+fn ore_fs_lseek(fd: int, off: int, whence: int) -> int {
+    if (fd < 0) { return -1; }
+    if (fd >= 4) { return -1; }
+    var fbase = fd_base(fd);
+    var base = load64(fbase);
+    if (base == 0) { return -1; }
+    var sz = load64(fbase + 8);
+    var pos = load64(fbase + 16);
+    var npos = 0;
+    if (whence == 0) { npos = off; }
+    else if (whence == 1) { npos = pos + off; }
+    else { npos = sz + off; }
+    if (npos < 0) { return -1; }
+    if (npos > sz) { return -1; }
+    store64(fbase + 16, npos);
+    return npos;
+}
+fn ore_fs_read(fd: int, buf: int, len: int) -> int {
+    if (fd < 0) { return -1; }
+    if (fd >= 4) { return -1; }
+    var fbase = fd_base(fd);
+    var base = load64(fbase);
+    if (base == 0) { return -1; }
+    var sz = load64(fbase + 8);
+    var pos = load64(fbase + 16);
+    var rem = sz - pos;
+    var n = len;
+    if (n > rem) { n = rem; }
+    if (n == 0) { return 0; }
+    if (n < 0) { return -1; }
+    if (buf + n < buf) { return -1; }
+    var top = ram_top;
+    if (buf + n > top) { return -1; }
+    var first = buf >> 21;
+    var last = (buf + n - 1) >> 21;
+    var blk = first;
+    while (blk <= last) {
+        if (pt_check_el0_rw(blk << 21) != 0) { return -1; }
+        blk = blk + 1;
+    }
+    var i = 0;
+    while (i < n) {
+        var b = arch_mmio_read8(base + pos + i); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+        arch_mmio_write8(buf + i, b); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+        i = i + 1;
+    }
+    store64(fbase + 16, pos + n);
+    return n;
+}
+fn ore_fs_close(fd: int) -> int {
+    if (fd < 0) { return -1; }
+    if (fd >= 4) { return -1; }
+    var fbase = fd_base(fd);
+    store64(fbase, 0);
+    return 0;
+}
+fn ore_fs_open_auth(path: int, backingId: int) -> int {
+    if (path == 0) { return -1; }
+    if (pt_check_el0_rw(path) != 0) { return -1; }
+    var cur = current_principal();
+    var backingAuth = 0;
+    if (backingId == 0) {
+        var qi = 0;
+        var found = 0;
+        while (qi < 64) {
+            var ae = auth_entry_addr(qi);
+            if (load64(ae) == 1) {
+                // Root coverage (not exact equality): the backing entry must
+                // cover the plan-derived task-image window; whole-resource
+                // seed records legitimately exceed tight per-image bounds.
+                if (load64(ae + 16) == 2 && load64(ae + 40) == 2 && load64(ae + 48) == cur && load64(ae + AUTH_BASE_OFF()) <= task_img_base && task_img_end <= load64(ae + AUTH_END_OFF())) {
+                    backingAuth = ae;
+                    backingId = load64(ae + 8);
+                    found = 1;
+                    break;
+                }
+            }
+            qi = qi + 1;
+        }
+        // T2 I1 wire codes: authority/validity failures report -5 (Denied),
+        // distinct from mechanism failures (-1, Io) and missing files (-2).
+        if (found == 0) { return -5; }
+    } else {
+        var be = auth_find_by_id(backingId);
+        if (be == 0) { return -5; }
+        if (load64(be + 48) != cur) { return -5; }
+        if (load64(be + 16) != 2) { return -5; }
+        if (load64(be + 40) != 2) { return -5; }
+        if (load64(be + AUTH_BASE_OFF()) > task_img_base) { return -5; }
+        if (task_img_end > load64(be + AUTH_END_OFF())) { return -5; }
+        backingAuth = be;
+    }
+    var blob = rd_base;
+    var bsz = rd_size;
+    if (blob == 0) { return -1; }
+    var bend = blob + bsz;
+    if (bend <= blob) { return -1; }
+    var nfiles = load64(blob);
+    if (nfiles > 64) { return -1; }
+    var cursor = blob + 8;
+    var i = 0;
+    var foundFile = 0;
+    var fbase = 0;
+    var fsize = 0;
+    while (i < nfiles) {
+        if (cursor + 8 > bend) { return -1; }
+        var nlen = load64(cursor);
+        if (nlen == 0) { return -1; }
+        if (nlen < 0) { return -1; }
+        var name = cursor + 8;
+        var name_end = name + nlen;
+        if (name_end > bend) { return -1; }
+        var last = path + nlen - 1;
+        if (pt_check_el0_rw(last) != 0) { return -1; }
+        var term = path + nlen;
+        if (pt_check_el0_rw(term) != 0) { return -1; }
+        var eq = 1;
+        var k2 = 0;
+        while (k2 < nlen) {
+            var a = arch_mmio_read8(path + k2); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+            var b = arch_mmio_read8(name + k2); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+            if (a != b) { eq = 0; }
+            k2 = k2 + 1;
+        }
+        if (eq == 1) {
+            var termByte = arch_mmio_read8(term); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+            if (termByte != 0) { eq = 0; }
+        }
+        var dlen_addr = name + nlen;
+        if (dlen_addr + 8 > bend) { return -1; }
+        var dlen = load64(dlen_addr);
+        if (dlen < 0) { return -1; }
+        var dptr = dlen_addr + 8;
+        var dend = dptr + dlen;
+        if (dend > bend) { return -1; }
+        if (eq == 1) {
+            fbase = dptr;
+            fsize = dlen;
+            foundFile = 1;
+            break;
+        }
+        cursor = dend;
+        i = i + 1;
+    }
+    // T0 R6 / T2 I1: file-not-found is distinct (-2) from authority or
+    // validity failure (-5). The ORE VFS maps them to NotFound and Denied
+    // so missing files and denied opens are explicit, never confused with
+    // empty files or mechanism failures.
+    if (foundFile == 0) { return -2; }
+    // Exact storage root plus rd containment — mirror fd_validate bounds checks
+    // before allocating FD slot so forged sub-range is rejected at open, not
+    // just at later read/lseek (F-03 FD exhaustion).
+    var rd_b = rd_base;
+    var rd_s = rd_size;
+    if (rd_b == 0) { return -1; }
+    if (rd_s <= 0) { return -1; }
+    var rd_end = rd_b + rd_s;
+    if (rd_end < rd_b) { return -1; }
+    if (fbase < rd_b) { return -1; }
+    if (fbase + fsize > rd_end) { return -1; }
+    var abase = load64(backingAuth + AUTH_BASE_OFF());
+    var aend = load64(backingAuth + AUTH_END_OFF());
+    // abase/aend already validated root coverage above; re-check for containment
+    if (abase > task_img_base) { return -5; }
+    if (task_img_end > aend) { return -5; }
+    var auth_size = aend - abase;
+    if (fsize > auth_size) { return -5; }
+    var off = fbase - rd_b;
+    if (off < 0) { return -5; }
+    if (off + fsize > auth_size) { return -5; }
+    var liveCount = 0;
+    var si = 0;
+    while (si < 16) {
+        var se = fd_table_entry_addr(si);
+        if (load64(se) == 1) { liveCount = liveCount + 1; }
+        si = si + 1;
+    }
+    if (liveCount >= 16) { return -1; }
+    var slot = 0;
+    var sidx = 0;
+    var sfound = 0;
+    while (sidx < 16) {
+        var se2 = fd_table_entry_addr(sidx);
+        if (load64(se2) == 0) { slot = se2; sfound = 1; break; }
+        sidx = sidx + 1;
+    }
+    if (sfound == 0) { return -1; }
+    var hptr = get_fd_next_handle();
+    var handle = load64(hptr);
+    if (handle <= 0) { handle = 1; }
+    if (handle < 0) { return -1; }
+    store64(hptr, handle + 1);
+    store64(slot, 1);
+    store64(slot + 8, handle);
+    store64(slot + 16, cur);
+    store64(slot + 24, backingId);
+    store64(slot + 32, fbase);
+    store64(slot + 40, fsize);
+    store64(slot + 48, 0);
+    return handle;
+}
+fn ore_fs_lseek_auth(handle: int, off: int, whence: int) -> int {
+    var e = fd_find_by_handle(handle);
+    if (e == 0) { return -1; }
+    if (fd_validate(handle) == 0) { return -1; }
+    var sz = load64(e + 40);
+    var pos = load64(e + 48);
+    var npos = 0;
+    if (whence == 0) { npos = off; }
+    else if (whence == 1) { npos = pos + off; }
+    else if (whence == 2) { npos = sz + off; }
+    else { return -1; }
+    if (npos < 0) { return -1; }
+    if (npos > sz) { return -1; }
+    store64(e + 48, npos);
+    return npos;
+}
+fn ore_fs_read_auth(handle: int, buf: int, len: int) -> int {
+    var e = fd_find_by_handle(handle);
+    if (e == 0) { return -1; }
+    if (fd_validate(handle) == 0) { return -1; }
+    var base = load64(e + 32);
+    var sz = load64(e + 40);
+    var pos = load64(e + 48);
+    var rem = sz - pos;
+    var n = len;
+    if (n > rem) { n = rem; }
+    if (n == 0) { return 0; }
+    if (n < 0) { return -1; }
+    if (buf + n < buf) { return -1; }
+    var top = ram_top;
+    if (buf + n > top) { return -1; }
+    var firstPage = buf >> 12;
+    var lastPage = (buf + n - 1) >> 12;
+    var pg = firstPage;
+    while (pg <= lastPage) {
+        if (pt_check_el0_rw(pg << 12) != 0) { return -1; }
+        pg = pg + 1;
+    }
+    var i = 0;
+    while (i < n) {
+        var b = arch_mmio_read8(base + pos + i); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+        arch_mmio_write8(buf + i, b); // S2-LEGACY: EL1 primitive MMIO (arch.ore leaves are mechanism)
+        i = i + 1;
+    }
+    store64(e + 48, pos + n);
+    return n;
+}
+fn ore_fs_close_auth(handle: int) -> int {
+    var e = fd_find_by_handle(handle);
+    if (e == 0) { return -1; }
+    var holder = load64(e + 16);
+    if (holder != current_principal()) { return -1; }
+    store64(e, 0);
+    store64(e + 8, 0);
+    store64(e + 16, 0);
+    store64(e + 24, 0);
+    store64(e + 32, 0);
+    store64(e + 40, 0);
+    store64(e + 48, 0);
+    return 0;
+}
+fn ore_scheduler_next(cur: int) -> int {
+    var nxt = cur + 1;
+    if (nxt >= 3) { nxt = 0; }
+    var tries = 0;
+    while (tries < 3) {
+        var tcb = get_tcb(nxt);
+        var entry = tcb_load(tcb, TCB_ENTRY());
+        if (entry != 0) { return nxt; }
+        nxt = nxt + 1;
+        if (nxt >= 3) { nxt = 0; }
+        tries = tries + 1;
+    }
+    return -1;
+}
+fn ore_handle_fault(frame: int, esr: int, far: int) {
+    kuart_str("ISOL-KILL EC=");
+    kuart_hex2(esr >> 26);
+    kuart_str(" W=");
+    var wnr = (esr >> 6) & 1;
+    if (wnr == 0) { kputchar(48); } else { kputchar(49); }
+    kuart_str(" VA=0x");
+    kuart_hex8(far);
+    kputchar(10);
+    var cur = current;
+    ore_reclaim_task(cur);
+}
+fn ore_handle_stack_kill(frame: int) {
+    var sp = frame_load(frame, FRAME_SP_EL0());
+    // The sentinel contract is "STACK-KILL SP=0x...": keep that line first,
+    // then the diagnostic fields (principal, ELR, floor, frame) after it.
+    kuart_str("STACK-KILL SP=0x");
+    kuart_hex8(sp);
+    kputchar(10);
+    var elr = frame_load(frame, FRAME_ELR());
+    var cur = current;
+    kuart_str("STACK-KILL cur=");
+    kuart_hex8(cur);
+    kuart_str(" ELR=0x");
+    kuart_hex8(elr);
+    kuart_str(" floor=");
+    var tcb = get_tcb(cur);
+    kuart_hex8(tcb_load(tcb, TCB_FLOOR()));
+    kuart_str(" frame=");
+    kuart_hex8(frame);
+    kputchar(10);
+    ore_reclaim_task(cur);
+}
+fn ore_kill_current() {
+    ore_reclaim_task(current);
+}
+fn auth_init() {
+    // M13.3E: table is mechanically installed from the generated
+    // authority-init artifact via image.ore BYTES patching.
+    // Verify the installed State0 is exactly the verified AuthorityState(0)
+    // by recomputing canonical identity over ALL semantic fields and comparing
+    // to the expected hash from the ConstructionPlan.
+    var cnt = load64(get_authority_count());
+    var nid = load64(get_authority_next_id());
+    if (cnt == 0) {
+        kuart_str("AUTHORITY-INIT-FAIL: table not patched (count 0)\n");
+        while (true) {}
+    }
+    if (cnt != 22) {
+        kuart_str("AUTHORITY-INIT-FAIL: bad count ");
+        kuart_hex8(cnt);
+        kuart_str("\n");
+        while (true) {}
+    }
+    if (nid != 23) {
+        kuart_str("AUTHORITY-INIT-FAIL: bad next_id ");
+        kuart_hex8(nid);
+        kuart_str("\n");
+        while (true) {}
+    }
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        var live = auth_load(e, AUTH_LIVE_OFF());
+        if (live == 1) {
+            var id = auth_load(e, AUTH_ID_OFF());
+            if (id < 1 || id > 22) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad id\n");
+                while (true) {}
+            }
+            var kind = auth_load(e, AUTH_KIND_OFF());
+            if (kind < 0 || kind > 20) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad kind\n");
+                while (true) {}
+            }
+            var base = auth_load(e, AUTH_BASE_OFF());
+            var end = auth_load(e, AUTH_END_OFF());
+            if (base >= end) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad bounds\n");
+                while (true) {}
+            }
+            var rights = auth_load(e, AUTH_RIGHTS_OFF());
+            if (rights < 0 || rights > 5) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad rights\n");
+                while (true) {}
+            }
+            var holder = auth_load(e, AUTH_HOLDER_OFF());
+            if (holder != 0 && holder != 1 && holder != 2 && holder != 3) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad holder\n");
+                while (true) {}
+            }
+            var parent = auth_load(e, AUTH_PARENT_OFF());
+            if (parent != -1 && (parent < 1 || parent > 22)) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad parent\n");
+                while (true) {}
+            }
+            var can = auth_load(e, AUTH_CAN_DELEGATE_OFF());
+            if (can != 0 && can != 1) {
+                kuart_str("AUTHORITY-INIT-FAIL: bad can_delegate\n");
+                while (true) {}
+            }
+        }
+        i = i + 1;
+    }
+    // Verify TCB principals are valid (0..3) and match expected distinct binding
+    var t0 = get_tcb(0);
+    var p0 = tcb_load(t0, TCB_PRINCIPAL());
+    var t1 = get_tcb(1);
+    var p1 = tcb_load(t1, TCB_PRINCIPAL());
+    var t2 = get_tcb(2);
+    var p2 = tcb_load(t2, TCB_PRINCIPAL());
+    if (p0 != 1 || p1 != 2 || p2 != 3) {
+        kuart_str("AUTHORITY-INIT-FAIL: bad tcb principal\n");
+        while (true) {}
+    }
+    // Recompute canonical State0 identity over all semantic fields and compare to expected
+    var h = 1125899906842597;
+    h = h * 31 + nid;
+    // Principals: 0,1,2,3
+    h = h * 31 + 0; h = h * 31 + 1; h = h * 31 + 2; h = h * 31 + 3;
+    // Authorities sorted by id (table is already sorted by id in init)
+    i = 0;
+    while (i < AUTH_MAX()) {
+        var e2 = auth_entry_addr(i);
+        var live2 = auth_load(e2, AUTH_LIVE_OFF());
+        if (live2 == 1) {
+            h = h * 31 + auth_load(e2, AUTH_ID_OFF());
+            h = h * 31 + auth_load(e2, AUTH_KIND_OFF());
+            h = h * 31 + auth_load(e2, AUTH_BASE_OFF());
+            h = h * 31 + auth_load(e2, AUTH_END_OFF());
+            h = h * 31 + auth_load(e2, AUTH_RIGHTS_OFF());
+            h = h * 31 + auth_load(e2, AUTH_HOLDER_OFF());
+            h = h * 31 + auth_load(e2, AUTH_PARENT_OFF());
+            h = h * 31 + auth_load(e2, AUTH_CAN_DELEGATE_OFF());
+        }
+        i = i + 1;
+    }
+    var expected = authority_expected_hash;
+    if (h != expected) {
+        kuart_str("AUTHORITY-INIT-FAIL: hash mismatch exp 0x");
+        kuart_hex8(expected >> 32);
+        kuart_hex8(expected);
+        kuart_str(" got 0x");
+        kuart_hex8(h >> 32);
+        kuart_hex8(h);
+        kuart_str("\n");
+        while (true) {}
+    }
+}
+fn auth_state_hash() -> int {
+    var cnt = load64(get_authority_count());
+    var nid = load64(get_authority_next_id());
+    var h = 1125899906842597;
+    h = h * 31 + nid;
+    h = h * 31 + 0; h = h * 31 + 1; h = h * 31 + 2; h = h * 31 + 3;
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        var live = auth_load(e, AUTH_LIVE_OFF());
+        if (live == 1) {
+            h = h * 31 + auth_load(e, AUTH_ID_OFF());
+            h = h * 31 + auth_load(e, AUTH_KIND_OFF());
+            h = h * 31 + auth_load(e, AUTH_BASE_OFF());
+            h = h * 31 + auth_load(e, AUTH_END_OFF());
+            h = h * 31 + auth_load(e, AUTH_RIGHTS_OFF());
+            h = h * 31 + auth_load(e, AUTH_HOLDER_OFF());
+            h = h * 31 + auth_load(e, AUTH_PARENT_OFF());
+            h = h * 31 + auth_load(e, AUTH_CAN_DELEGATE_OFF());
+        }
+        i = i + 1;
+    }
+    return h;
+}
+// T0 R5: language-Cap root acquisition. Returns the caller's lowest live
+// authority id of the requested kind, or -1. This grants nothing: only
+// rows with holder == current principal are ever returned, and every use
+// of the id re-validates live+holder+kind+rights+range. kind follows the
+// RK_* registry in machine.ore (8 = RK_DEVICE_UART).
+fn auth_root(kind: int) -> int {
+    var cur = current_principal();
+    // T0 R6: prefer a delegable provisioning root (can_delegate == 1):
+    // endpoint mappings (e.g. the task's own RW image row) are intentionally
+    // locked, while delegable rows (heap, task-RO storage root) are the ones
+    // derivation and mediated opens build on. Falls back to the lowest live
+    // row of the kind (e.g. UART, which has exactly one).
+    var best = -1;
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        if (auth_load(e, AUTH_LIVE_OFF()) == 1) {
+            var eid = auth_load(e, AUTH_ID_OFF());
+            if (auth_load(e, AUTH_KIND_OFF()) == kind && auth_load(e, AUTH_HOLDER_OFF()) == cur && auth_load(e, AUTH_CAN_DELEGATE_OFF()) == 1) {
+                if (best == -1 || eid < best) { best = eid; }
+            }
+        }
+        i = i + 1;
+    }
+    if (best != -1) { return best; }
+    var j = 0;
+    while (j < AUTH_MAX()) {
+        var f = auth_entry_addr(j);
+        if (auth_load(f, AUTH_LIVE_OFF()) == 1) {
+            var fid = auth_load(f, AUTH_ID_OFF());
+            if (auth_load(f, AUTH_KIND_OFF()) == kind && auth_load(f, AUTH_HOLDER_OFF()) == cur) {
+                if (best == -1 || fid < best) { best = fid; }
+            }
+        }
+        j = j + 1;
+    }
+    return best;
+}
+// T0 R5: truthful Cap introspection over live AuthorityState (fail-closed).
+// sel: 0 valid (1/0), 1 rights, 2 base, 3 end. A dead/foreign id reports
+// valid 0 and -1 for metadata: stale rows can never be resurrected into
+// usable authority through this query.
+fn auth_query(id: int, sel: int) -> int {
+    var cur = current_principal();
+    var e = auth_find_by_id(id);
+    if (e == 0) {
+        if (sel == 0) { return 0; }
+        return -1;
+    }
+    if (auth_load(e, AUTH_HOLDER_OFF()) != cur) {
+        if (sel == 0) { return 0; }
+        return -1;
+    }
+    if (sel == 0) { return 1; }
+    if (sel == 1) { return auth_load(e, AUTH_RIGHTS_OFF()); }
+    if (sel == 2) { return auth_load(e, AUTH_BASE_OFF()); }
+    if (sel == 3) { return auth_load(e, AUTH_END_OFF()); }
+    if (sel == 4) { return auth_load(e, AUTH_END_OFF()) - auth_load(e, AUTH_BASE_OFF()); }
+    return -1;
+}
+// T0 R5: shared MMIO authority predicate. A presented Cap id authorizes a
+// device access iff it resolves to a live row held by the caller, of
+// RK_DEVICE_UART kind, with addr inside [base, end). Stores additionally
+// require DEVICE_RW rights; loads accept DEVICE_RW or attenuated RO.
+fn mmio_auth_check(id: int, addr: int, isStore: int) -> int {
+    var cur = current_principal();
+    var e = auth_find_by_id(id);
+    if (e == 0) { return 0; }
+    if (auth_load(e, AUTH_HOLDER_OFF()) != cur) { return 0; }
+    if (auth_load(e, AUTH_KIND_OFF()) != 8) { return 0; }
+    if (addr < auth_load(e, AUTH_BASE_OFF())) { return 0; }
+    if (addr + 4 > auth_load(e, AUTH_END_OFF())) { return 0; }
+    var rights = auth_load(e, AUTH_RIGHTS_OFF());
+    if (isStore == 1) {
+        if (rights != 3) { return 0; }
+    } else {
+        if (rights != 3 && rights != 2) { return 0; }
+    }
+    return 1;
+}
+// T0 R5: mediated device loads/stores for EL0. The UART mapping is EL1-only
+// (M13.5 PT), so this SVC is the only EL0-reachable MMIO path; every access
+// passes mmio_auth_check. Returns the value, or -1 when unauthorized.
+// (-1 is fail-closed here: PL011 status/data registers never read all-ones
+// in this configuration, and the R5 gate proves effect-absence for stores.)
+fn mmio_load_auth(id: int, addr: int) -> int {
+    if (mmio_auth_check(id, addr, 0) == 0) { return -1; }
+    return arch_mmio_read32(addr);
+}
+fn mmio_store_auth(id: int, addr: int, val: int) -> int {
+    if (mmio_auth_check(id, addr, 1) == 0) { return -1; }
+    arch_mmio_write32(addr, val);
+    return 0;
+}
+fn auth_derive(parentId: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int {
+    var cur = current_principal();
+    // T0 R5: holder -1 names the caller's own principal (language cap_derive
+    // always derives for self; passing another principal's id here would be
+    // a confused-deputy grant). Additive: -1 previously failed the 0..3
+    // range check, so no previously-valid call changes meaning.
+    if (holder == -1) { holder = cur; }
+    var parent = auth_find_by_id(parentId);
+    if (parent == 0) { return -1; }
+    var pholder = auth_load(parent, AUTH_HOLDER_OFF());
+    if (cur != pholder) { return -1; }
+    var pcan = auth_load(parent, AUTH_CAN_DELEGATE_OFF());
+    if (pcan != 1) { return -1; }
+    var pres = auth_load(parent, AUTH_KIND_OFF());
+    var pbase = auth_load(parent, AUTH_BASE_OFF());
+    var pend = auth_load(parent, AUTH_END_OFF());
+    var prights = auth_load(parent, AUTH_RIGHTS_OFF());
+    // holder must be a valid Principal (0..3 for current seed: kernel, task_a, task_b, compiler)
+    // This must match the pure model's principal set, not an arbitrary 0..10 range.
+    if (holder != 0 && holder != 1 && holder != 2 && holder != 3) { return -1; }
+    if (base >= end) { return -1; }
+    if (base < pbase || end > pend) { return -1; }
+    if (rights < 0 || rights > 5) { return -1; }
+    var ok = 0;
+    if (prights == rights) { ok = 1; }
+    else if (rights == 2 && (prights == 0 || prights == 1)) { ok = 1; }
+    if (ok == 0) { return -1; }
+    if (canDelegate != 0 && canDelegate != 1) { return -1; }
+    if (canDelegate == 1 && pcan == 0) { return -1; }
+    var next_id = load64(get_authority_next_id());
+    var count = load64(get_authority_count());
+    if (count >= AUTH_MAX()) { return -1; }
+    if (next_id < 0) { return -1; }
+    if (auth_find_by_id(next_id) != 0) { return -1; }
+    var idx = 0;
+    var found = 0;
+    var eaddr = 0;
+    while (idx < AUTH_MAX()) {
+        var e = auth_entry_addr(idx);
+        var live = auth_load(e, AUTH_LIVE_OFF());
+        if (live == 0) { eaddr = e; found = 1; break; }
+        idx = idx + 1;
+    }
+    if (found == 0) { return -1; }
+    auth_store(eaddr, AUTH_LIVE_OFF(), 1);
+    auth_store(eaddr, AUTH_ID_OFF(), next_id);
+    auth_store(eaddr, AUTH_KIND_OFF(), pres);
+    auth_store(eaddr, AUTH_BASE_OFF(), base);
+    auth_store(eaddr, AUTH_END_OFF(), end);
+    auth_store(eaddr, AUTH_RIGHTS_OFF(), rights);
+    auth_store(eaddr, AUTH_HOLDER_OFF(), holder);
+    auth_store(eaddr, AUTH_PARENT_OFF(), parentId);
+    auth_store(eaddr, AUTH_CAN_DELEGATE_OFF(), canDelegate);
+    store64(get_authority_next_id(), next_id + 1);
+    store64(get_authority_count(), count + 1);
+    return next_id;
+}
+fn auth_revoke(targetId: int) -> int {
+    var cur = current_principal();
+    var target = auth_find_by_id(targetId);
+    if (target == 0) { return -1; }
+    var tholder = auth_load(target, AUTH_HOLDER_OFF());
+    if (cur != tholder) { return -1; }
+    dyn_unmap_for_auth(targetId);
+    if (dyn_tables_ready() != 0) {
+        var j = 0;
+        while (j < DYN_ALLOC_MAX()) {
+            var ae = dyn_alloc_entry_addr(j);
+            if (load64(ae + DYN_ALLOC_LIVE()) == 1) {
+                var aid = load64(ae + DYN_ALLOC_ID());
+                if (aid != targetId && is_descendant_kern(aid, targetId) == 1) {
+                    var b = load64(ae + DYN_ALLOC_BASE());
+                    var s = load64(ae + DYN_ALLOC_SIZE());
+                    zero_range(b, s);
+                    dyn_pool_free(b, s);
+                    store64(ae + DYN_ALLOC_LIVE(), 0);
+                }
+            }
+            j = j + 1;
+        }
+    }
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        var live = auth_load(e, AUTH_LIVE_OFF());
+        if (live == 1) {
+            var eid = auth_load(e, AUTH_ID_OFF());
+            if (eid != targetId && is_descendant_kern(eid, targetId) == 1) {
+                auth_store(e, AUTH_LIVE_OFF(), 0);
+                var cnt = load64(get_authority_count());
+                store64(get_authority_count(), cnt - 1);
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn auth_destroy_subtree(targetId: int) {
+    // Kernel-internal subtree destruction: unmaps pages, zeroes and returns
+    // pool blocks, kills the target authority and all descendants. No
+    // holder gate — the caller must own the policy decision (SVC dispatch
+    // checks holders; the T0 abort-container owner acts with EL1 authority
+    // over a dead principal's containers).
+    dyn_unmap_for_auth(targetId);
+    if (dyn_tables_ready() != 0) {
+        var j = 0;
+        while (j < DYN_ALLOC_MAX()) {
+            var ae = dyn_alloc_entry_addr(j);
+            if (load64(ae + DYN_ALLOC_LIVE()) == 1) {
+                var aid = load64(ae + DYN_ALLOC_ID());
+                if (aid == targetId || is_descendant_kern(aid, targetId) == 1) {
+                    var b = load64(ae + DYN_ALLOC_BASE());
+                    var s = load64(ae + DYN_ALLOC_SIZE());
+                    zero_range(b, s);
+                    dyn_pool_free(b, s);
+                    store64(ae + DYN_ALLOC_LIVE(), 0);
+                }
+            }
+            j = j + 1;
+        }
+    }
+    var i = 0;
+    while (i < AUTH_MAX()) {
+        var e = auth_entry_addr(i);
+        var live = auth_load(e, AUTH_LIVE_OFF());
+        if (live == 1) {
+            var eid = auth_load(e, AUTH_ID_OFF());
+            if (eid == targetId || is_descendant_kern(eid, targetId) == 1) {
+                auth_store(e, AUTH_LIVE_OFF(), 0);
+                var cnt = load64(get_authority_count());
+                store64(get_authority_count(), cnt - 1);
+            }
+        }
+        i = i + 1;
+    }
+}
+fn auth_destroy(targetId: int) -> int {
+    var cur = current_principal();
+    var target = auth_find_by_id(targetId);
+    if (target == 0) { return -1; }
+    var tholder = auth_load(target, AUTH_HOLDER_OFF());
+    if (cur != tholder) { return -1; }
+    auth_destroy_subtree(targetId);
+    return 0;
+}
+// T0 abort-container owner (R1 + fatal-R4): the single final reclamation
+// for a dying task. Policy: a LIVE -> DEAD transition performs exactly this
+// owner exactly once per death cause; the owner itself is idempotent (every
+// loop keys on live bits, the death mark re-store is the same 0), so a
+// repeated termination cannot double-reclaim. Normal exit, panic, explicit
+// kill, stack kill, and fatal user faults share this owner — they differ
+// only in CAUSE (diagnostic), never in cleanup ownership. Language
+// destructors are NOT run here; machine-owned containers are reclaimed
+// whole. Containers covered: production FDs, authority subtrees (+ their
+// DYN allocations/mappings side effects), stray DYN mappings still keyed to
+// the dead principal, the principal's mbox slot, and the scheduler slot
+// (authoritative death mark, last). NOT covered: kalloc blocks (no holder
+// key — see R5), the task's statically partitioned image/heap/PT region
+// (whole-container: slots are static with no reuse, so nothing dynamic
+// leaks there).
+fn ore_reclaim_task(taskIdx: int) {
+    var princ = tcb_load(get_tcb(taskIdx), TCB_PRINCIPAL());
+    var i = 0;
+    while (i < 16) {
+        var e = fd_table_entry_addr(i);
+        if (load64(e) == 1 && load64(e + 16) == princ) {
+            store64(e, 0);
+            store64(e + 8, 0);
+            store64(e + 16, 0);
+            store64(e + 24, 0);
+            store64(e + 32, 0);
+            store64(e + 40, 0);
+            store64(e + 48, 0);
+        }
+        i = i + 1;
+    }
+    // T0 R5: reclaim the dead principal's kalloc blocks (tagged princ+1 by
+    // SVC3). Untagged kernel-internal blocks are never touched. This closes
+    // the D5 machine-resource leak the R1 owner previously left open.
+    var tab = get_alloc_tab();
+    var q = 0;
+    while (q < 256) {
+        if (kalloc_owner_at(q) == princ + 1) {
+            var qb = load64(tab + q * 16);
+            var qs = load64(tab + q * 16 + 8);
+            if (qb != 0 && ore_kfree(qb, qs) == 0) { kalloc_owner_set(q, 0); }
+        }
+        q = q + 1;
+    }
+    var k = 0;
+    while (k < AUTH_MAX()) {
+        var a = auth_entry_addr(k);
+        if (load64(a + AUTH_LIVE_OFF()) == 1 && load64(a + AUTH_HOLDER_OFF()) == princ) {
+            auth_destroy_subtree(load64(a + AUTH_ID_OFF()));
+        }
+        k = k + 1;
+    }
+    if (dyn_tables_ready() != 0) {
+        var m = 0;
+        while (m < DYN_MAP_MAX()) {
+            var me = dyn_map_entry_addr(m);
+            if (load64(me + DYN_MAP_LIVE()) == 1 && load64(me + DYN_MAP_HOLDER()) == princ) {
+                dyn_unmap_pages(load64(me + DYN_MAP_VADDR()), load64(me + DYN_MAP_SIZE()));
+                store64(me + DYN_MAP_LIVE(), 0);
+            }
+            m = m + 1;
+        }
+    }
+    var mb = mbox_entry_addr(princ);
+    if (mb != 0) {
+        store64(mb, 0);
+        store64(mb + 8, 0);
+    }
+    tcb_store(get_tcb(taskIdx), TCB_ENTRY(), 0);
+}
+fn ore_handle_syscall(frame: int) {
+    var n = frame_load(frame, FRAME_X8());
+    if (n == 1) {
+        var c = frame_load(frame, FRAME_X0());
+        if (has_uart_authority() == 1) {
+            kputchar(c);
+            frame_store(frame, FRAME_X0(), 0);
+        } else {
+            frame_store(frame, FRAME_X0(), -1);
+        }
+        return;
+    }
+    if (n == 2) {
+        ore_kill_current();
+        return;
+    }
+    if (n == 3) {
+        var sz = frame_load(frame, FRAME_X0());
+        var r = ore_kalloc(sz);
+        // T0 R5: tag the slot with the caller's principal so death reclaims
+        // it and SVC4 can enforce owner-only free.
+        if (r != 0) {
+            var slot3 = kalloc_slot_of(r);
+            if (slot3 >= 0) { kalloc_owner_set(slot3, current_principal() + 1); }
+        }
+        frame_store(frame, FRAME_X0(), r);
+        return;
+    }
+    if (n == 4) {
+        var base = frame_load(frame, FRAME_X0());
+        var sz = frame_load(frame, FRAME_X1());
+        // T0 R5: owner-only free. Untagged (kernel-internal) or
+        // foreign-owned slots refuse; the tag clears only on success.
+        var slot4 = kalloc_slot_of(base);
+        if (slot4 < 0) { frame_store(frame, FRAME_X0(), -1); return; }
+        if (kalloc_owner_at(slot4) != current_principal() + 1) {
+            frame_store(frame, FRAME_X0(), -1);
+            return;
+        }
+        var r2 = ore_kfree(base, sz);
+        if (r2 == 0) { kalloc_owner_set(slot4, 0); }
+        frame_store(frame, FRAME_X0(), r2);
+        return;
+    }
+    // T0 R6-RETIRED: SVC 5-8 (legacy open/lseek/read/close aliases) are
+    // dead. The authority-mediated owners (16/19/20/21) are the only file
+    // paths; these aliases fail closed. No normal runtime caller, no
+    // compiler-generated caller, and no production consumer may reach
+    // them (R6 path-use gate enforces). Delete — do not resurrect.
+    if (n == 5) {
+        frame_store(frame, FRAME_X0(), -1);
+        return;
+    }
+    if (n == 6) {
+        frame_store(frame, FRAME_X0(), -1);
+        return;
+    }
+    if (n == 7) {
+        frame_store(frame, FRAME_X0(), -1);
+        return;
+    }
+    if (n == 8) {
+        frame_store(frame, FRAME_X0(), -1);
+        return;
+    }
+    if (n == 9) {
+        // T0 R6: one truthful auth_derive ABI — six positional args. The
+        // historical bit-8 packing of canDelegate into the rights word is
+        // retired: every in-tree caller passes a plain rights word with the
+        // sixth arg carrying delegation, so positional read changes no
+        // previously-valid call.
+        var parent = frame_load(frame, FRAME_X0());
+        var holder = frame_load(frame, FRAME_X1());
+        var base = frame_load(frame, FRAME_X2());
+        var end = frame_load(frame, FRAME_X3());
+        var rights = frame_load(frame, FRAME_X4()) & 255;
+        var canDel = frame_load(frame, FRAME_X5());
+        var r = auth_derive(parent, holder, base, end, rights, canDel);
+        frame_store(frame, FRAME_X0(), r);
+        return;
+    }
+    if (n == 10) {
+        var tid = frame_load(frame, FRAME_X0());
+        var r6 = auth_revoke(tid);
+        frame_store(frame, FRAME_X0(), r6);
+        return;
+    }
+    if (n == 11) {
+        var tid2 = frame_load(frame, FRAME_X0());
+        var r7 = auth_destroy(tid2);
+        frame_store(frame, FRAME_X0(), r7);
+        return;
+    }
+    if (n == 12) {
+        var h = auth_state_hash();
+        frame_store(frame, FRAME_X0(), h);
+        // Also store high part? For now just low 64 bits
+        frame_store(frame, FRAME_X1(), h >> 32);
+        return;
+    }
+    if (n == 13) {
+        var parent = frame_load(frame, FRAME_X0());
+        var holder = frame_load(frame, FRAME_X1());
+        var sz = frame_load(frame, FRAME_X2());
+        var pr = frame_load(frame, FRAME_X3());
+        // canDelegate is the 5th syscall argument (X4); the dyn_memory_proof
+        // P5/M13.4G delegations pass it there and the derived child must be
+        // creatable. Reading it from bit 8 of the rights word would silently
+        // zero it (the rights word carries only rights).
+        var canDel = frame_load(frame, FRAME_X4());
+        var rights = pr & 255;
+        var r = dyn_alloc_with_auth(parent, holder, sz, rights, canDel);
+        frame_store(frame, FRAME_X0(), r);
+        if (r != -1) {
+            var ae = dyn_alloc_find(r);
+            if (ae != 0) {
+                var base = load64(ae + DYN_ALLOC_BASE());
+                frame_store(frame, FRAME_X1(), base);
+            }
+        }
+        return;
+    }
+    if (n == 14) {
+        var aid = frame_load(frame, FRAME_X0());
+        var va = frame_load(frame, FRAME_X1());
+        var sz2 = frame_load(frame, FRAME_X2());
+        var pr2 = frame_load(frame, FRAME_X3());
+        var rights2 = pr2 & 255;
+        var r2 = dyn_map_with_auth(aid, va, sz2, rights2);
+        frame_store(frame, FRAME_X0(), r2);
+        return;
+    }
+    if (n == 15) {
+        var aid3 = frame_load(frame, FRAME_X0());
+        var r3 = dyn_free_with_auth(aid3);
+        frame_store(frame, FRAME_X0(), r3);
+        return;
+    }
+    if (n == 16) {
+        var path16 = frame_load(frame, FRAME_X0());
+        var aid16 = frame_load(frame, FRAME_X1());
+        var r16 = ore_fs_open_auth(path16, aid16);
+        frame_store(frame, FRAME_X0(), r16);
+        return;
+    }
+    if (n == 17) {
+        var tgt = frame_load(frame, FRAME_X0());
+        var cmd17 = frame_load(frame, FRAME_X1());
+        var arg17 = frame_load(frame, FRAME_X2());
+        var r17 = mbox_send(tgt, cmd17, arg17);
+        frame_store(frame, FRAME_X0(), r17);
+        return;
+    }
+    if (n == 18) {
+        var r18 = mbox_recv();
+        frame_store(frame, FRAME_X0(), r18);
+        return;
+    }
+    if (n == 19) {
+        var h19 = frame_load(frame, FRAME_X0());
+        var o19 = frame_load(frame, FRAME_X1());
+        var w19 = frame_load(frame, FRAME_X2());
+        var r19 = ore_fs_lseek_auth(h19, o19, w19);
+        frame_store(frame, FRAME_X0(), r19);
+        return;
+    }
+    if (n == 20) {
+        var h20 = frame_load(frame, FRAME_X0());
+        var b20 = frame_load(frame, FRAME_X1());
+        var l20 = frame_load(frame, FRAME_X2());
+        var r20 = ore_fs_read_auth(h20, b20, l20);
+        frame_store(frame, FRAME_X0(), r20);
+        return;
+    }
+    if (n == 21) {
+        var h21 = frame_load(frame, FRAME_X0());
+        var r21 = ore_fs_close_auth(h21);
+        frame_store(frame, FRAME_X0(), r21);
+        return;
+    }
+    if (n == 23) {
+        var kind23 = frame_load(frame, FRAME_X0());
+        var r23 = auth_root(kind23);
+        frame_store(frame, FRAME_X0(), r23);
+        return;
+    }
+    if (n == 24) {
+        var qid24 = frame_load(frame, FRAME_X0());
+        var sel24 = frame_load(frame, FRAME_X1());
+        var r24 = auth_query(qid24, sel24);
+        frame_store(frame, FRAME_X0(), r24);
+        return;
+    }
+    if (n == 25) {
+        var mid25 = frame_load(frame, FRAME_X0());
+        var addr25 = frame_load(frame, FRAME_X1());
+        var r25 = mmio_load_auth(mid25, addr25);
+        frame_store(frame, FRAME_X0(), r25);
+        return;
+    }
+    if (n == 26) {
+        var mid26 = frame_load(frame, FRAME_X0());
+        var addr26 = frame_load(frame, FRAME_X1());
+        var val26 = frame_load(frame, FRAME_X2());
+        var r26 = mmio_store_auth(mid26, addr26, val26);
+        frame_store(frame, FRAME_X0(), r26);
+        return;
+    }
+    if (n == 27) {
+        // T2 I2: read-only monotonic machine fact (CNTPCT_EL0 ticks). No
+        // authority row: time is observable, not a gated resource, and the
+        // returned value is a raw counter with no kernel policy attached.
+        var t27 = arch_read_timer();
+        frame_store(frame, FRAME_X0(), t27);
+        return;
+    }
+    if (n == 28) {
+        // T2 I2: counter frequency (CNTFRQ_EL0 Hz), the denominator of the
+        // ORE-owned ticks -> nanoseconds conversion.
+        var f28 = arch_read_timer_freq();
+        frame_store(frame, FRAME_X0(), f28);
+        return;
+    }
+    kputchar(63);
+    frame_store(frame, FRAME_X0(), -1);
+}
+fn ore_check_stack(frame: int) -> int {
+    var sp = frame_load(frame, FRAME_SP_EL0());
+    var cur = current;
+    var tcb = get_tcb(cur);
+    var floor = tcb_load(tcb, TCB_FLOOR());
+    if (floor == 0) { return 0; }
+    if (sp < floor) {
+        kuart_str("STACK-KILL SP=0x");
+        kuart_hex8(sp);
+        kuart_str(" cur=");
+        kuart_hex8(cur);
+        kuart_str(" floor=0x");
+        kuart_hex8(floor);
+        kuart_str("\n");
+        ore_handle_stack_kill(frame);
+        return 1;
+    }
+    return 0;
+}
+fn ore_dispatch_sync(frame: int, esr: int, far: int) {
+    var ec = esr >> 26;
+    if (ec != 21) {
+        var spsr = frame_load(frame, FRAME_SPSR());
+        var m = spsr & 15;
+        if (m == 0) {
+            ore_handle_fault(frame, esr, far);
+        } else {
+            kuart_str("KERNEL-FAULT EC=");
+            kuart_hex2(ec);
+            kuart_str(" FAR=0x");
+            kuart_hex8(far);
+            kuart_str(" ELR=0x");
+            var elr = frame_load(frame, FRAME_ELR());
+            kuart_hex8(elr);
+            kputchar(10);
+            while (true) {}
+        }
+        return;
+    }
+    ore_handle_syscall(frame);
+}

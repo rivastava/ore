@@ -1,0 +1,42 @@
+// SLP rollback: stores to DIFFERENT bases are not pairable
+// (the validator rejects slp-store-base-mismatch); the kernel stays
+// scalar and lane-exact. No vector instructions may appear in the
+// output. Expected: T3-SLP-XBASE-MATCH + RC=0.
+fn main() -> int {
+    var bad = 0;
+    var a = new Arr(4);
+    var b = new Arr(4);
+    var c = new Arr(4);
+    var e = new Arr(4);
+    a[0] = 10;
+    a[1] = 20;
+    b[0] = 1;
+    b[1] = 2;
+    c[1] = 999;
+    c[0] = a[0] + b[0];
+    e[1] = a[1] + b[1];
+    if (c[0] != 11) {
+        print("MISMATCH x0 ");
+        print(c[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (c[1] != 999) {
+        print("MISMATCH x1 ");
+        print(c[1]);
+        print("\n");
+        bad = 1;
+    }
+    if (e[1] != 22) {
+        print("MISMATCH xe ");
+        print(e[1]);
+        print("\n");
+        bad = 1;
+    }
+    if (bad == 0) {
+        print("T3-SLP-XBASE-MATCH\n");
+    } else {
+        print("T3-SLP-XBASE-MISMATCH\n");
+    }
+    return bad;
+}

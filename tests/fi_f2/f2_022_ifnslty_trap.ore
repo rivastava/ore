@@ -1,0 +1,19 @@
+// FI-REQ-022 T1a negative (Slice-enforced IFn extent): indexing the
+// slty word array out of bounds must trap at runtime via the Slice
+// bound (length travels with the field value), not read adjacent memory.
+// In-bounds access (5) must keep working. The invalid index is dynamic
+// so only the runtime check can catch it.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+fn main() -> int {
+    var f = IFn("tprobe", 0, 0, 4, 4, 4,
+        slice_from_ptr(new Arr(4), 4), 0, slice_from_ptr(new Arr(4), 4), slice_from_ptr(new Arr(4), 4), slice_from_ptr(new Arr(4), 4),
+        null, 0, null, 0);
+    f.slty[1] = 5;
+    print(f.slty[1]);
+    var i = 9;
+    print(f.slty[i]);
+    return 0;
+}

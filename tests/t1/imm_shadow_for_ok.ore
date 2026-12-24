@@ -1,0 +1,12 @@
+// imm_shadow_for_ok.ore — a for-init var may shadow an outer let; the
+// step assigns the inner var. Must print 3,77.
+fn main() -> int {
+    let i = 77;
+    var t = 0;
+    for (var i = 0; i < 3; i = i + 1) {
+        t = t + i;
+    }
+    print(t);
+    print(i);
+    return 0;
+}

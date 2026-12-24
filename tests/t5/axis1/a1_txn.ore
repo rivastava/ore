@@ -1,0 +1,22 @@
+// a1_txn: explicit multi-row txn, rollback absence, commit presence,
+// txn misuse codes, maxid restore after abort.
+#include "sql.ore"
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_txn.db", "build/t5/a1_txn.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    print(sql_exec(&mut db, &mut sess, "BEGIN"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (5, 1, 2)"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (6, 3, 4)"));
+    print(sql_exec(&mut db, &mut sess, "ROLLBACK"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 5"));
+    print(sql_exec(&mut db, &mut sess, "BEGIN"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (5, 1, 2)"));
+    print(sql_exec(&mut db, &mut sess, "COMMIT"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 5"));
+    print(sql_exec(&mut db, &mut sess, "COMMIT"));
+    print(sql_exec(&mut db, &mut sess, "BEGIN"));
+    print(sql_exec(&mut db, &mut sess, "BEGIN"));
+    print(sql_exec(&mut db, &mut sess, "ROLLBACK"));
+    return 0;
+}

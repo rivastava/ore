@@ -1,0 +1,38 @@
+// P9b: include-order permutation leg B (vfs then string; ord_mod_b then ord_mod_a). Must behave
+// byte-identically to leg A (N6: include order cannot alter selection).
+#include "../../stdlib/vfs.ore"
+#include "../../stdlib/string.ore"
+#include "ord_mod_b.ore"
+#include "ord_mod_a.ore"
+enum QryA {
+    Hit(v: int),
+    Miss
+}
+enum QryB {
+    Hit(v: int),
+    Miss
+}
+fn ord_use_a(x: OrdA) -> int {
+    match (x) {
+        Pick(v) => { return v + 100; }
+        Other => { return 1; }
+    }
+}
+fn main() -> int {
+    var a: QryA = Hit(42);
+    match (a) {
+        Hit(v) => { print(v); }
+        Miss => { print(0); }
+    }
+    var sr = string_from_str("ok");
+    match (sr) {
+        SOk(s) => { print(string_len(&s)); }
+        SErr(e) => { print(e); return 1; }
+    }
+    // P9c: shared spelling 'Pick' across two included modules. The
+    // annotation and parameter type select OrdA in both include orders;
+    // resolving by first declaration would let include order decide.
+    var pick: OrdA = Pick(7);
+    print(ord_use_a(pick));
+    return 0;
+}

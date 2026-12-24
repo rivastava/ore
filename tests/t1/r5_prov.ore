@@ -1,0 +1,408 @@
+// r5_prov.ore -- T1 R5 ownership/allocator/zero-alloc census (QEMU-only).
+// Whole-heap census is freestanding truth (hosted malloc_size on foreign
+// pointers is UB); mirrors the R3/R4 split. Owning-value destruction,
+// move/return/reassignment, Heap/Arena policy, failure preservation,
+// early-drop drain cleanup, and zero-allocation traversal are pinned
+// here. Census discipline: callee scopes do the work (matches live in
+// callees or not at all), FAIL-only prints, no copyable nominals on
+// measured paths, every check runs after all values it measures are
+// dead. Each block ends with pass = pass + 1; exact count pinned.
+#include "../../stdlib/iter.ore"
+extern fn heap_live_bytes() -> int;
+extern fn heap_nalloc() -> int;
+
+fn mkv(v: int) -> String {
+    var s = string_new();
+    var d = v;
+    var tmp = vec_new_int();
+    while (d > 0) {
+        vec_push_int(&mut tmp, 48 + (d % 10));
+        d = d / 10;
+    }
+    var i = tmp.len - 1;
+    while (i >= 0) {
+        if (string_push_byte_unchecked(&mut s, vec_get_int(&tmp, i)) != 0) {
+            var z: ptr = null;
+            checked_write(null, 0, 0, 0);
+        }
+        i = i - 1;
+    }
+    vec_destroy_int(tmp);
+    return s;
+}
+
+// C1: strmap insert-20 + destroy balances (callee scope, no destroy).
+fn c1use() -> int {
+    var sm = strmap_new();
+    var k = 0;
+    while (k < 20) {
+        var s = mkv(k * k + 1);
+        if (strmap_put(&mut sm, k, s) != 0) { return 1; }
+        k = k + 1;
+    }
+    if (strmap_len(&sm) != 20) { return 1; }
+    return 0;
+}
+
+// C1b: strmap replace churn (fitting + non-fitting) balances.
+fn c1buse() -> int {
+    var sm = strmap_new();
+    var k = 0;
+    while (k < 10) {
+        var s = mkv(k + 1);
+        if (strmap_put(&mut sm, k, s) != 0) { return 1; }
+        k = k + 1;
+    }
+    var r = 0;
+    while (r < 10) {
+        k = 0;
+        while (k < 10) {
+            var s = mkv(r * 1000 + k * k);
+            if (strmap_put(&mut sm, k, s) != 1) { return 1; }
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    if (strmap_len(&sm) != 10) { return 1; }
+    return 0;
+}
+
+// C1c: strmap removes + destroy balances. Verification in callee.
+fn c1cverify(sm: &IntStrMap) -> int {
+    var k = 10;
+    while (k < 20) {
+        var got = strmap_get(sm, k);
+        match (got) {
+            SOk(s) => { string_destroy(s); }
+            SErr(e) => { return 1; }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn c1cuse() -> int {
+    var sm = strmap_new();
+    var k = 0;
+    while (k < 20) {
+        var s = mkv(k + 5);
+        if (strmap_put(&mut sm, k, s) != 0) { return 1; }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 10) {
+        var rm = strmap_remove(&mut sm, k);
+        match (rm) {
+            SOk(s) => { string_destroy(s); }
+            SErr(e) => { return 1; }
+        }
+        k = k + 1;
+    }
+    if (strmap_len(&sm) != 10) { return 1; }
+    if (c1cverify(&sm) != 0) { return 1; }
+    return 0;
+}
+
+// C2: intmap pass-by-value destroy + return transfer + reassignment.
+fn c2destroy(m: IntMap) -> int {
+    return 0;
+}
+
+fn c2mk() -> IntMap {
+    var m = intmap_new();
+    intmap_put(&mut m, 1, 10);
+    intmap_put(&mut m, 2, 20);
+    return m;
+}
+
+// Value-transfer correctness for IntMap lives in the functional
+// family (r5_map, hosted+QEMU differential). Census scopes never
+// construct a generic Result (copyable task-lifetime shells, T0
+// doctrine); they pin owning balance through lens/cap/probes/drop.
+
+fn c2reas(base: int) -> int {
+    var m = c2mk();
+    var before = heap_live_bytes();
+    var t = c2mk();
+    var after_t = heap_live_bytes();
+    m = t;
+    var after = heap_live_bytes();
+    if (after_t - after != before - base) { return 1; }
+    return 0;
+}
+
+// C2b: strmap return transfer arrives intact (callee-verified).
+fn c2bmk() -> IntStrMap {
+    var sm = strmap_new();
+    var s = mkv(42);
+    strmap_put(&mut sm, 9, s);
+    return sm;
+}
+
+fn c2bverify(sm: &IntStrMap) -> int {
+    var got = strmap_get(sm, 9);
+    match (got) {
+        SOk(s) => {
+            if (string_len(&s) != 2) { return 1; }
+            string_destroy(s);
+        }
+        SErr(e) => { return 1; }
+    }
+    return 0;
+}
+
+// C3: arena lifecycle (int + str maps, full + -2 preserved).
+// IntMap verification uses len/probes (plain ints); StrMap values
+// verify through dedicated-owning gets (per-scope managed).
+fn c3verify(ma: &IntMap) -> int {
+    if (intmap_len(ma) != 8) { return 1; }
+    return 0;
+}
+
+fn c3sverify(ms: &IntStrMap) -> int {
+    var got = strmap_get(ms, 4);
+    match (got) {
+        SOk(s) => {
+            if (string_len(&s) != 1) { return 1; }
+            string_destroy(s);
+        }
+        SErr(e) => { return 1; }
+    }
+    return 0;
+}
+
+fn c3use() -> int {
+    region ar1 {
+        var ma = intmap_new_in(ar1, 8);
+        var k = 0;
+        while (k < 8) {
+            if (intmap_put(&mut ma, k, k * 2) != 0) { return 1; }
+            k = k + 1;
+        }
+        if (intmap_put(&mut ma, 99, 1) != -2) { return 1; }
+        if (c3verify(&ma) != 0) { return 1; }
+    }
+    region ar2 {
+        var ms = strmap_new_in(ar2, 8, 64);
+        var k = 0;
+        while (k < 6) {
+            var s = mkv(k);
+            if (strmap_put(&mut ms, k, s) != 0) { return 1; }
+            k = k + 1;
+        }
+        if (c3sverify(&ms) != 0) { return 1; }
+    }
+    return 0;
+}
+
+// C4: half-consumed vec drain drops its remainder exactly once
+// (take-style: plain ints, zero-alloc, values checked).
+fn c4use() -> int {
+    var vv = vec_new_int();
+    var k = 0;
+    while (k < 10) {
+        vec_push_int(&mut vv, k);
+        k = k + 1;
+    }
+    var d = vec_drain(vv);
+    var acc = 0;
+    var n = 0;
+    while (n < 4) {
+        var x = vec_drain_take(&mut d);
+        acc = acc + x;
+        n = n + 1;
+    }
+    if (acc != 6) { return 1; }
+    if (drain_remaining(&d) != 6) { return 1; }
+    return 0;
+}
+
+fn c4buse() -> int {
+    var sm = strmap_new();
+    var k = 0;
+    while (k < 8) {
+        var s = mkv(k + 11);
+        if (strmap_put(&mut sm, k, s) != 0) { return 1; }
+        k = k + 1;
+    }
+    var sd = strmap_drain(sm);
+    var n = 0;
+    while (n < 3) {
+        var r = strdrain_next(&mut sd);
+        match (r) {
+            SDOk(kv, s) => { string_destroy(s); }
+            SDEnd => { return 1; }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+// C6: large lifecycles balance (300-entry IntMap, 100-entry StrMap:
+// puts + destroy, no lookups). Value correctness lives in the
+// functional family; census scopes never construct a generic Result
+// (copyable task-lifetime shells, T0 doctrine).
+fn c6use() -> int {
+    var m = intmap_new();
+    var k = 0;
+    while (k < 300) {
+        if (intmap_put(&mut m, k * 37 + 11, k) != 0) { return 1; }
+        k = k + 1;
+    }
+    if (intmap_len(&m) != 300) { return 1; }
+    var sm = strmap_new();
+    k = 0;
+    while (k < 100) {
+        var s = mkv(k * 7 + 3);
+        if (strmap_put(&mut sm, k, s) != 0) { return 1; }
+        k = k + 1;
+    }
+    if (strmap_len(&sm) != 100) { return 1; }
+    return 0;
+}
+
+// C5: zero-allocation takes (nalloc delta EXACTLY 0 across full
+// traversals) with value sums proving nothing was skipped or duped.
+// Cursors are constructed in setup (one task-lifetime shell each, T0
+// doctrine, outside the measured span); the measured steps allocate
+// nothing. No generic Results anywhere in this scope.
+fn c5use() -> int {
+    var vv = vec_new_int();
+    var k = 0;
+    while (k < 20) {
+        vec_push_int(&mut vv, k * 2);
+        k = k + 1;
+    }
+    var bb = bytebuf_new();
+    k = 0;
+    while (k < 20) {
+        bytebuf_push(&mut bb, k);
+        k = k + 1;
+    }
+    var mp = intmap_new();
+    k = 0;
+    while (k < 20) {
+        intmap_put(&mut mp, k * 5 + 1, k);
+        k = k + 1;
+    }
+    var sp = strmap_new();
+    k = 0;
+    while (k < 10) {
+        var s = mkv(k + 3);
+        strmap_put(&mut sp, k, s);
+        k = k + 1;
+    }
+    var it = vec_iter();
+    var bit = buf_iter();
+    var rg = range_new(0, 19);
+    var mi = map_iter();
+    var si = map_iter();
+    var a0 = heap_nalloc();
+    var vacc = 0;
+    k = 0;
+    while (k < 20) {
+        var x = vec_iter_take(&mut it, &vv);
+        vacc = vacc + x;
+        k = k + 1;
+    }
+    if (vacc != 380) { return 1; }
+    var bacc = 0;
+    k = 0;
+    while (k < 20) {
+        var y = buf_iter_take(&mut bit, &bb);
+        bacc = bacc + y;
+        k = k + 1;
+    }
+    if (bacc != 190) { return 1; }
+    var racc = 0;
+    k = 0;
+    while (k < 20) {
+        var z = range_take(&mut rg);
+        racc = racc + z;
+        k = k + 1;
+    }
+    if (racc != 190) { return 1; }
+    if (range_done(&rg) != 1) { return 1; }
+    var macc = 0;
+    k = 0;
+    while (k < 20) {
+        var w = intmap_iter_take(&mut mi, &mp);
+        macc = macc + w;
+        k = k + 1;
+    }
+    if (macc != 970) { return 1; }
+    var sacc = 0;
+    k = 0;
+    while (k < 10) {
+        var q = strmap_iter_take(&mut si, &sp);
+        sacc = sacc + q;
+        k = k + 1;
+    }
+    if (sacc != 45) { return 1; }
+    var a1 = heap_nalloc();
+    if (a1 != a0) { return 1; }
+    return 0;
+}
+
+fn main() -> int {
+    var pass = 0;
+    var l0 = heap_live_bytes();
+    // C1: strmap insert + destroy balances.
+    if (c1use() != 0) { print("FAIL c1"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c1live"); return 1; }
+    pass = pass + 1;
+    // C1b: replace churn balances (displaced freed exactly once).
+    if (c1buse() != 0) { print("FAIL c1b"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c1blive"); return 1; }
+    pass = pass + 1;
+    // C1c: removes + destroy balances.
+    if (c1cuse() != 0) { print("FAIL c1c"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c1clive"); return 1; }
+    pass = pass + 1;
+    // C2: intmap by-value destroy + return + reassign balance.
+    // (Value correctness: r5_map. No generic Results in this scope.)
+    var m2 = c2mk();
+    if (intmap_len(&m2) != 2) { print("FAIL c2len"); return 1; }
+    if (intmap_cap(&m2) != 8) { print("FAIL c2cap"); return 1; }
+    c2destroy(m2);
+    if (heap_live_bytes() != l0) { print("FAIL c2live"); return 1; }
+    pass = pass + 1;
+    if (c2reas(l0) != 0) { print("FAIL c2reas"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c2reaslive"); return 1; }
+    pass = pass + 1;
+    // C2b: strmap return transfer intact, destroy balances.
+    var m2b = c2bmk();
+    if (c2bverify(&m2b) != 0) { print("FAIL c2bval"); return 1; }
+    strmap_destroy(m2b);
+    if (heap_live_bytes() != l0) { print("FAIL c2blive"); return 1; }
+    pass = pass + 1;
+    // C3: arena lifecycles balance across region exit.
+    if (c3use() != 0) { print("FAIL c3"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c3live"); return 1; }
+    pass = pass + 1;
+    // C4: half drains drop remainders exactly once.
+    if (c4use() != 0) { print("FAIL c4"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c4live"); return 1; }
+    pass = pass + 1;
+    if (c4buse() != 0) { print("FAIL c4b"); return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c4blive"); return 1; }
+    pass = pass + 1;
+    // C5: takes allocate nothing per step (exact zero) with sums
+    // proving full coverage. No live-bytes check here: the five
+    // cursor shells are task-lifetime by doctrine (constructed in
+    // setup, one per traversal, T0-closed).
+    if (c5use() != 0) { print("FAIL c5"); return 1; }
+    pass = pass + 1;
+    // C6: large lifecycles balance exactly, against C6's own
+    // baseline (C5's cursor shells are task-lifetime by doctrine and
+    // intentionally unmeasured: each census block pins exactly its own
+    // owning delta, never a global invariant across blocks).
+    var l6 = heap_live_bytes();
+    if (c6use() != 0) { print("FAIL c6"); return 1; }
+    if (heap_live_bytes() != l6) { print("FAIL c6live"); return 1; }
+    pass = pass + 1;
+    if (pass != 11) { print("FAIL count"); return 1; }
+    print("R5-PROV-OK passes=");
+    print(pass);
+    return 0;
+}

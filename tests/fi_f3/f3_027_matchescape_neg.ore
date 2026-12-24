@@ -1,0 +1,11 @@
+// FI-REQ-027 negative: returning a borrow of a match payload (an
+// arm-local root) must FAIL. Arm payload binds are recorded in the arm
+// clone so borrow identity and escape checks resolve.
+enum E { A(v: int), B }
+fn f(o: E, y: &int) -> &int {
+    match (o) { A(v) => { return &v; } B => {} }
+    return y;
+}
+fn main() -> int {
+    return 0;
+}

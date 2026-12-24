@@ -1,0 +1,20 @@
+struct Narrow { a: u8, b: u16, c: u32 }
+fn main() -> int {
+  var n = Narrow(1 as u8, 2 as u16, 3 as u32);
+  print(n.a as int); print(n.b as int); print(n.c as int);
+  n.a = 255 as u8;
+  n.b = 65535 as u16;
+  n.c = 4294967295 as u32;
+  print(n.a as int); print(n.b as int); print(n.c as int);
+  if (n.a as int == 255) { print(1); } else { print(0); }
+  if (n.b as int == 65535) { print(1); } else { print(0); }
+  if (n.c as int == 4294967295) { print(1); } else { print(0); }
+  // narrow store must not clobber neighbor
+  var m = Narrow(10 as u8, 20 as u16, 30 as u32);
+  m.a = 99 as u8;
+  print(m.b as int);
+  if (m.b as int == 20) { print(1); } else { print(0); }
+  print(m.c as int);
+  if (m.c as int == 30) { print(1); } else { print(0); }
+  return 0;
+}

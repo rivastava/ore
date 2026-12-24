@@ -1,0 +1,14 @@
+// i1n_double_close — close consumes; a second close is moved-value use.
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var r = vfs_open("tests/t2/i1n_double_close.ore", cap_root(2));
+    match (r) {
+        Ok(h) => {
+            var c1 = vfs_close(h);
+            var c2 = vfs_close(h);
+            print(1);
+        }
+        Err(e) => { print(0); }
+    }
+    return 0;
+}

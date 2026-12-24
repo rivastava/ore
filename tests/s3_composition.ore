@@ -1,0 +1,137 @@
+module composition;
+import "cases/modules/math.ore" as arithmetic;
+
+const WIDTH: int = 2 + 2;
+
+struct Buffer<const N> {
+    data: [N]int,
+}
+
+struct Box<T> {
+    value: T,
+}
+
+fn identity<T>(value: T) -> T {
+    return value;
+}
+
+fn read_box<T>(box: Box<T>) -> T {
+    return box.value;
+}
+
+trait Eq<T> {
+    fn eq(a: T, b: T) -> bool;
+}
+
+impl Eq for int {
+    eq: eq_int
+}
+
+fn eq_int(a: int, b: int) -> bool {
+    return a == b;
+}
+
+fn keep<T:Eq>(a: T, b: T) -> T {
+    return a;
+}
+
+struct Counter {
+    value: int,
+}
+
+struct Pair {
+    value: int,
+}
+
+impl Counter {
+    fn read(self: &Counter) -> int {
+        return self.value;
+    }
+
+    fn bump(self: &mut Counter) -> int {
+        self.value = self.value + 1;
+        return self.value;
+    }
+}
+
+enum Result<T, E> {
+    Ok(value: T),
+    Err(error: E),
+}
+
+fn inner(fail: bool) -> Result<int, int> {
+    if (fail) { return Err(9); }
+    return Ok(3);
+}
+
+fn outer(fail: bool) -> Result<int, int> {
+    defer { print(77); }
+    var value = inner(fail)?;
+    print(88);
+    return Ok(value + 1);
+}
+
+fn apply(callback: fn(int) -> int, value: int) -> int {
+    return callback(value);
+}
+
+fn add_one(value: int) -> int {
+    return value + 1;
+}
+
+fn main() -> int {
+    print(arithmetic::add(2, 3));
+    print(WIDTH);
+    print(sizeof("Buffer<4>"));
+
+    var box = Box<int>(identity<int>(6));
+    print(read_box<int>(box));
+    print(keep<int>(4, 5));
+    let generated = witness(Eq, int);
+
+    var counter = Counter(1);
+    print(counter.read());
+    print(counter.bump());
+
+    var callback: fn(int) -> int = add_one;
+    print(apply(callback, 40));
+
+    var pair = Pair(6);
+    var read_pair = fn() -> int captures[move pair] {
+        return pair.value;
+    };
+    print(read_pair());
+
+    let base = 10;
+    var add_base = fn(value: int) -> int captures[&base] {
+        return value + base;
+    };
+    print(add_base(2));
+
+    var raw = new Arr(3);
+    var values: Slice<int> = slice_from_ptr(raw, 3);
+    for (var i = 0; i < slice_len(values); i = i + 1) {
+        values[i] = i + 1;
+    }
+    var sum = 0;
+    for (var j = 0; j < slice_len(values); j = j + 1) {
+        sum = sum + values[j];
+    }
+    print(sum);
+
+    var dynamic: dyn<Eq, int> = dyn_make(Eq, int, raw);
+    let dynamic_eq = dynamic.eq;
+    print(dynamic_eq(values[0], values[0]));
+
+    var good = outer(false);
+    match (good) {
+        Ok(value) => { print(value); }
+        Err(error) => { print(error); }
+    }
+    var bad = outer(true);
+    match (bad) {
+        Ok(value) => { print(value); }
+        Err(error) => { print(error); }
+    }
+    return 0;
+}

@@ -1,0 +1,49 @@
+// i2_cross.ore — T2 I2 real-source trace for the gate's independent oracle.
+// Each "R" group is one raw mechanism read composed through the same
+// conversion the policy uses: raw ticks, base numer/denom, converted ns.
+// Each "N" line is a clock_now() reading of the composed policy. The gate
+// re-derives every R conversion with arbitrary-precision integers and
+// checks both sequences for monotonic direction; no mock value appears here.
+#include "stdlib/clock.ore"
+
+fn main() -> int {
+    var np = 0;
+    var r = clock_real();
+    var i = 0;
+    while (i < 6) {
+        var raw = clock_raw_ticks();
+        var num = clock_base_num();
+        var den = clock_base_den();
+        var c = clock_convert(raw, num, den);
+        match (c) {
+            COk(v) => {
+                print("R");
+                print(raw);
+                print(num);
+                print(den);
+                print(v);
+            }
+            CErr(e) => { print("FAIL i2x_conv"); }
+        }
+        var n = clock_now(&r);
+        match (n) {
+            COk(v) => {
+                print("N");
+                print(v);
+                np = np + 1;
+            }
+            CErr(e) => { print("FAIL i2x_now"); }
+        }
+        // Busy work so the counter advances between reads (no sleeps, no
+        // timing thresholds: the reads only have to be nondecreasing, and
+        // one strict increase over the whole run is the progression fact).
+        var j = 0;
+        while (j < 200000) {
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    print("I2-CROSS-OK");
+    print(np);
+    return 0;
+}

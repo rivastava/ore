@@ -1,0 +1,13 @@
+// f4_029_return_neg — FI-REQ-029 negative: specializations are nominal,
+// not structural. S0 and S1 are both { v: int } yet Box<S0> rejects an
+// S1 payload. Must be rejected at compile time.
+struct Box<T> {
+    value: T,
+}
+struct S0 { v: int }
+struct S1 { v: int }
+fn main() -> int {
+    var a = Box<S0>(S1(5));
+    print(a.value.v);
+    return 0;
+}

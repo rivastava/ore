@@ -1,0 +1,32 @@
+// f4_033_drop_pos — FI-REQ-033: generic-owned resource destruction is
+// exactly once. Wrap<int> owns heap (a Vec<int> buffer) plus a tparam
+// tag; its Drop witness runs once when the owner dies, and the move into
+// the struct transfers ownership. Expected output: 7 then 1.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/vec.ore"
+trait Drop<T> {
+    fn drop(x: &mut T) -> int;
+}
+static DROPS: int = 0;
+struct Wrap<T> {
+    v: Vec<int>,
+    tag: T,
+}
+fn wrap_drop(x: &mut Wrap<int>) -> int {
+    DROPS = DROPS + 1;
+    return 0;
+}
+impl Drop for Wrap<int> {
+    drop: wrap_drop
+}
+fn main() -> int {
+    var d0 = DROPS;
+    if (1 == 1) {
+        var vv = vec_new_int();
+        vec_push_int(&mut vv, 65);
+        var w = Wrap<int>(vv, 7);
+        print(w.tag);
+    }
+    print(DROPS - d0);
+    return 0;
+}

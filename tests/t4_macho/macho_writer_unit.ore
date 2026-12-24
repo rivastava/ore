@@ -1,0 +1,83 @@
+// writer unit test: layout numbers, symbol ordering, reject paths.
+// Expected: T4-MACHO-UNIT-OK + RC=0.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/macho.ore"
+
+fn check(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(" got ");
+        print(macho_itoa(got));
+        print(" want ");
+        print(macho_itoa(want));
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var bad = 0;
+    var m = macho_new();
+    // text: mov w0,#42; bl _bar; adrp x0,0; add x0,x0,#0; ret
+    macho_text_word(m, 0x52800540);
+    macho_text_word(m, 0x94000000);
+    macho_text_word(m, 0x90000000);
+    macho_text_word(m, 0x91000000);
+    macho_text_word(m, 0xD65F03C0);
+    // The UNSIGNED relocation consumes its entire word as an addend.
+    // Keep the arbitrary 64-bit payload outside the chained pointer.
+    macho_data_quad(m, 4);
+    macho_data_quad(m, 0x1122334455667788);
+    // symbols (builder order chosen to match final order)
+    var foo = macho_sym(m, "_foo", 0, 4, macho_sym_extdef(), 1, 0);
+    var dat = macho_sym(m, "_mydata", 0, 7, macho_sym_extdef(), 2, 0);
+    var bar = macho_sym(m, "_bar", 0, 4, macho_sym_undef(), 0, 0);
+    if (check("foo-idx", foo, 0) != 0) { bad = 1; }
+    if (check("dat-idx", dat, 1) != 0) { bad = 1; }
+    if (check("bar-idx", bar, 2) != 0) { bad = 1; }
+    // relocs
+    macho_reloc(m, 1, 4, bar, macho_r_branch26(), 1, 4);
+    macho_reloc(m, 1, 8, dat, macho_r_page21(), 1, 4);
+    macho_reloc(m, 1, 12, dat, macho_r_pageoff12(), 0, 4);
+    macho_reloc(m, 2, 0, foo, macho_r_unsigned(), 0, 8);
+    // layout pins: nsects=2, sizeofcmds=72+160+24+80=336, fot=368,
+    // tseff=align_up(20,8)=24 (data alignment padding owned by the writer),
+    // fod=392, symoff=392+16+32=440, stroff=440+48=488, strsize=1+5+8+5=19.
+    if (check("sizeofcmds", macho_sizeofcmds(m), 336) != 0) { bad = 1; }
+    if (check("fileoff-text", macho_fileoff_text(m), 368) != 0) { bad = 1; }
+    if (check("text-eff", macho_text_eff(m), 24) != 0) { bad = 1; }
+    if (check("symoff", macho_symoff(m), 440) != 0) { bad = 1; }
+    if (check("stroff", macho_stroff(m), 488) != 0) { bad = 1; }
+    if (check("strsize", macho_strsize(m), 19) != 0) { bad = 1; }
+    if (check("final-foo", macho_final_index(m, foo), 0) != 0) { bad = 1; }
+    if (check("final-bar", macho_final_index(m, bar), 2) != 0) { bad = 1; }
+    if (check("nloc", macho_count_kind(m, 0), 0) != 0) { bad = 1; }
+    if (check("next", macho_count_kind(m, 1), 2) != 0) { bad = 1; }
+    if (check("nund", macho_count_kind(m, 2), 1) != 0) { bad = 1; }
+    // reject paths (each on a fresh builder so errs stay isolated).
+    var m2 = macho_new();
+    macho_text_word(m2, 0xD65F03C0);
+    var s2 = macho_sym(m2, "_x", 0, 2, macho_sym_extdef(), 1, 0);
+    macho_reloc(m2, 1, 0, s2, 1, 1, 4);
+    if (check("reject-subtractor", m2.errs, 1) != 0) { bad = 1; }
+    var m3 = macho_new();
+    var d3 = macho_sym(m3, "_d", 0, 2, macho_sym_extdef(), 1, 0);
+    if (check("dup-first", d3, 0) != 0) { bad = 1; }
+    var d3b = macho_sym(m3, "_d", 0, 2, macho_sym_extdef(), 1, 0);
+    if (check("dup-reject", d3b, 0 - 1) != 0) { bad = 1; }
+    var m4 = macho_new();
+    macho_text_word(m4, 0xD65F03C0);
+    var s4 = macho_sym(m4, "_y", 0, 2, macho_sym_extdef(), 1, 0);
+    macho_reloc(m4, 1, 4, s4, macho_r_branch26(), 1, 4);
+    if (check("emit-range-rc", macho_emit(m4), 1) != 0) { bad = 1; }
+    // full emit of the good object (gate packs + oracle-checks it).
+    if (macho_emit(m) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T4-MACHO-UNIT-OK\n");
+    } else {
+        print("T4-MACHO-UNIT-MISMATCH\n");
+    }
+    return bad;
+}

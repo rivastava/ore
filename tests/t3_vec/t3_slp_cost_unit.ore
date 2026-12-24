@@ -1,0 +1,44 @@
+// cost decision unit test (SIMD-10). slp_cost_decide fires iff
+// the vector sequence is strictly cheaper in target-owned units.
+// Expected: T3-SLP-COST-OK + RC=0.
+#include "../../stdlib/array.ore"
+#include "../../stdlib/front.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+#include "../../stdlib/opt.ore"
+extern fn free_raw(p: int);
+
+fn main() -> int {
+    var bad = 0;
+    // kernel shape: removed 12 scalar units, added 5 vector units.
+    if (slp_cost_decide(12, 5) != 1) {
+        print("MISMATCH cost-fire\n");
+        bad = 1;
+    }
+    // equal cost does not fire (strictly cheaper required).
+    if (slp_cost_decide(4, 4) != 0) {
+        print("MISMATCH cost-tie\n");
+        bad = 1;
+    }
+    // more expensive vector sequence does not fire.
+    if (slp_cost_decide(3, 5) != 0) {
+        print("MISMATCH cost-decline\n");
+        bad = 1;
+    }
+    // target facts are pinned (SIMD-10: costs live in the target
+    // description; the T1 mutation harness requires these pins red).
+    if (target_slp_cost_sload() != 3) { print("MISMATCH sload\n"); bad = 1; }
+    if (target_slp_cost_sstore() != 3) { print("MISMATCH sstore\n"); bad = 1; }
+    if (target_slp_cost_sop() != 1) { print("MISMATCH sop\n"); bad = 1; }
+    if (target_slp_cost_saddr() != 2) { print("MISMATCH saddr\n"); bad = 1; }
+    if (target_slp_cost_vload() != 3) { print("MISMATCH vload\n"); bad = 1; }
+    if (target_slp_cost_vstore() != 3) { print("MISMATCH vstore\n"); bad = 1; }
+    if (target_slp_cost_vop() != 1) { print("MISMATCH vop\n"); bad = 1; }
+    if (target_slp_cost_splat() != 1) { print("MISMATCH splat\n"); bad = 1; }
+    if (bad == 0) {
+        print("T3-SLP-COST-OK\n");
+    } else {
+        print("T3-SLP-COST-FAIL\n");
+    }
+    return bad;
+}

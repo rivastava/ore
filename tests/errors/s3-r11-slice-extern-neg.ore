@@ -1,0 +1,10 @@
+// Slice is not a foreign-marshallable extern argument (the
+// verifier fails closed instead of inventing a layout).
+// Expected: RC=1 with the call-arg type diagnostic.
+extern "C" fn ore_takeslice(s: Slice<int>) -> int;
+
+fn main() -> int {
+    var a = new Arr(2);
+    print(ore_takeslice(a));
+    return 0;
+}

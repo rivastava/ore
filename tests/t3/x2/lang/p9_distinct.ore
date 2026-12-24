@@ -1,0 +1,50 @@
+// X2 P9: same protection domain, distinct RuntimeTaskIds stay distinct.
+// Hosted execution is a single protection domain (one OS process, no TCB
+// principal), so any two logical tasks share it; the contender must still
+// observe Busy, never Deadlock (which would mean conflation with the owner).
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    if (t1.id == t2.id) { return 1; }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var r1 = lock_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g1) => {
+                    var r2 = lock_try_acquire(&l, t2);
+                    match (r2) {
+                        SyncOk(gx) => { return 1; }
+                        SyncErr(e) => { print(sync_err_code(e)); }
+                    }
+                    match (lock_release(&l, g1, t1)) {
+                        SyncOk(v) => {}
+                        SyncErr(e) => { return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            match (lock_destroy(l)) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

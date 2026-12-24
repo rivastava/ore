@@ -1,0 +1,124 @@
+#include "../stdlib/backend.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+#include "../stdlib/regalloc.ore"
+#include "../stdlib/backend_reg.ore"
+fn main() -> int {
+    // S0.6 positive: valid Point struct, correct field offsets, args in x0-x1, frame aligned, branches in-function.
+    var f_y = Field("y", 0, 0, 0, null);
+    var f_x = Field("x", 0, 0, 0, f_y);
+    var s_point = StructDecl("Point", f_x, null, 5, 0, null, 0, -1, 0, "Point", 0);
+    // This probe builds IR directly instead of parsing source, so the front
+    // end never interns its synthetic type. Type identity is the interned
+    // nominal id; a module-less StructDecl maps to decl identity id + 5.
+    var point_tid = struct_type_intern(s_point.id + 5);
+    // Offsets: x@0, y@8 (since n=2, x idx1 -> off 0? Actually check: fields reversed, but one is 0 other 8)
+    var off_x = layout_field_offset(s_point, point_tid, "x", null);
+    var off_y = layout_field_offset(s_point, point_tid, "y", null);
+    print("Point x off=");
+    print(itoa(off_x));
+    print(" y off=");
+    print(itoa(off_y));
+    print("\n");
+    if (off_x != 0 && off_x != 8) {
+        print("FAIL: Point x offset not 0 or 8\n");
+        return 1;
+    }
+    if (off_y != 0 && off_y != 8) {
+        print("FAIL: Point y offset not 0 or 8\n");
+        return 1;
+    }
+    if (off_x == off_y) {
+        print("FAIL: x and y offsets collide\n");
+        return 1;
+    }
+    // uniq check not ambiguous for "x" (only one struct has x) -> should NOT be -2
+    var structs = s_point;
+    var uniq = layout_field_offset_any_uniq(structs, "x", null);
+    print("field_offset_any_uniq x=");
+    print(itoa(uniq));
+    print("\n");
+    if (uniq == -2) {
+        print("FAIL: x should not be ambiguous with single struct\n");
+        return 1;
+    }
+    // Build valid IR: fn add(p:Point)->int { p.x + p.y } with 1 param, field loads at 8*k
+    var b0 = IBlock(0, null, null);
+    // Use param v0 as base, const word offsets, loads, bin, ret
+    var n_const_x = INode(IConst(1, 0, off_x / 8), null);
+    var n_load_x = INode(ILoad(2, 0, 1), n_const_x);
+    var n_const_y = INode(IConst(3, 0, off_y / 8), null);
+    var n_load_y = INode(ILoad(4, 0, 3), n_const_y);
+    var n_add = INode(IBin(0, 5, 2, 4), null);
+    var n_ret = INode(IRet(5), null);
+    n_const_x.next = n_load_x;
+    n_load_x.next = n_const_y;
+    n_const_y.next = n_load_y;
+    n_load_y.next = n_add;
+    n_add.next = n_ret;
+    b0.insts = n_const_x;
+    var vty = fresh_int_slice(6);
+    var velem = fresh_int_slice(6);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(6);
+    var i = 0;
+    while (i < 6) { locs[i]=-100; i=i+1; }
+    vty[0]=point_tid; vty[1]=0; vty[2]=0; vty[3]=0; vty[4]=0; vty[5]=0;
+    velem[0]=0; velem[1]=0; velem[2]=0; velem[3]=0; velem[4]=0; velem[5]=0;
+    slty[0]=0;
+    var f = IFn("add", 0, 0, 1, 6, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    var sig = FnSig("add", 0, 0, 0, Param("p", point_tid, 0, null), SNop, null, 0, null, 0, 0, -1, 0, "add", 0, 0);
+    var prog = IProg(f, s_point, null, null, "");
+    var e = verify_prog(prog, sig);
+    print("verify_prog e=");
+    print(itoa(e));
+    print("\n");
+    if (e != 0) {
+        print("FAIL: valid IR should PASS verify\n");
+        return 1;
+    }
+    // ra_allocate should succeed and pass backend frame verifier
+    var rc = ra_allocate(f);
+    print("ra_allocate rc=");
+    print(itoa(rc));
+    print(" nspills=");
+    print(itoa(f.nspills));
+    print("\n");
+    if (rc != 0) {
+        print("FAIL: ra_allocate should PASS for valid func\n");
+        return 1;
+    }
+    var ncallee = reg_callee_count(f);
+    var frame = 16 + 8 * (ncallee + f.nspills + f.nslots);
+    var rem = frame - (frame / 16) * 16;
+    if (rem != 0) { frame = frame + 8; }
+    var vb = reg_verify_frame(f, ncallee, f.nspills, f.nslots, frame);
+    print("reg_verify_frame vb=");
+    print(itoa(vb));
+    print(" frame=");
+    print(itoa(frame));
+    print("\n");
+    if (vb != 0) {
+        print("FAIL: valid frame should PASS\n");
+        return 1;
+    }
+    vb = reg_verify_branch(f);
+    print("reg_verify_branch vb=");
+    print(itoa(vb));
+    print("\n");
+    if (vb != 0) {
+        print("FAIL: branches should PASS\n");
+        return 1;
+    }
+    vb = reg_verify_field(f, structs, null);
+    print("reg_verify_field vb=");
+    print(itoa(vb));
+    print("\n");
+    if (vb != 0) {
+        print("FAIL: field offsets should PASS\n");
+        return 1;
+    }
+    // Test branch target still in-function and imm12 legality via simple const 42
+    print("PASS positive backend verifier correctly accepted VERIFY-PASS\n");
+    return 0;
+}

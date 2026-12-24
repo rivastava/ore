@@ -1,0 +1,188 @@
+// i1_neg.ore — T2 I1 native file API runtime negatives (hosted +
+// freestanding, byte-identical output). Covers: forged and closed-slot
+// Handles, zero-length bypass attempts, missing files, null and
+// wrong-kind authority, negative/out-of-domain ranges, and mode
+// enforcement. Failures are distinct and never masquerade as data.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var np = 0;
+    // Shared byte ranges for the negatives: range validity is separate
+    // from handle validity, so one owning buffer serves every case.
+    var keep = bytebuf_zeroed(64);
+    var small = bytebuf_zeroed(2);
+    // 1: forged Handle fails closed with Stale.
+    var f1 = Handle(99);
+    var r1 = vfs_read(&f1, bytebuf_as_slice(&keep), 4);
+    match (r1) {
+        Ok(n1) => { print("FAIL i1n_1"); }
+        Err(e1) => {
+            match (e1) {
+                Stale => { np = np + 1; }
+                _ => { print("FAIL i1n_1e"); }
+            }
+        }
+    }
+    // 2: a closed slot stays dead; the stale Handle is rejected.
+    var o2 = vfs_open("tests/t2/i1_neg.ore", cap_root(2));
+    match (o2) {
+        Ok(h2) => {
+            var c2 = vfs_close(h2);
+        }
+        Err(e2) => { print("FAIL i1n_2open"); }
+    }
+    var f2 = Handle(0);
+    var r2 = vfs_read(&f2, bytebuf_as_slice(&keep), 4);
+    match (r2) {
+        Ok(n2) => { print("FAIL i1n_2"); }
+        Err(e3) => {
+            match (e3) {
+                Stale => { np = np + 1; }
+                _ => { print("FAIL i1n_2e"); }
+            }
+        }
+    }
+    // 3: zero-length reads do not bypass handle validation.
+    var f3 = Handle(99);
+    var r3 = vfs_read(&f3, bytebuf_as_slice(&small), 0);
+    match (r3) {
+        Ok(n3) => { print("FAIL i1n_3"); }
+        Err(e4) => {
+            match (e4) {
+                Stale => { np = np + 1; }
+                _ => { print("FAIL i1n_3e"); }
+            }
+        }
+    }
+    // 4: read_exact validates the handle before any transfer.
+    var f4 = Handle(99);
+    var r4 = vfs_read_exact(&f4, bytebuf_as_slice(&small), 2);
+    match (r4) {
+        Ok(n4) => { print("FAIL i1n_4"); }
+        Err(e5) => {
+            match (e5) {
+                Stale => { np = np + 1; }
+                _ => { print("FAIL i1n_4e"); }
+            }
+        }
+    }
+    // 5: closing a forged Handle is Stale; no slot is retired.
+    var f5 = Handle(99);
+    var r5 = vfs_close(f5);
+    match (r5) {
+        Ok(n5) => { print("FAIL i1n_5"); }
+        Err(e6) => {
+            match (e6) {
+                Stale => { np = np + 1; }
+                _ => { print("FAIL i1n_5e"); }
+            }
+        }
+    }
+    // 6: missing files are NotFound on both mechanisms.
+    var o6 = vfs_open("tests/t2/no_such_i1_file.xyz", cap_root(2));
+    match (o6) {
+        Ok(h6) => { print("FAIL i1n_6"); }
+        Err(e7) => {
+            match (e7) {
+                NotFound => { np = np + 1; }
+                _ => { print("FAIL i1n_6e"); }
+            }
+        }
+    }
+    // 7: a null/model token is Denied in ORE before any mechanism call.
+    var nullcap: Cap = cap_create(2, 0x40800000, 0x40a00000);
+    var o7 = vfs_open("tests/t2/i1_neg.ore", nullcap);
+    match (o7) {
+        Ok(h7) => { print("FAIL i1n_7"); }
+        Err(e8) => {
+            match (e8) {
+                Denied => { np = np + 1; }
+                _ => { print("FAIL i1n_7e"); }
+            }
+        }
+    }
+    // 8: a live wrong-kind authority (UART) is Denied by the mechanism.
+    var uart: Cap = cap_root(8);
+    var o8 = vfs_open("tests/t2/i1_neg.ore", uart);
+    match (o8) {
+        Ok(h8) => { print("FAIL i1n_8"); }
+        Err(e9) => {
+            match (e9) {
+                Denied => { np = np + 1; }
+                _ => { print("FAIL i1n_8e"); }
+            }
+        }
+    }
+    // 9-14: range and mode rejections on a valid read handle.
+    var o9 = vfs_open("tests/t2/i1_neg.ore", cap_root(2));
+    match (o9) {
+        Ok(h9) => {
+            var r9 = vfs_read(&h9, bytebuf_as_slice(&keep), -1);
+            match (r9) {
+                Ok(n9) => { print("FAIL i1n_9"); }
+                Err(e10) => {
+                    match (e10) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1n_9e"); }
+                    }
+                }
+            }
+            var r10 = vfs_read_at(&h9, -1, bytebuf_as_slice(&keep), 4);
+            match (r10) {
+                Ok(n10) => { print("FAIL i1n_10"); }
+                Err(e11) => {
+                    match (e11) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1n_10e"); }
+                    }
+                }
+            }
+            var r11 = vfs_seek(&h9, 0, 3);
+            match (r11) {
+                Ok(n11) => { print("FAIL i1n_11"); }
+                Err(e12) => {
+                    match (e12) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1n_11e"); }
+                    }
+                }
+            }
+            var r12 = vfs_seek(&h9, 0x7fffffff, 0);
+            match (r12) {
+                Ok(n12) => { print("FAIL i1n_12"); }
+                Err(e13) => {
+                    match (e13) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1n_12e"); }
+                    }
+                }
+            }
+            var r13 = vfs_read_at(&h9, 0x7fffffffffffffff, bytebuf_as_slice(&keep), 4);
+            match (r13) {
+                Ok(n13) => { print("FAIL i1n_13"); }
+                Err(e14) => {
+                    match (e14) {
+                        BadRange => { np = np + 1; }
+                        _ => { print("FAIL i1n_13e"); }
+                    }
+                }
+            }
+            var r14 = vfs_write(&h9, bytebuf_as_slice(&keep), 4);
+            match (r14) {
+                Ok(n14) => { print("FAIL i1n_14"); }
+                Err(e15) => {
+                    match (e15) {
+                        Denied => { np = np + 1; }
+                        _ => { print("FAIL i1n_14e"); }
+                    }
+                }
+            }
+            var c15 = vfs_close(h9);
+        }
+        Err(e16) => { print("FAIL i1n_9open"); }
+    }
+    print("I1-NEG-OK");
+    print(np);
+    return 0;
+}

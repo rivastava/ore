@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_1_tier_fold.ore — T2.1 T0-restriction proof on production code.
+//
+// Part 1 (fold gate): a u8-typed add of two int64 consts folds in legacy
+// (documents the exact inherited behavior, value pinned) but is KEPT as
+// IBin under T0 (restriction holds); a full-width i64 add folds in BOTH
+// tiers (T0 still optimizes). Proves tier selection works and the T0
+// result preserves the verified input.
+// Part 2 (atomic preservation): a dead IAtomicLoad survives o_fn in both
+// tiers (never pure, never folded, never DCE'd).
+// Part 3 (inline candidacy): a tiny straight-line callee is a candidate;
+// a body containing ICall is not; `main` never is.
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+// Build: v0=IConst int64 100, v1=IConst int64 100, v2=IBin add dst u8,
+// v3=IConst int64 2, v4=IConst int64 3, v5=IBin add dst i64, IRet(-1).
+// vty = [0,0,214,0,0,0]. Returns 0 on exact match, 1 on allocation fail.
+fn build_fold_fn() -> ptr<IFn> {
+    var n6 = INode(IRet(-1), null);
+    var n5 = INode(IBin(0, 5, 3, 4), n6);
+    var n4 = INode(IConst(4, 0, 3), n5);
+    var n3 = INode(IConst(3, 0, 2), n4);
+    var n2 = INode(IBin(0, 2, 0, 1), n3);
+    var n1 = INode(IConst(1, 0, 100), n2);
+    var n0 = INode(IConst(0, 0, 100), n1);
+    var b0 = IBlock(0, null, null);
+    b0.insts = n0;
+    var vty = fresh_int_slice(6);
+    var velem = fresh_int_slice(6);
+    var locs = fresh_int_slice(6);
+    vty[0] = 0; vty[1] = 0; vty[2] = 214; vty[3] = 0; vty[4] = 0; vty[5] = 0;
+    var q = 0;
+    while (q < 6) { velem[q] = 0; locs[q] = -100; q = q + 1; }
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("tierfold", 200, 0, 0, 6, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+// Build: v0=IConst int64 300, v1=IMov dst u8 from v0, IRet(-1).
+fn build_mov_fn() -> ptr<IFn> {
+    var m1 = INode(IRet(-1), null);
+    var m0a = INode(IMov(1, 0), m1);
+    var m0 = INode(IConst(0, 0, 300), m0a);
+    var b0 = IBlock(0, null, null);
+    b0.insts = m0;
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var locs = fresh_int_slice(2);
+    vty[0] = 0; vty[1] = 214; velem[0] = 0; velem[1] = 0; locs[0] = -100; locs[1] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("tiermov", 200, 0, 0, 2, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+// Build: v0=ILoad int (opaque value), v1=IMov u8 dst from v0,
+// v2=IMov int dst from v1 (width-gap case), v3=IMov int dst from v0,
+// v4=IMov int dst from v3 (all-64 control), v5=IMov int dst from v2
+// (depth-2 transitive case: T0 must keep, legacy rewrites by prior
+// behavior), IRet(4).
+fn build_copy_fn() -> ptr<IFn> {
+    var k6 = INode(IRet(4), null);
+    var k5 = INode(IMov(5, 2), k6);
+    var k4 = INode(IMov(4, 3), k5);
+    var k3 = INode(IMov(3, 0), k4);
+    var k2 = INode(IMov(2, 1), k3);
+    var k1 = INode(IMov(1, 0), k2);
+    var k0 = INode(ILoad(0, -1, 0), k1);
+    var b0 = IBlock(0, null, null);
+    b0.insts = k0;
+    var vty = fresh_int_slice(6);
+    var velem = fresh_int_slice(6);
+    var locs = fresh_int_slice(6);
+    vty[0] = 0; vty[1] = 214; vty[2] = 0; vty[3] = 0; vty[4] = 0; vty[5] = 0;
+    var q = 0;
+    while (q < 6) { velem[q] = 0; locs[q] = -100; q = q + 1; }
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("tiercopy", 0, 0, 0, 6, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+// Returns the src operand of the IMov with dst==want, or -99 if the node
+// is not IMov, or -100 if absent.
+fn scan_mov_dst(blk: ptr<IBlock>, want: int) -> int {
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IMov(dd, ss) => { if (dd == want) { return ss; } }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return -100;
+}
+// Returns 1 iff block's v1 node is still IMov, 2 iff IConst, 0 else.
+fn scan_mov(blk: ptr<IBlock>) -> int {
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IMov(dd, _) => { if (dd == 1) { return 1; } }
+            IConst(dd, _, _) => { if (dd == 1) { return 2; } }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return 0;
+}
+// FNV-style digest over a block's complete inst sequence (tags + all
+// operand fields). Used to compare IR before/after rollback exactly.
+// (Deterministic; collision risk acknowledged and accepted for a
+// same-process self-check — the gate also asserts node counts.)
+fn snap_hash(blk: ptr<IBlock>) -> int {
+    var h = 0;
+    var n = blk.insts;
+    while (n != null) {
+        // Explicit per-kind tags: two nodes with identical operand fields
+        // but different kinds MUST digest differently (tag-mutation test
+        // below pins IBin-vs-ICmp).
+        match (n.i) {
+            IConst(dd, tt, vv) => { h = h * 31 + 11; h = h * 31 + dd; h = h * 31 + tt; h = h * 31 + vv; }
+            IBin(op, dd, aa, bb) => { h = h * 31 + 12; h = h * 31 + op; h = h * 31 + dd; h = h * 31 + aa; h = h * 31 + bb; }
+            ICmp(op, dd, aa, bb) => { h = h * 31 + 13; h = h * 31 + op; h = h * 31 + dd; h = h * 31 + aa; h = h * 31 + bb; }
+            IUn(op, dd, ss) => { h = h * 31 + 14; h = h * 31 + op; h = h * 31 + dd; h = h * 31 + ss; }
+            IMov(dd, ss) => { h = h * 31 + 15; h = h * 31 + dd; h = h * 31 + ss; }
+            IRet(v) => { h = h * 31 + 16; h = h * 31 + v; }
+            ILoad(dd, bb, ii) => { h = h * 31 + 17; h = h * 31 + dd; h = h * 31 + bb; h = h * 31 + ii; }
+            _ => { h = h * 31 + 19; }
+        }
+        n = n.next;
+    }
+    return h;
+}
+// Build (non-transitive predicate chain, all 64-bit): v0=ILoad int
+// (opaque), v1=IMov u64 dst from v0, v2=IMov int dst from v1,
+// v3=IMov int dst from v2, IRet(3). type_compatible(217,0) is false,
+// so the u64/int links are unendorsed in both tiers; T0 additionally
+// refuses to RECORD them. All hand movs verify via the integer-width
+// fallback. If the predicate assumption is wrong the asserts below
+// fail loudly (self-validating).
+fn build_nt_fn() -> ptr<IFn> {
+    var j4 = INode(IRet(3), null);
+    var j3 = INode(IMov(3, 2), j4);
+    var j2 = INode(IMov(2, 1), j3);
+    var j1 = INode(IMov(1, 0), j2);
+    var j0 = INode(ILoad(0, -1, 0), j1);
+    var b0 = IBlock(0, null, null);
+    b0.insts = j0;
+    var vty = fresh_int_slice(4);
+    var velem = fresh_int_slice(4);
+    var locs = fresh_int_slice(4);
+    vty[0] = 0; vty[1] = 217; vty[2] = 0; vty[3] = 0;
+    var q = 0;
+    while (q < 4) { velem[q] = 0; locs[q] = -100; q = q + 1; }
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("tiernt", 0, 0, 0, 4, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+// Find the IBin node with dst==want in a block (null if absent).
+fn find_bin(blk: ptr<IBlock>, want: int) -> ptr<INode> {
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IBin(_, dd, _, _) => { if (dd == want) { return n; } }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return null;
+}
+// Scan one block: find IBin with dst==wantDb (returns 1) and IConst with
+// dst==wantDc and value==wantV (returns 2 in *hit). Returns bitmask.
+fn scan_block(blk: ptr<IBlock>, wantDb: int, wantDc: int, wantV: int) -> int {
+    var hit = 0;
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IBin(_, dd, _, _) => { if (dd == wantDb) { hit = hit + 1; } }
+            IConst(dd, _, vv) => { if (dd == wantDc && vv == wantV) { hit = hit + 2; } }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return hit;
+}
+fn main() -> int {
+    var fails = 0;
+    var st = new Arr(6);
+    var va = new Arr(6);
+    var sr = new Arr(6);
+    // ---- T0 run: narrow fold kept, wide fold applied ----
+    opt_set_tier(1);
+    var f0 = build_fold_fn();
+    o_block(f0, f0.blocks, st, va, sr);
+    var h0 = scan_block(f0.blocks, 2, 5, 5);
+    if (h0 != 3) {
+        print("FAIL T0 expected kept-IBin(dst2) + folded-IConst(dst5,5)\n");
+        fails = 1;
+    }
+    // ---- legacy run on a FRESH fn: narrow folds to sign-extended -56 ----
+    opt_set_tier(0);
+    var f1 = build_fold_fn();
+    o_block(f1, f1.blocks, st, va, sr);
+    var n = f1.blocks.insts;
+    var legv = 0;
+    var legfound = 0;
+    while (n != null) {
+        match (n.i) {
+            IConst(dd, _, vv) => { if (dd == 2) { legv = vv; legfound = 1; } }
+            _ => {}
+        }
+        n = n.next;
+    }
+    if (legfound != 1 || legv != -56) {
+        print("FAIL legacy narrow fold is not the pinned -56\n");
+        fails = 1;
+    }
+    // ---- atomic preservation under o_fn, both tiers ----
+    var an1 = INode(IRet(-1), null);
+    var an0 = INode(IAtomicLoad(0, -1, 0, 0, 8), an1);
+    var ab = IBlock(0, null, null);
+    ab.insts = an0;
+    var av = fresh_int_slice(1);
+    var ae = fresh_int_slice(1);
+    var al = fresh_int_slice(1);
+    av[0] = 0; ae[0] = 0; al[0] = -100;
+    var asl = fresh_int_slice(1);
+    asl[0] = 0;
+    var af = IFn("atomkeep", 200, 0, 0, 1, 0, al, 0, av, ae, asl, ab, 1, null, 0);
+    opt_set_tier(1);
+    o_fn(af);
+    var kept0 = 0;
+    var m = af.blocks.insts;
+    while (m != null) {
+        match (m.i) {
+            IAtomicLoad(_, _, _, _, _) => { kept0 = 1; }
+            _ => {}
+        }
+        m = m.next;
+    }
+    opt_set_tier(0);
+    o_fn(af);
+    var kept1 = 0;
+    m = af.blocks.insts;
+    while (m != null) {
+        match (m.i) {
+            IAtomicLoad(_, _, _, _, _) => { kept1 = 1; }
+            _ => {}
+        }
+        m = m.next;
+    }
+    if (kept0 != 1 || kept1 != 1) {
+        print("FAIL dead atomic load not preserved in both tiers\n");
+        fails = 1;
+    }
+    // ---- inline candidacy shape ----
+    var cn1 = INode(IRet(0), null);
+    var cn0 = INode(IConst(0, 0, 7), cn1);
+    var cb = IBlock(0, null, null);
+    cb.insts = cn0;
+    var cv = fresh_int_slice(1);
+    var ce = fresh_int_slice(1);
+    var cl = fresh_int_slice(1);
+    cv[0] = 0; ce[0] = 0; cl[0] = -100;
+    var csl = fresh_int_slice(1);
+    csl[0] = 0;
+    var cf = IFn("tiny", 0, 0, 0, 1, 0, cl, 0, cv, ce, csl, cb, 1, null, 0);
+    var cp = IProg(cf, null, null, null, "");
+    if (i_candidate(cp, cf) != 1) {
+        print("FAIL tiny straight-line callee not a candidate\n");
+        fails = 1;
+    }
+    var bn1 = INode(IRet(-1), null);
+    var bn0 = INode(ICall(-1, "tiny", null), bn1);
+    var bb = IBlock(0, null, null);
+    bb.insts = bn0;
+    var bf = IFn("callsite", 200, 0, 0, 0, 0, cl, 0, cv, ce, csl, bb, 1, null, 0);
+    var bp = IProg(bf, null, null, null, "");
+    if (i_candidate(bp, bf) != 0) {
+        print("FAIL body containing ICall accepted as callee\n");
+        fails = 1;
+    }
+    var mf = IFn("main", 0, 0, 0, 1, 0, cl, 0, cv, ce, csl, cb, 1, null, 0);
+    var mp = IProg(mf, null, null, null, "");
+    if (i_candidate(mp, mf) != 0) {
+        print("FAIL main accepted as callee\n");
+        fails = 1;
+    }
+    // ---- const-prop guard: out-of-range narrow const kept as IMov in T0,
+    // folded in legacy (pinned exact behavior) ----
+    var st2 = new Arr(2);
+    var va2 = new Arr(2);
+    var sr2 = new Arr(2);
+    opt_set_tier(1);
+    var g0 = build_mov_fn();
+    o_block(g0, g0.blocks, st2, va2, sr2);
+    if (scan_mov(g0.blocks) != 1) {
+        print("FAIL T0 const-propagated out-of-range narrow const\n");
+        fails = 1;
+    }
+    opt_set_tier(0);
+    var g1 = build_mov_fn();
+    o_block(g1, g1.blocks, st2, va2, sr2);
+    if (scan_mov(g1.blocks) != 2) {
+        print("FAIL legacy did not const-propagate (behavior moved)\n");
+        fails = 1;
+    }
+    // ---- cross-type copy boundary (Q4): u8 link between int endpoints.
+    // T0 keeps IMov(2,1) (widths 64/32/64 disagree); legacy rewrites to
+    // IMov(2,0) (endpoint predicate only). All-64 control IMov(4,3) sites
+    // rewrite in BOTH tiers (ordinary opts work). Depth-2 v5: T0 keeps
+    // IMov(5,2) (no poisoned link recorded); legacy rewrites IMov(5,0)
+    // by prior behavior. Both verify clean.
+    var st3 = new Arr(6);
+    var va3 = new Arr(6);
+    var sr3 = new Arr(6);
+    var cA = build_copy_fn();
+    opt_set_tier(1);
+    o_block(cA, cA.blocks, st3, va3, sr3);
+    var t0gap = scan_mov_dst(cA.blocks, 2);
+    var t0ctl = scan_mov_dst(cA.blocks, 4);
+    var t0deep = scan_mov_dst(cA.blocks, 5);
+    var cB = build_copy_fn();
+    opt_set_tier(0);
+    o_block(cB, cB.blocks, st3, va3, sr3);
+    var legGap = scan_mov_dst(cB.blocks, 2);
+    var legCtl = scan_mov_dst(cB.blocks, 4);
+    var legDeep = scan_mov_dst(cB.blocks, 5);
+    if (t0gap != 1) {
+        print("FAIL T0 rewrote width-gap copy\n");
+        fails = 1;
+    }
+    if (legGap != 0) {
+        print("FAIL legacy did not rewrite width-gap copy (behavior moved)\n");
+        fails = 1;
+    }
+    if (t0ctl != 0 || legCtl != 0) {
+        print("FAIL all-64 control copy not rewritten in both tiers\n");
+        fails = 1;
+    }
+    if (t0deep != 2) {
+        print("FAIL T0 transitive copy bypass reopened at depth 2\n");
+        fails = 1;
+    }
+    if (legDeep != 0) {
+        print("FAIL legacy depth-2 copy behavior moved\n");
+        fails = 1;
+    }
+    var pA = IProg(cA, null, null, null, "");
+    var pB = IProg(cB, null, null, null, "");
+    if (verify_prog(pA, null) != 0 || verify_prog(pB, null) != 0) {
+        print("FAIL copy fixture results do not verify\n");
+        fails = 1;
+    }
+    // ---- non-transitive predicate chain (Q4): u64/int links, all 64-bit.
+    // type_compatible(217,0) is false, so the u64/int movs are unendorsed
+    // links in both tiers; T0 additionally refuses to RECORD them, so no
+    // later mov can chase past them. Legacy records (preserved behavior)
+    // and rewrites the endpoint. All hand movs verify via the integer-
+    // width fallback in both tiers.
+    var st4 = new Arr(4);
+    var va4 = new Arr(4);
+    var sr4 = new Arr(4);
+    var dA = build_nt_fn();
+    opt_set_tier(1);
+    o_block(dA, dA.blocks, st4, va4, sr4);
+    var ntT0a = scan_mov_dst(dA.blocks, 1);
+    var ntT0b = scan_mov_dst(dA.blocks, 2);
+    var ntT0c = scan_mov_dst(dA.blocks, 3);
+    var dB = build_nt_fn();
+    opt_set_tier(0);
+    o_block(dB, dB.blocks, st4, va4, sr4);
+    var ntLegA = scan_mov_dst(dB.blocks, 1);
+    var ntLegB = scan_mov_dst(dB.blocks, 2);
+    var ntLegC = scan_mov_dst(dB.blocks, 3);
+    if (ntT0a != 0 || ntT0b != 1 || ntT0c != 2) {
+        print("FAIL T0 crossed an unendorsed non-transitive link\n");
+        fails = 1;
+    }
+    if (ntLegA != 0 || ntLegB != 0 || ntLegC != 0) {
+        print("FAIL legacy non-transitive chain behavior moved\n");
+        fails = 1;
+    }
+    var pDA = IProg(dA, null, null, null, "");
+    var pDB = IProg(dB, null, null, null, "");
+    if (verify_prog(pDA, null) != 0 || verify_prog(pDB, null) != 0) {
+        print("FAIL non-transitive fixture results do not verify\n");
+        fails = 1;
+    }
+    // ---- real candidate transaction: accept mutates, reject rolls back.
+    // Site: v5 = IBin(add) i64 2+3 in a fresh fold fn. The checker decides
+    // on explicit witness scalars; the fixture stages the mutation on the
+    // LIVE node and restores the saved Inst on reject. Hashes prove the
+    // accepted result carries the rewrite and the rejected result matches
+    // the hashed pre-image exactly (inst tags + all operand fields of the
+    // covered kinds; vty/velem metadata and uncovered kinds are outside
+    // this digest by construction — stated scope, not full-IR proof).
+    var fr = build_fold_fn();
+    var nd = find_bin(fr.blocks, 5);
+    if (nd == null) {
+        print("FAIL rollback site not found\n");
+        fails = 1;
+    } else {
+        var hBefore = snap_hash(fr.blocks);
+        // tag-mutation negative: same operand fields, different kind
+        // (IBin -> ICmp) MUST digest differently; the old tagless form
+        // could not see this change.
+        var tagSaved = nd.i;
+        nd.i = ICmp(0, 5, 3, 4);
+        var hTag = snap_hash(fr.blocks);
+        nd.i = tagSaved;
+        if (hTag == hBefore) {
+            print("FAIL tag-changing mutation invisible to digest\n");
+            fails = 1;
+        }
+        if (snap_hash(fr.blocks) != hBefore) {
+            print("FAIL tag probe did not restore\n");
+            fails = 1;
+        }
+        var saved = nd.i;
+        // accept path: good witness -> apply -> trace present
+        if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 5, "rb", 1) != 1) {
+            print("FAIL good claim rejected in transaction\n");
+            fails = 1;
+        } else {
+            nd.i = IConst(5, 0, 5);
+            var hApplied = snap_hash(fr.blocks);
+            if (hApplied == hBefore) {
+                print("FAIL applied rewrite left no trace\n");
+                fails = 1;
+            }
+            var goodI = nd.i;
+            var hGood = hApplied;
+            // reject path: forged claim -> reject -> restore exact
+            nd.i = IConst(5, 0, 6);
+            if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 6, "rb", 2) != 0) {
+                print("FAIL forged claim accepted in transaction\n");
+                fails = 1;
+            } else {
+                nd.i = goodI;
+                var hRolled = snap_hash(fr.blocks);
+                if (hRolled != hGood) {
+                    print("FAIL rollback did not restore exact IR\n");
+                    fails = 1;
+                }
+            }
+            // restore the pristine node so later runs see clean IR
+            nd.i = saved;
+            if (snap_hash(fr.blocks) != hBefore) {
+                print("FAIL pristine restore mismatch\n");
+                fails = 1;
+            }
+            // second cycle: reject routes back to the PRISTINE original
+            // (not just the accepted state) through a checker verdict.
+            nd.i = IConst(5, 0, 9);
+            if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 9, "rb", 3) != 0) {
+                print("FAIL forged claim accepted in cycle 2\n");
+                fails = 1;
+            } else {
+                nd.i = saved;
+                if (snap_hash(fr.blocks) != hBefore) {
+                    print("FAIL cycle-2 rollback did not restore pristine IR\n");
+                    fails = 1;
+                }
+            }
+        }
+    }
+    opt_set_tier(0);
+    if (fails == 0) {
+        print("T2-TIER-FIXTURE PASS\n");
+        return 0;
+    }
+    print("T2-TIER-FIXTURE FAIL\n");
+    return 1;
+}

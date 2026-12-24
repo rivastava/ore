@@ -1,0 +1,6 @@
+// cap-revoke-ok: create and revoke without use after
+fn main() -> int {
+    let c: Cap = cap_create(1, 0x8000, 0x9000);
+    destroy(c);
+    return 0;
+}

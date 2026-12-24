@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+// Source positions are byte offsets; diagnostics count Unicode scalars.
+// Identifiers use the compiler's ASCII grammar. Strings and comments may
+// carry UTF-8. A bad encoding is never shortened or replaced.
+struct DevToken { kind: int, end: int, error: int, }
+fn dev_cont(c: int) -> int { if (c >= 128 && c <= 191) { return 1; } return 0; }
+fn dev_width(s: str, i: int, n: int) -> int {
+    var a = code(s,i);
+    if (a < 128) { return 1; }
+    if (a < 194 || a > 244 || i+1 >= n) { return 0; }
+    var b = code(s,i+1);
+    if (dev_cont(b) == 0) { return 0; }
+    if (a <= 223) { return 2; }
+    if (i+2 >= n) { return 0; }
+    if (dev_cont(code(s,i+2)) == 0) { return 0; }
+    if (a == 224 && b < 160) { return 0; }
+    if (a == 237 && b >= 160) { return 0; }
+    if (a <= 239) { return 3; }
+    if (i+3 >= n) { return 0; }
+    if (dev_cont(code(s,i+3)) == 0) { return 0; }
+    if (a == 240 && b < 144) { return 0; }
+    if (a == 244 && b >= 144) { return 0; }
+    return 4;
+}
+fn dev_digit(c: int) -> int {
+    if (c >= 48 && c <= 57) { return 1; } return 0;
+}
+fn dev_alpha(c: int) -> int {
+    if (c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return 1; } return 0;
+}
+fn dev_hex(c: int) -> int {
+    if (dev_digit(c) == 1 || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return 1; } return 0;
+}
+fn dev_equal(a: str, b: str) -> int {
+    var n=len(a); if (n != len(b)) { return 0; }
+    var i=0; while(i<n) { if(code(a,i)!=code(b,i)) { return 0; } i=i+1; }
+    return 1;
+}
+fn dev_has(chars: str, c: int) -> int {
+    var i = 0; var n = len(chars);
+    while (i < n) { if (code(chars,i) == c) { return 1; } i = i+1; }
+    return 0;
+}
+fn dev_newline(s: str, i: int, n: int) -> int {
+    if (code(s,i) == 13) {
+        if (i+1 < n) { if (code(s,i+1) == 10) { return 2; } }
+        return 1;
+    }
+    if (code(s,i) == 10) { return 1; }
+    return 0;
+}
+// White=0, newline=1, comment=2, identifier=3, numeric=4, quoted=5,
+// generic punctuation=6, statement boundary=7, index=8, guard=9.
+fn dev_token(s: str, i: int, n: int) -> DevToken {
+    var c = code(s,i); var next = -1;
+    if (i+1 < n) { next = code(s,i+1); }
+    if (c == 32 || c == 9) { return DevToken(0,i+1,0); }
+    var nl = dev_newline(s,i,n);
+    if (nl != 0) { return DevToken(1,i+nl,0); }
+    var j = i + 1;
+    if (c == 47 && next == 42) { return DevToken(0,j,1); }
+    if (c == 47 && next == 47) {
+        j = i+2;
+        while (j < n) { if (dev_newline(s,j,n) != 0) { break; } j=j+1; }
+        return DevToken(2,j,0);
+    }
+    if (c == 34) {
+        while (j < n) {
+            var q = code(s,j);
+            if (q == 34) { return DevToken(5,j+1,0); }
+            if (q == 10 || q == 13) { return DevToken(0,j,2); }
+            if (q == 92) {
+                j = j+1;
+                if (j >= n) { return DevToken(0,j,2); }
+                if (dev_newline(s,j,n) != 0) { return DevToken(0,j,2); }
+            }
+            j=j+1;
+        }
+        return DevToken(0,n,2);
+    }
+    if (c == 39) {
+        if (j >= n) { return DevToken(0,j,3); }
+        if (dev_newline(s,j,n) != 0) { return DevToken(0,j,3); }
+        if (code(s,j) == 92) {
+            j=j+1; if (j >= n) { return DevToken(0,j,3); }
+            if (dev_newline(s,j,n) != 0) { return DevToken(0,j,3); }
+            if (code(s,j) == 120) {
+                j=j+1;
+                if (j >= n) { return DevToken(0,j,3); }
+                if (dev_hex(code(s,j)) == 0) { return DevToken(0,j,3); }
+                j=j+1;
+                if (j<n) { if (dev_hex(code(s,j)) == 1) { j=j+1; } }
+            } else { j=j+1; }
+        } else {
+            var w = dev_width(s,j,n); if (w == 0) { return DevToken(0,j,5); }
+            j=j+w;
+        }
+        if (j >= n) { return DevToken(0,j,3); }
+        if (code(s,j) != 39) { return DevToken(0,j,3); }
+        return DevToken(5,j+1,0);
+    }
+    if (dev_alpha(c) == 1 || dev_digit(c) == 1) {
+        var kind=3; if (dev_digit(c)==1) { kind=4; }
+        while (j<n) {
+            var q = code(s,j);
+            if (dev_alpha(q) == 0 && dev_digit(q) == 0) {
+                if (kind != 4 || q != 46) { break; }
+            }
+            j=j+1;
+        }
+        return DevToken(kind,j,0);
+    }
+    if ((c == 38 && next == 38) || (c == 124 && next == 124)) { return DevToken(9,i+2,0); }
+    if ((c == 45 && next == 62) || (c == 61 && next == 62)) { return DevToken(6,i+2,0); }
+    if (next == 61 && dev_has("=!<>",c) == 1) { return DevToken(6,i+2,0); }
+    if ((c == 60 && next == 60) || (c == 62 && next == 62)) { return DevToken(6,i+2,0); }
+    if (c == 91) { return DevToken(8,j,0); }
+    if (c == 59 || c == 123 || c == 125) { return DevToken(7,j,0); }
+    if (dev_has("+-*/%<>=!&|^~?:.#()[],",c) == 1) { return DevToken(6,j,0); }
+    return DevToken(0,j,4);
+}
+
+struct DevIssue { reason: int, line: int, }
+fn dev_number(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var s = ""; var n = v;
+    while (n > 0) {
+        var d = n % 10;
+        s = cat(slice("0123456789",d,d+1),s);
+        n = n / 10;
+    }
+    return s;
+}
+fn dev_validate(s: str) -> DevIssue {
+    var n=len(s); var i=0; var line=1;
+    // Validate even bytes in comments. VFS rejects embedded NUL separately.
+    while (i < n) {
+        var nl=dev_newline(s,i,n);
+        if (nl != 0) { line=line+1; i=i+nl; continue; }
+        var w = dev_width(s,i,n);
+        if (w == 0) { return DevIssue(5,line); }
+        i=i+w;
+    }
+    i=0; line=1;
+    while (i < n) {
+        var t=dev_token(s,i,n);
+        if (t.error != 0) { return DevIssue(t.error,line); }
+        if (t.kind == 1) { line=line+1; }
+        i=t.end;
+    }
+    return DevIssue(0,0);
+}
+fn dev_reason(reason: int) -> str {
+    if (reason == 1) { return "block comments are not ORE"; }
+    if (reason == 2) { return "unterminated or newline in string"; }
+    if (reason == 3) { return "bad char literal"; }
+    if (reason == 4) { return "unexpected character outside literal or comment"; }
+    return "invalid UTF-8";
+}

@@ -1,0 +1,28 @@
+// X2 R6: release takes the Guard by value (consuming); lending it rejects,
+// proving single-attempt linearity is type-enforced, not conventional.
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var rg = lock_try_acquire(&l, t1);
+            match (rg) {
+                SyncOk(g) => {
+                    match (lock_release(&l, &g, t1)) {
+                        SyncOk(v) => { print(1); }
+                        SyncErr(e) => { print(2); }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

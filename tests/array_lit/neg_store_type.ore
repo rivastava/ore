@@ -1,0 +1,5 @@
+fn main() -> int {
+    var a = [1, 2];
+    a[0] = "x";
+    return 0;
+}

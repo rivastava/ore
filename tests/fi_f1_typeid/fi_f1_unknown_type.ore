@@ -1,0 +1,4 @@
+fn main() -> int {
+    var x: NoSuchType = 5;
+    return 0;
+}

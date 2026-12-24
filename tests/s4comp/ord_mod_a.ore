@@ -1,0 +1,8 @@
+// P9c include-order module A: declares OrdA with variant spelling 'Pick',
+// shared with ord_mod_b.ore. Context (annotation/parameter), never include
+// order, must select the enum; c_ord_a/b include the two modules in opposite
+// order and must stay byte-identical.
+enum OrdA {
+    Pick(v: int),
+    Other
+}

@@ -1,0 +1,17 @@
+// f3_026_loop_capture_pos: FI-REQ-026 — loop-capture identity. A
+// per-iteration local move-captured into a closure binds the value at
+// creation (iteration-local), not the post-increment shared cell.
+// Expected output: 0 1 2. (By-reference loop capture identity, F-410,
+// stays a separate open semantic decision.)
+fn main() -> int {
+    var i = 0;
+    while (i < 3) {
+        var cur = i;
+        i = i + 1;
+        let f = fn() -> int captures[move cur] {
+            return cur;
+        };
+        print(f());
+    }
+    return 0;
+}

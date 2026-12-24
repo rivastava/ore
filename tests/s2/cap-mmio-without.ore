@@ -1,0 +1,7 @@
+// cap-mmio-without: MMIO without cap (Device)
+fn main() -> int {
+    let p: ptr<int, Device> = 0x09000000 as ptr<int, Device>;
+    let v = *p;
+    print(v);
+    return 0;
+}

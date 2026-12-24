@@ -1,0 +1,8 @@
+// P9c include-order module B: shares the variant spelling 'Pick' with
+// ord_mod_a.ore under a different payload type. Context (annotation or
+// parameter type) must select the enum in either include order; resolving
+// the spelling by first declaration would make include order decide the type.
+enum OrdB {
+    Pick(v: str),
+    Other
+}

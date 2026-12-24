@@ -1,0 +1,178 @@
+// per-width integer + FP arithmetic + VConst patterns.
+// Every lane is pinned by an independent scalar oracle: 8/16/32-bit lanes
+// via shift-and-mask extraction (sound on negative words), 64-bit lanes
+// directly, FP lanes by exact bit patterns. Wrapping, signedness, FP
+// specials, and VConst halves are all pinned lane-by-lane.
+// Expected: T3-VEC-ARITH-MATCH + RC=0.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+// Lane extractors over stored words (shift+mask; sound on negative words).
+fn lane8(w: int, i: int) -> int { return (w >> (i * 8)) & 255; }
+fn lane16(w: int, i: int) -> int { return (w >> (i * 16)) & 65535; }
+fn lane32(w: int, i: int) -> int { return (w >> (i * 32)) & 4294967295; }
+
+fn main() -> int {
+    var bad = 0;
+    // ---- u8x16 (splatted; all 16 lanes equal, both stored words pinned).
+    var u8a = v128_splat_u8(100);
+    var u8b = v128_splat_u8(28);
+    var e = new Arr(4);
+    v128_store_u8(e, v128_add_u8(u8a, u8b));
+    if (check_lane("u8add0", lane8(e[0], 0), 128) != 0) { bad = 1; }
+    if (check_lane("u8add1", lane8(e[0], 7), 128) != 0) { bad = 1; }
+    if (check_lane("u8add2", lane8(e[1], 3), 128) != 0) { bad = 1; }
+    v128_store_u8(e, v128_sub_u8(u8a, u8b));
+    if (check_lane("u8sub", lane8(e[1], 5), 72) != 0) { bad = 1; }
+    v128_store_u8(e, v128_mul_u8(u8a, u8b));
+    // 100*28 = 2800; 2800 mod 256 = 240.
+    if (check_lane("u8mul", lane8(e[0], 2), 240) != 0) { bad = 1; }
+    v128_store_u8(e, v128_add_u8(v128_splat_u8(200), v128_splat_u8(100)));
+    if (check_lane("u8wrap", lane8(e[1], 1), 44) != 0) { bad = 1; }
+    // Bitwise: 0xF0 & 0xCC = 0xC0; | = 0xFC; ^ = 0x3C.
+    var u8c = v128_splat_u8(240);
+    var u8d = v128_splat_u8(204);
+    v128_store_u8(e, v128_and_u8(u8c, u8d));
+    if (check_lane("u8and", lane8(e[0], 4), 192) != 0) { bad = 1; }
+    v128_store_u8(e, v128_orr_u8(u8c, u8d));
+    if (check_lane("u8orr", lane8(e[0], 4), 252) != 0) { bad = 1; }
+    v128_store_u8(e, v128_eor_u8(u8c, u8d));
+    if (check_lane("u8eor", lane8(e[0], 4), 60) != 0) { bad = 1; }
+    // ---- i8x16 signed: -100 + 30 = -70 -> byte 186; 127 + 1 wraps to 128.
+    v128_store_i8(e, v128_add_i8(v128_splat_i8(0 - 100), v128_splat_i8(30)));
+    if (check_lane("i8add", lane8(e[0], 0), 186) != 0) { bad = 1; }
+    if (check_lane("i8add-hi", lane8(e[1], 7), 186) != 0) { bad = 1; }
+    v128_store_i8(e, v128_add_i8(v128_splat_i8(127), v128_splat_i8(1)));
+    if (check_lane("i8wrap", lane8(e[0], 6), 128) != 0) { bad = 1; }
+    // ---- u16x8: 1000 + 2000 = 3000; 1000 * 50 = 50000; wrap 60000+10000.
+    var u16a = v128_splat_u16(1000);
+    var u16b = v128_splat_u16(2000);
+    v128_store_u16(e, v128_add_u16(u16a, u16b));
+    if (check_lane("u16add", lane16(e[0], 0), 3000) != 0) { bad = 1; }
+    if (check_lane("u16add-hi", lane16(e[1], 3), 3000) != 0) { bad = 1; }
+    v128_store_u16(e, v128_mul_u16(u16a, v128_splat_u16(50)));
+    if (check_lane("u16mul", lane16(e[0], 1), 50000) != 0) { bad = 1; }
+    v128_store_u16(e, v128_add_u16(v128_splat_u16(60000), v128_splat_u16(10000)));
+    if (check_lane("u16wrap", lane16(e[1], 2), 4464) != 0) { bad = 1; }
+    // ---- i16x8: -1000 + 250 = -750 -> u16 64786.
+    v128_store_i16(e, v128_add_i16(v128_splat_i16(0 - 1000), v128_splat_i16(250)));
+    if (check_lane("i16add", lane16(e[0], 3), 64786) != 0) { bad = 1; }
+    // ---- u32/i32 via wide memory values (odd lanes nonzero through RAM).
+    // a[0] lanes (1,2); a[1] lanes (3,4); b[0] lanes (5,6); b[1] lanes (7,8).
+    var a = new Arr(4);
+    a[0] = 8589934593;
+    a[1] = 17179869187;
+    var b = new Arr(4);
+    b[0] = 25769803781;
+    b[1] = 34359738375;
+    var va = v128_load_u32(a);
+    var vb = v128_load_u32(b);
+    var c = new Arr(4);
+    // add lanes: [6,8,10,12] (lane-independent, no cross carry).
+    v128_store_u32(c, v128_add_u32(va, vb));
+    if (check_lane("u32add0", lane32(c[0], 0), 6) != 0) { bad = 1; }
+    if (check_lane("u32add1", lane32(c[0], 1), 8) != 0) { bad = 1; }
+    if (check_lane("u32add2", lane32(c[1], 0), 10) != 0) { bad = 1; }
+    if (check_lane("u32add3", lane32(c[1], 1), 12) != 0) { bad = 1; }
+    // sub lanes: each (lo-hi) mod 2^32 = 4294967292 (no cross borrow).
+    v128_store_u32(c, v128_sub_u32(va, vb));
+    if (check_lane("u32sub0", lane32(c[0], 0), 4294967292) != 0) { bad = 1; }
+    if (check_lane("u32sub3", lane32(c[1], 1), 4294967292) != 0) { bad = 1; }
+    // mul lanes: [1*5, 2*6, 3*7, 4*8] = [5,12,21,32].
+    v128_store_u32(c, v128_mul_u32(va, vb));
+    if (check_lane("u32mul0", lane32(c[0], 0), 5) != 0) { bad = 1; }
+    if (check_lane("u32mul3", lane32(c[1], 1), 32) != 0) { bad = 1; }
+    // Bitwise i32 via splats: 0xF0F0F0F0 & 0xCCCCCCCC = 0xC0C0C0C0.
+    var w32a = v128_splat_i32(4042322160);
+    var w32b = v128_splat_i32(3435973836);
+    v128_store_i32(c, v128_and_i32(w32a, w32b));
+    if (check_lane("i32and", lane32(c[0], 0), 3233857728) != 0) { bad = 1; }
+    if (check_lane("i32and-hi", lane32(c[1], 1), 3233857728) != 0) { bad = 1; }
+    v128_store_i32(c, v128_orr_i32(w32a, w32b));
+    if (check_lane("i32orr", lane32(c[0], 1), 4244438268) != 0) { bad = 1; }
+    v128_store_i32(c, v128_eor_i32(w32a, w32b));
+    if (check_lane("i32eor", lane32(c[1], 0), 1010580540) != 0) { bad = 1; }
+    // ---- u64x2: wrapping add matches scalar wrap exactly.
+    var u64a = v128_splat_u64(9223372036854775800);
+    var u64b = v128_splat_u64(100);
+    var g = new Arr(4);
+    v128_store_u64(g, v128_add_u64(u64a, u64b));
+    if (check_lane("u64wrap0", g[0], 0 - 9223372036854775716) != 0) { bad = 1; }
+    if (check_lane("u64wrap1", g[1], 0 - 9223372036854775716) != 0) { bad = 1; }
+    // ---- i64x2: -5 + 3 = -2 in both lanes.
+    v128_store_i64(g, v128_add_i64(v128_splat_i64(0 - 5), v128_splat_i64(3)));
+    if (check_lane("i64add0", g[0], 0 - 2) != 0) { bad = 1; }
+    if (check_lane("i64add1", g[1], 0 - 2) != 0) { bad = 1; }
+    // ---- f32x4 (bit-pattern oracles; all values exact, no rounding).
+    // 1.5 + 2.25 = 3.75 -> bits 1081081856 in every lane.
+    var f1 = v128_splat_f32(1069547520);
+    var f2 = v128_splat_f32(1074790400);
+    var fc = new Arr(4);
+    v128_store_f32(fc, v128_add_f32(f1, f2));
+    if (check_lane("f32add0", lane32(fc[0], 0), 1081081856) != 0) { bad = 1; }
+    if (check_lane("f32add3", lane32(fc[1], 1), 1081081856) != 0) { bad = 1; }
+    // 3.75 - 1.5 = 2.25 -> bits 1074790400.
+    v128_store_f32(fc, v128_sub_f32(v128_splat_f32(1081081856), f1));
+    if (check_lane("f32sub", lane32(fc[0], 1), 1074790400) != 0) { bad = 1; }
+    // 1.5 * 2.0 = 3.0 -> bits 1077936128.
+    v128_store_f32(fc, v128_mul_f32(f1, v128_splat_f32(1073741824)));
+    if (check_lane("f32mul", lane32(fc[1], 0), 1077936128) != 0) { bad = 1; }
+    // 7.0 / 2.0 = 3.5 -> bits 1080033280.
+    v128_store_f32(fc, v128_div_f32(v128_splat_f32(1088421888), v128_splat_f32(1073741824)));
+    if (check_lane("f32div", lane32(fc[0], 0), 1080033280) != 0) { bad = 1; }
+    // 1.0 / 0.0 = +Inf -> bits 2139095040.
+    v128_store_f32(fc, v128_div_f32(v128_splat_f32(1065353216), v128_splat_f32(0)));
+    if (check_lane("f32inf", lane32(fc[1], 1), 2139095040) != 0) { bad = 1; }
+    // -0.0 + +0.0 = +0.0 (round-to-nearest; sign rule pinned).
+    v128_store_f32(fc, v128_add_f32(v128_splat_f32(0 - 2147483648), v128_splat_f32(0)));
+    if (check_lane("f32nzero", lane32(fc[0], 0), 0) != 0) { bad = 1; }
+    // Subnormal preserved (FZ==0 pin): 1 + 0 = 1 (bits).
+    v128_store_f32(fc, v128_add_f32(v128_splat_f32(1), v128_splat_f32(0)));
+    if (check_lane("f32subnorm", lane32(fc[0], 0), 1) != 0) { bad = 1; }
+    // 0.0 / 0.0 = NaN: exponent all-ones, mantissa nonzero (payload free).
+    v128_store_f32(fc, v128_div_f32(v128_splat_f32(0), v128_splat_f32(0)));
+    var nanbits = lane32(fc[0], 0);
+    if (check_lane("f32nan-exp", (nanbits >> 23) & 255, 255) != 0) { bad = 1; }
+    if ((nanbits & 8388607) == 0) {
+        print("MISMATCH f32nan-mantissa: zero\n");
+        bad = 1;
+    }
+    // ---- f64x2: 1.5 + 2.5 = 4.0 -> bits 4616189618054758400.
+    var d1 = v128_splat_f64(4609434218613702656);
+    var d2 = v128_splat_f64(4612811918334230528);
+    var dc = new Arr(4);
+    v128_store_f64(dc, v128_add_f64(d1, d2));
+    if (check_lane("f64add0", dc[0], 4616189618054758400) != 0) { bad = 1; }
+    if (check_lane("f64add1", dc[1], 4616189618054758400) != 0) { bad = 1; }
+    // ---- VConst inline patterns.
+    var k = new Arr(4);
+    v128_store_i32(k, v128_const_i32(0, 0));
+    if (check_lane("const0", k[0], 0) != 0) { bad = 1; }
+    if (check_lane("const0b", k[1], 0) != 0) { bad = 1; }
+    v128_store_i32(k, v128_const_i32(0 - 1, 0 - 1));
+    if (check_lane("constones", k[0], 0 - 1) != 0) { bad = 1; }
+    if (check_lane("constonesb", k[1], 0 - 1) != 0) { bad = 1; }
+    v128_store_i32(k, v128_const_i32(305419896, 0 - 1698898192));
+    if (check_lane("constlo", k[0], 305419896) != 0) { bad = 1; }
+    if (check_lane("consthi", k[1], 0 - 1698898192) != 0) { bad = 1; }
+    // INT64_MIN half via folded literal (0 - MAX - 1): backend 2^62+lsl path.
+    v128_store_i64(k, v128_const_i64(0 - 9223372036854775807 - 1, 0));
+    if (check_lane("constmin", k[0], 0 - 9223372036854775807 - 1) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-ARITH-MATCH\n");
+    } else {
+        print("T3-VEC-ARITH-MISMATCH\n");
+    }
+    return bad;
+}

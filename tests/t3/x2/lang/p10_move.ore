@@ -1,0 +1,49 @@
+// X2 P10: Guard moves through an ordinary function and back (consumed once
+// per move; the returned Guard still releases); Lock moves through an
+// ordinary function with identity intact (address-independent: the Guard
+// releases against the moved Lock, proving no raw-address identity).
+#include "../../../../stdlib/sync.ore"
+fn there_and_back(g: Guard) -> Guard {
+    return g;
+}
+fn passthru(l: Lock) -> Lock {
+    return l;
+}
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var m = passthru(l);
+            var rg = lock_try_acquire(&m, t1);
+            match (rg) {
+                SyncOk(g) => {
+                    print(guard_owner(&g));
+                    var g2 = there_and_back(g);
+                    match (lock_release(&m, g2, t1)) {
+                        SyncOk(v) => {
+                            print(sync_lock_state(lock_slot(&m)));
+                        }
+                        SyncErr(e) => { return 1; }
+                    }
+                }
+                SyncErr(e) => { return 1; }
+            }
+            match (lock_destroy(m)) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

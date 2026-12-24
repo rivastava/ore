@@ -1,0 +1,6 @@
+// atomic Acquire store - negative: Acquire not allowed for store
+fn main() -> int {
+    let a: Atomic<int> = atomic_new(0);
+    atomic_store(a, 1, Acquire);
+    return 0;
+}

@@ -1,0 +1,17 @@
+// X3-0 N5: nested capture chain. The inner closure moves the outer
+// capture into itself; the outer body may not use it afterwards.
+#include "../../../stdlib/vec.ore"
+fn sink(v: Vec<int>) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var f = fn() -> int captures[move v] {
+        var g = fn() -> int captures[move v] { sink(v); return 1; };
+        var r = g();
+        return r + vec_get_int(&v, 0);
+    };
+    print(f());
+    return 0;
+}

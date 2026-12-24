@@ -1,0 +1,9 @@
+#include "span_inc.ore"
+fn helper(x: int) -> int {
+    return x + 1;
+}
+fn main() -> int {
+    print(helper(41));
+    print(inc_one(10));
+    return 0;
+}

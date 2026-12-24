@@ -1,0 +1,39 @@
+// T2 unroll zero-effect regression (unconditional-copy1 class).
+//
+// A factor-2 middle-exit copy executed its first copy before any test,
+// so a zero-trip loop with memory effects performed one out-of-bounds
+// copy: wrong outputs on mapped buffers, faults on empty growth
+// buffers (vec_copy_words with n=0). Prints 0 0 7 8 0 1 2 3 4.
+// Any factor-2 zero-trip regression fails this file's golden comparison.
+#include "../../stdlib/vec.ore"
+
+fn main() -> int {
+    // Zero-trip direct copy on mapped buffers: no phantom write.
+    var a = new Arr(4);
+    var b = new Arr(4);
+    a[0] = 7;
+    a[1] = 8;
+    b[0] = 0;
+    b[1] = 0;
+    vec_copy_words(b, a, 0);
+    print(b[0]);
+    print(b[1]);
+    // Normal copy still works.
+    vec_copy_words(b, a, 2);
+    print(b[0]);
+    print(b[1]);
+    // Growth from empty: first growth copies 0 words (must not fault),
+    // second growth copies 4 (must preserve).
+    var v = vec_new_int();
+    vec_push_int(&mut v, 0);
+    vec_push_int(&mut v, 1);
+    vec_push_int(&mut v, 2);
+    vec_push_int(&mut v, 3);
+    vec_push_int(&mut v, 4);
+    print(vec_get_int(&v, 0));
+    print(vec_get_int(&v, 1));
+    print(vec_get_int(&v, 2));
+    print(vec_get_int(&v, 3));
+    print(vec_get_int(&v, 4));
+    return 0;
+}

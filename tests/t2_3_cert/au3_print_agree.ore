@@ -1,0 +1,38 @@
+#include "stdlib/front.ore"
+#include "stdlib/array.ore"
+#include "stdlib/module.ore"
+#include "stdlib/ir.ore"
+// T2.3 AU-3 regression: IPrint operand/desc type agreement.
+// A hand-built IPrint whose descriptor disagrees with the vreg type must
+// be rejected (native %s-over-int fault class); a well-formed IPrint
+// must be accepted. Pre-fix status: mismatch accepted (0 errors).
+fn mk_printfn(mismatch: int) -> ptr<IFn> {
+  var b0 = IBlock(0, null, null);
+  var n2 = INode(IRet(-1), null);
+  var tt = 0;
+  if (mismatch == 1) { tt = 3; }
+  var n1 = INode(IPrint(0, tt), n2);
+  var n0 = INode(IConst(0, 0, 65), n1);
+  b0.insts = n0;
+  var vty = fresh_int_slice(1);
+  var velem = fresh_int_slice(1);
+  var slty = fresh_int_slice(1);
+  var locs = fresh_int_slice(1);
+  vty[0]=0; velem[0]=0; locs[0]=-100; slty[0]=0;
+  var f = IFn("print_probe", 200, 0, 0, 1, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+  return f;
+}
+fn probe(mismatch: int) -> int {
+  var f = mk_printfn(mismatch);
+  var p = IProg(f, null, null, null, "");
+  var e = verify_prog(p, null);
+  return e;
+}
+fn main() -> int {
+  var bad = 0;
+  if (probe(1) == 0) { bad = bad + 1; }
+  if (probe(0) != 0) { bad = bad + 1; }
+  if (bad > 0) { print("AU3-FAIL print type agreement not enforced\n"); return 1; }
+  print("AU3-OK print type agreement enforced\n");
+  return 0;
+}

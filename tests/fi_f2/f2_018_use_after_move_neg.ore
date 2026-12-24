@@ -1,0 +1,8 @@
+// FI-REQ-018 negative: use after move must FAIL.
+struct Handle { id: int }
+fn main() -> int {
+    var h = Handle(0);
+    var a = h;
+    print(h);
+    return 0;
+}

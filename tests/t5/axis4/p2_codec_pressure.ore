@@ -1,0 +1,28 @@
+// p2_codec_pressure: codec as resource pressure. 10KB patterned input
+// (multi stored blocks), full round-trip verify, output growth observed
+// (cap doubling pinned), plus a streaming fixed-block leg.
+#include "../../../stdlib/vec.ore"
+#include "../axis2/codec.ore"
+fn main() -> int {
+    var src = bytebuf_new();
+    var i = 0;
+    while (i < 10000) {
+        bytebuf_push(&mut src, (i * 13 + 7) & 255);
+        i = i + 1;
+    }
+    var enc = bytebuf_new();
+    print(gz_encode(bytebuf_as_slice(&src), 10000, &mut enc));
+    print(bytebuf_len(&enc));
+    var dec = bytebuf_new();
+    print(gz_decode_all(bytebuf_as_slice(&enc), bytebuf_len(&enc), 100000, &mut dec));
+    print(bytebuf_len(&dec));
+    print(bytebuf_cap(&dec));
+    var bad = 0;
+    var j = 0;
+    while (j < 10000) {
+        if (bytebuf_get(&dec, j) != bytebuf_get(&src, j)) { bad = 1; }
+        j = j + 1;
+    }
+    print(bad);
+    return 0;
+}

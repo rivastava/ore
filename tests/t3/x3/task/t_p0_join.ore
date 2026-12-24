@@ -1,0 +1,46 @@
+// X3 T1: spawn -> poll -> done -> join, exact census.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_a(t: &mut Task<StA>) -> int {
+    t.state.n = t.state.n + 1;
+    var r = task_note_done(t.id, 0);
+    match (r) {
+        SyncOk(v) => { return 1; }
+        SyncErr(e) => { return 2; }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var r1 = task_spawn<StA>(s.id, StA(5));
+            match (r1) {
+                SyncOk(t) => {
+                    var id = t.id;
+                    print(showi(sched_poll(s.id, id)));
+                    print(step_a(&mut t));
+                    print(showi(sched_poll(s.id, id)));
+                    var rj = task_join<StA>(&t);
+                    match (rj) {
+                        SyncOk(v) => {
+                            print(v * 10 + t.state.n);
+                            print(showi(scope_finish(&s)));
+                        }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}

@@ -57,6 +57,45 @@ REF = {
     "cbnz x0": 0xB5000000,
     "b.eq": 0x54000000,
     "msub": 0x9B07A0C5,
+    "blr x16": 0xD63F0200,
+    "ldrh w0,[x1,#8]": 0x79401020,
+    "strh w2,[x3,#10]": 0x79001462,
+    "sxtb x0,w1": 0x93401C20,
+    "sxtb w0,w1": 0x13001C20,
+    "sxth x0,w1": 0x93403C20,
+    "sxth w14,w15": 0x13003DEE,
+    "uxtb w18,w19": 0x53001E72,
+    "uxth w16,w17": 0x53003E30,
+    "fadd d0,d1,d2": 0x1E622820,
+    "fadd s0,s1,s2": 0x1E222820,
+    "fsub d0,d1,d2": 0x1E623820,
+    "fsub s20,s21,s22": 0x1E363AB4,
+    "fmul d0,d1,d2": 0x1E620820,
+    "fmul s23,s24,s25": 0x1E390B17,
+    "fdiv d0,d1,d2": 0x1E621820,
+    "fdiv s0,s1,s2": 0x1E221820,
+    "fcmp d0,d1": 0x1E612000,
+    "fcmp s0,s1": 0x1E212000,
+    "fneg d0,d1": 0x1E614020,
+    "fneg s0,s1": 0x1E214020,
+    "fcvt d0,s0": 0x1E22C000,
+    "fcvt s0,d0": 0x1E624000,
+    "fcvtzs x0,d0": 0x9E780000,
+    "fcvtzs w0,s0": 0x1E380000,
+    "fcvtzs x6,s7": 0x9E3800E6,
+    "fcvtzs w8,d9": 0x1E780128,
+    "fcvtzu x0,d0": 0x9E790000,
+    "fcvtzu w0,s0": 0x1E390000,
+    "fcvtzu x10,s11": 0x9E39016A,
+    "fcvtzu w12,d13": 0x1E7901AC,
+    "scvtf d0,x1": 0x9E620020,
+    "scvtf d0,w1": 0x1E620020,
+    "scvtf s0,x1": 0x9E220020,
+    "scvtf s2,w3": 0x1E220062,
+    "ucvtf d0,x1": 0x9E630020,
+    "ucvtf d0,w1": 0x1E630020,
+    "ucvtf s0,w1": 0x1E230020,
+    "ucvtf s4,x5": 0x9E2300A4,
 }
 
 
@@ -79,8 +118,22 @@ def main():
         b = os.path.join(d, "enc_test.bin")
         sdks = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"],
                               capture_output=True, text=True).stdout.strip()
+        r = subprocess.run(["as", "-arch", "arm64", "-o", os.path.join(d, "shim.o"),
+                                    os.path.join(ROOT, "tools", "free_raw_host.s")],
+                                   capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"ENCODER-TEST: shim as failed\n{r.stderr[:200]}")
+            return 1
+        r = subprocess.run(["as", "-arch", "arm64", "-o", os.path.join(d, "vfs_host.o"),
+                                    os.path.join(ROOT, "tools", "vfs_host.s")],
+                                   capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"ENCODER-TEST: shim as failed\n{r.stderr[:200]}")
+            return 1
         r = subprocess.run(["ld", "-arch", "arm64", "-platform_version", "macos", "26.0", "26.1",
-                            "-e", "_start", "-o", b, o, "-lSystem", "-syslibroot", sdks],
+                            "-e", "_start", "-o", b, o,
+                            os.path.join(d, "shim.o"), os.path.join(d, "vfs_host.o"),
+                            "-lSystem", "-syslibroot", sdks],
                            capture_output=True, text=True)
         if r.returncode != 0:
             print(f"ENCODER-TEST: ld failed\n{r.stderr[:400]}")

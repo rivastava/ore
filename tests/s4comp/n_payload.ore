@@ -1,0 +1,17 @@
+// N3: payload type wrong for the selected enum variant.
+// Context selects ResultA uniquely; the int payload given a str errors.
+enum ResultA {
+    Ok(v: int),
+    Err(e: int)
+}
+enum ResultB {
+    Ok(v: int),
+    Err(e: int)
+}
+fn make_a() -> ResultA {
+    return Ok("nope");
+}
+fn main() -> int {
+    print(0);
+    return 0;
+}

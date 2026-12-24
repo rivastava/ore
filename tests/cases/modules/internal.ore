@@ -1,0 +1,9 @@
+module internal;
+
+fn helper(x: int) -> int {
+    return x * 2;
+}
+
+pub fn run(x: int) -> int {
+    return helper(x);
+}

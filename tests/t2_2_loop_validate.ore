@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_2_loop_validate.ore - OPT-05 loop cert + guard proof.
+//
+// LICM: an invariant add chains out of the loop (count==2, placed in the
+// preheader); an invariant div stays; a loop whose preheader sits inside
+// the loop is skipped whole. IV: a canonical dead counter is eliminated
+// under tier 2; the same loop with an atomic reader keeps its chain.
+// LSR: the width gate admits i64 and denies i32 under tier 2.
+// (No &&/||: ORE eager.)
+
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+#include "../stdlib/loops.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+
+fn l_arrays(nv: int, ns: int, slty0: int) -> ptr { return new Arr(nv); }
+
+fn l_mkfn(nm: str, b0: ptr<IBlock>, nblocks: int, nvregs: int, nslots: int, slty0: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(nvregs);
+    var velem = fresh_int_slice(nvregs);
+    var locs = fresh_int_slice(nvregs);
+    var i = 0;
+    while (i < nvregs) {
+        vty[i] = 0; velem[i] = 0; locs[i] = -100;
+        i = i + 1;
+    }
+    var slty = fresh_int_slice(nslots);
+    var j = 0;
+    while (j < nslots) {
+        slty[j] = slty0;
+        j = j + 1;
+    }
+    var f = IFn(nm, 0, 0, 2, nvregs, nslots, locs, 0, vty, velem, slty, b0, nblocks, null, 0);
+    return f;
+}
+
+fn l_loop(h: ptr<IBlock>, ids: ptr<IntNode>, p: ptr<IBlock>) -> ptr<Loop> {
+    var lp = Loop(h, ids, p, null);
+    return lp;
+}
+
+// P: jump H. H: t2 = a0+b1; br H->B/X(unused X). B: r3 = t2; jump H.
+// X: ret r3. Invariant add + chained mov hoist to P.
+fn build_licm() -> ptr<IFn> {
+    var rx = INode(IRet(3), null);
+    var bx = IBlock(3, rx, null);
+    var jb = INode(IBr(-1, null, null), null);
+    var mv = INode(IMov(3, 2), jb);
+    var bb = IBlock(2, mv, bx);
+    var jh = INode(IBr(-1, bb, bb), null);
+    var bn = INode(IBin(0, 2, 0, 1), jh);
+    var bh = IBlock(1, bn, bb);
+    var jp = INode(IBr(-1, bh, bh), null);
+    var bp = IBlock(0, jp, bh);
+    return l_mkfn("licmfn", bp, 4, 4, 1, 0);
+}
+
+// Same but the invariant op is a div: must stay.
+fn build_licm_div() -> ptr<IFn> {
+    var rx = INode(IRet(3), null);
+    var bx = IBlock(3, rx, null);
+    var jb = INode(IBr(-1, null, null), null);
+    var bb = IBlock(2, jb, bx);
+    var jh = INode(IBr(-1, bb, bb), null);
+    var dv = INode(IBin(3, 2, 0, 1), jh);
+    var bh = IBlock(1, dv, bb);
+    var jp = INode(IBr(-1, bh, bh), null);
+    var bp = IBlock(0, jp, bh);
+    return l_mkfn("licmdiv", bp, 4, 4, 1, 0);
+}
+
+// Canonical dead counter, slot 0, k in preheader.
+// P: k8=1; jump H. H: br v0 -> B/X. B: t5=[s0]; u6=t5+k8; [s0]=u6;
+// jump H. X: ret 0. Closed CFG so nl_analyze discovers the loop.
+fn build_iv() -> ptr<IFn> {
+    var rx = INode(IRet(0), null);
+    var bx = IBlock(3, rx, null);
+    var bb = IBlock(2, null, bx);
+    var jh = INode(IBr(0, bb, bx), null);
+    var bh = IBlock(1, jh, bb);
+    var jb = INode(IBr(-1, bh, bh), null);
+    var st = INode(IStore(-1, 0, 6), jb);
+    var bn = INode(IBin(0, 6, 5, 8), st);
+    var ld = INode(ILoad(5, -1, 0), bn);
+    bb.insts = ld;
+    var jp = INode(IBr(-1, bh, bh), null);
+    var kc = INode(IConst(8, 0, 1), jp);
+    var bp = IBlock(0, kc, bh);
+    return l_mkfn("ivfn", bp, 4, 9, 1, 0);
+}
+
+fn main() -> int {
+    var bad = 0;
+    // Validators engage under tier 2 (guards are tier-gated by design).
+    opt_set_tier(2);
+    // LICM positive.
+    var f = build_licm();
+    var bh = f.blocks.next;
+    var bb = bh.next;
+    var bp = f.blocks;
+    var ids = IntNode(1, IntNode(2, null));
+    var lp = l_loop(bh, ids, bp);
+    var c = licm_loop(f, lp);
+    if (c != 2) { bad = bad + 1; }
+    var pinc = 0;
+    var pmov = 0;
+    var pn = bp.insts;
+    while (pn != null) {
+        match (pn.i) {
+            IBin(_, _, _, _) => { pinc = pinc + 1; }
+            IMov(_, _) => { pmov = pmov + 1; }
+            IBr(_, _, _) => {}
+            _ => { bad = bad + 1; }
+        }
+        pn = pn.next;
+    }
+    if (pinc != 1) { bad = bad + 1; }
+    if (pmov != 1) { bad = bad + 1; }
+    var hn = bh.insts;
+    var honlybr = 1;
+    while (hn != null) {
+        match (hn.i) {
+            IBr(_, _, _) => {}
+            _ => { honlybr = 0; }
+        }
+        hn = hn.next;
+    }
+    if (honlybr == 0) { bad = bad + 1; }
+    // LICM div hostile + cert units.
+    var fd = build_licm_div();
+    var bhd = fd.blocks.next;
+    var bpd = fd.blocks;
+    var idsd = IntNode(1, IntNode(2, null));
+    var lpd = l_loop(bhd, idsd, bpd);
+    var cd = licm_loop(fd, lpd);
+    if (cd != 0) { bad = bad + 1; }
+    var stilldiv = 0;
+    var dn = bhd.insts;
+    while (dn != null) {
+        match (dn.i) {
+            IBin(o, _, _, _) => { if (o == 3) { stilldiv = 1; } }
+            _ => {}
+        }
+        dn = dn.next;
+    }
+    if (stilldiv == 0) { bad = bad + 1; }
+    // LICM preheader-inside-loop hostile: whole loop skipped.
+    var fp = build_licm();
+    var bhp = fp.blocks.next;
+    var ids2 = IntNode(1, IntNode(2, null));
+    var lpp = l_loop(bhp, ids2, bhp);
+    var cp = licm_loop(fp, lpp);
+    if (cp != 0) { bad = bad + 1; }
+    // IV positive under tier 2.
+    opt_set_tier(2);
+    var v = build_iv();
+    var vc = iv_fn(v);
+    if (vc != 1) { bad = bad + 1; }
+    var vb = blk_by_id(v, 2);
+    var vnn = vb.insts;
+    var vnop = 0;
+    while (vnn != null) {
+        match (vnn.i) {
+            INop => { vnop = vnop + 1; }
+            IBr(_, _, _) => {}
+            _ => { bad = bad + 1; }
+        }
+        vnn = vnn.next;
+    }
+    if (vnop != 3) { bad = bad + 1; }
+    // IV atomic hostile: chain preserved.
+    var w = build_iv();
+    var wb = blk_by_id(w, 2);
+    var at = INode(IAtomicLoad(7, -1, 0, 1, 8), null);
+    var wx = blk_by_id(w, 3);
+    var xr = INode(IRet(0), null);
+    at.next = xr;
+    wx.insts = at;
+    var wc = iv_fn(w);
+    if (wc != 0) { bad = bad + 1; }
+    var wst = 0;
+    var wn = wb.insts;
+    while (wn != null) {
+        match (wn.i) {
+            IStore(_, _, _) => { wst = 1; }
+            _ => {}
+        }
+        wn = wn.next;
+    }
+    if (wst == 0) { bad = bad + 1; }
+    // LSR width gate units.
+    var narrow = build_iv();
+    narrow.slty[0] = 212;
+    if (lsr_slot_ok(narrow, 0) != 0) { bad = bad + 1; }
+    var wide = build_iv();
+    if (lsr_slot_ok(wide, 0) != 1) { bad = bad + 1; }
+    var lz = lsr_loop(narrow, l_loop(narrow.blocks.next, IntNode(1, IntNode(2, null)), narrow.blocks));
+    if (lz != 0) { bad = bad + 1; }
+    opt_set_tier(0);
+    if (bad != 0) {
+        print("T2-LOOP-VALIDATE FAIL bad=");
+        print(bad);
+        print("\n");
+        return 1;
+    }
+    print("T2-LOOP-VALIDATE PASS\n");
+    return 0;
+}

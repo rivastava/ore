@@ -1,0 +1,27 @@
+// P8: nested generic Result composition — an inner Result payload
+// inside an outer Result, both constructed with full context.
+#include "../../stdlib/vec.ore"
+enum Wrap<T> {
+    Hold(v: T),
+    Empty
+}
+enum Outcome<E> {
+    Fine(v: int),
+    Bad(e: E)
+}
+fn inner() -> Wrap<int> {
+    return Hold(9);
+}
+fn main() -> int {
+    var w: Wrap<int> = inner();
+    match (w) {
+        Hold(v) => { print(v); }
+        Empty => { print(0); }
+    }
+    var o: Outcome<int> = Fine(3);
+    match (o) {
+        Fine(v) => { print(v); }
+        Bad(e) => { print(e); }
+    }
+    return 0;
+}

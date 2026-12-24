@@ -1,0 +1,8 @@
+// only "C" is a supported foreign convention.
+// Expected: RC=1 with the convention diagnostic.
+extern "Rust" fn ore_nope(x: int) -> int;
+
+fn main() -> int {
+    print(ore_nope(1));
+    return 0;
+}

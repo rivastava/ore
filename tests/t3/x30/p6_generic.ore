@@ -1,0 +1,19 @@
+// X3-0 P6: generic move-only captured value (Wrap<Vec<int>>) consumed once.
+#include "../../../stdlib/vec.ore"
+struct Wrap<T> {
+    v: T
+}
+fn unwrap<T>(w: Wrap<T>) -> T {
+    return w.v;
+}
+fn sink(v: Vec<int>) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var w = Wrap<Vec<int>>(v);
+    var f = fn() -> int captures[move w] { sink(unwrap<Vec<int>>(w)); return 7; };
+    print(f());
+    return 0;
+}

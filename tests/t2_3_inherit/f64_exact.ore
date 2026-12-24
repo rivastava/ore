@@ -1,0 +1,278 @@
+// F-103 bit-exact float literal regression (independent Python oracle).
+fn scale512() -> f64 {
+    var s = 1.0;
+    var i = 0;
+    while (i < 512) { s = s * 2.0; i = i + 1; }
+    return s;
+}
+fn scale562() -> f64 {
+    var s = 1.0;
+    var i = 0;
+    while (i < 562) { s = s * 2.0; i = i + 1; }
+    return s;
+}
+fn main() -> int {
+    var bad = 0;
+    var s0 = 1.0; var i0 = 0; while (i0 < 56) { s0 = s0 * 2.0; i0 = i0 + 1; }
+    var sc0 = 0.1234 * s0;
+    if (sc0 == 8891907104280307.0) { } else { print(1000); bad = bad + 1; }
+    var s1 = 1.0; var i1 = 0; while (i1 < 64) { s1 = s1 * 2.0; i1 = i1 + 1; }
+    var sc1 = 0.0003 * s1;
+    if (sc1 == 5534023222112865.0) { } else { print(1001); bad = bad + 1; }
+    var s2 = 1.0; var i2 = 0; while (i2 < 68) { s2 = s2 * 2.0; i2 = i2 + 1; }
+    var sc2 = 0.00003 * s2;
+    if (sc2 == 8854437155380585.0) { } else { print(1002); bad = bad + 1; }
+    var s3 = 1.0; var i3 = 0; while (i3 < 59) { s3 = s3 * 2.0; i3 = i3 + 1; }
+    var sc3 = 0.0123 * s3;
+    if (sc3 == 7090467253332109.0) { } else { print(1003); bad = bad + 1; }
+    var s4 = 1.0; var i4 = 0; while (i4 < 62) { s4 = s4 * 2.0; i4 = i4 + 1; }
+    var sc4 = 0.00123 * s4;
+    if (sc4 == 5672373802665687.0) { } else { print(1004); bad = bad + 1; }
+    var s5 = 1.0; var i5 = 0; while (i5 < 66) { s5 = s5 * 2.0; i5 = i5 + 1; }
+    var sc5 = 0.0001 * s5;
+    if (sc5 == 7378697629483821.0) { } else { print(1005); bad = bad + 1; }
+    var s6 = 1.0; var i6 = 0; while (i6 < 55) { s6 = s6 * 2.0; i6 = i6 + 1; }
+    var sc6 = 0.2345 * s6;
+    if (sc6 == 8448752900947050.0) { } else { print(1006); bad = bad + 1; }
+    var s7 = 1.0; var i7 = 0; while (i7 < 53) { s7 = s7 * 2.0; i7 = i7 + 1; }
+    var sc7 = 0.5678 * s7;
+    if (sc7 == 5114287736841935.0) { } else { print(1007); bad = bad + 1; }
+    var s8 = 1.0; var i8 = 0; while (i8 < 53) { s8 = s8 * 2.0; i8 = i8 + 1; }
+    var sc8 = 0.9375 * s8;
+    if (sc8 == 8444249301319680.0) { } else { print(1008); bad = bad + 1; }
+    var s9 = 1.0; var i9 = 0; while (i9 < 62) { s9 = s9 * 2.0; i9 = i9 + 1; }
+    var sc9 = 1.0e-3 * s9;
+    if (sc9 == 4611686018427388.0) { } else { print(1009); bad = bad + 1; }
+    var s10 = 1.0; var i10 = 0; while (i10 < 66) { s10 = s10 * 2.0; i10 = i10 + 1; }
+    var sc10 = 1.0e-4 * s10;
+    if (sc10 == 7378697629483821.0) { } else { print(1010); bad = bad + 1; }
+    var s11 = 1.0; var i11 = 0; while (i11 < 112) { s11 = s11 * 2.0; i11 = i11 + 1; }
+    var sc11 = 1.0e-18 * s11;
+    if (sc11 == 5192296858534828.0) { } else { print(1011); bad = bad + 1; }
+    var s12 = 1.0; var i12 = 0; while (i12 < 116) { s12 = s12 * 2.0; i12 = i12 + 1; }
+    var sc12 = 1.0e-19 * s12;
+    if (sc12 == 8307674973655724.0) { } else { print(1012); bad = bad + 1; }
+    var s13 = 1.0; var i13 = 0; while (i13 < 56) { s13 = s13 * 2.0; i13 = i13 + 1; }
+    var sc13 = 0.0625 * s13;
+    if (sc13 == 4503599627370496.0) { } else { print(1013); bad = bad + 1; }
+    var s14 = 1.0; var i14 = 0; while (i14 < 53) { s14 = s14 * 2.0; i14 = i14 + 1; }
+    var sc14 = 0.5 * s14;
+    if (sc14 == 4503599627370496.0) { } else { print(1014); bad = bad + 1; }
+    var s15 = 1.0; var i15 = 0; while (i15 < 54) { s15 = s15 * 2.0; i15 = i15 + 1; }
+    var sc15 = 0.25 * s15;
+    if (sc15 == 4503599627370496.0) { } else { print(1015); bad = bad + 1; }
+    var s16 = 1.0; var i16 = 0; while (i16 < 54) { s16 = s16 * 2.0; i16 = i16 + 1; }
+    var sc16 = 0.375 * s16;
+    if (sc16 == 6755399441055744.0) { } else { print(1016); bad = bad + 1; }
+    var s17 = 1.0; var i17 = 0; while (i17 < 62) { s17 = s17 * 2.0; i17 = i17 + 1; }
+    var sc17 = 0.001 * s17;
+    if (sc17 == 4611686018427388.0) { } else { print(1017); bad = bad + 1; }
+    var s18 = 1.0; var i18 = 0; while (i18 < 56) { s18 = s18 * 2.0; i18 = i18 + 1; }
+    var sc18 = 0.1 * s18;
+    if (sc18 == 7205759403792794.0) { } else { print(1018); bad = bad + 1; }
+    var s19 = 1.0; var i19 = 0; while (i19 < 55) { s19 = s19 * 2.0; i19 = i19 + 1; }
+    var sc19 = 0.2 * s19;
+    if (sc19 == 7205759403792794.0) { } else { print(1019); bad = bad + 1; }
+    var s20 = 1.0; var i20 = 0; while (i20 < 54) { s20 = s20 * 2.0; i20 = i20 + 1; }
+    var sc20 = 0.3 * s20;
+    if (sc20 == 5404319552844595.0) { } else { print(1020); bad = bad + 1; }
+    var s21 = 1.0; var i21 = 0; while (i21 < 52) { s21 = s21 * 2.0; i21 = i21 + 1; }
+    var sc21 = 1.1 * s21;
+    if (sc21 == 4953959590107546.0) { } else { print(1021); bad = bad + 1; }
+    var s22 = 1.0; var i22 = 0; while (i22 < 51) { s22 = s22 * 2.0; i22 = i22 + 1; }
+    var sc22 = 3.141592653589793 * s22;
+    if (sc22 == 7074237752028440.0) { } else { print(1022); bad = bad + 1; }
+    var s23 = 1.0; var i23 = 0; while (i23 < 51) { s23 = s23 * 2.0; i23 = i23 + 1; }
+    var sc23 = 2.718281828459045 * s23;
+    if (sc23 == 6121026514868073.0) { } else { print(1023); bad = bad + 1; }
+    var s24 = 1.0; var i24 = 0; while (i24 < 46) { s24 = s24 * 2.0; i24 = i24 + 1; }
+    var sc24 = 100.1 * s24;
+    if (sc24 == 7043911292184166.0) { } else { print(1024); bad = bad + 1; }
+    var s25 = 1.0; var i25 = 0; while (i25 < 52) { s25 = s25 * 2.0; i25 = i25 + 1; }
+    var sc25 = 123456.789e-5 * s25;
+    if (sc25 == 5559999489367579.0) { } else { print(1025); bad = bad + 1; }
+    var s26 = 1.0; var i26 = 0; while (i26 < 44) { s26 = s26 / 2.0; i26 = i26 + 1; }
+    var sc26 = 1e29 * s26;
+    if (sc26 == 5684341886080801.0) { } else { print(1026); bad = bad + 1; }
+    var s27 = 1.0; var i27 = 0; while (i27 < 971) { s27 = s27 / 2.0; i27 = i27 + 1; }
+    var sc27 = 1e308 * s27;
+    if (sc27 == 5010420900022432.0) { } else { print(1027); bad = bad + 1; }
+    var s28 = 1.0; var i28 = 0; while (i28 < 971) { s28 = s28 / 2.0; i28 = i28 + 1; }
+    var sc28 = 1.7976931348623157e308 * s28;
+    if (sc28 == 9007199254740991.0) { } else { print(1028); bad = bad + 1; }
+    var s29a = 1.0; var i29a = 0; while (i29a < 512) { s29a = s29a * 2.0; i29a = i29a + 1; }
+    var s29b = 1.0; var i29b = 0; while (i29b < 562) { s29b = s29b * 2.0; i29b = i29b + 1; }
+    var sc29 = 2.2250738585072014e-308 * s29a * s29b;
+    if (sc29 == 4503599627370496.0) { } else { print(1029); bad = bad + 1; }
+    var s30 = 1.0; var i30 = 0; while (i30 < 11) { s30 = s30 / 2.0; i30 = i30 + 1; }
+    var sc30 = 9999999999999999999.0 * s30;
+    if (sc30 == 4882812500000000.0) { } else { print(1030); bad = bad + 1; }
+    var s31 = 1.0; var i31 = 0; while (i31 < 41) { s31 = s31 / 2.0; i31 = i31 + 1; }
+    var sc31 = 12345678901234567890123456789.0 * s31;
+    if (sc31 == 5614164775231333.0) { } else { print(1031); bad = bad + 1; }
+    var s32 = 1.0; var i32 = 0; while (i32 < 52) { s32 = s32 * 2.0; i32 = i32 + 1; }
+    var sc32 = 1.00000000000000011102230246251565404236316680908203125 * s32;
+    if (sc32 == 4503599627370496.0) { } else { print(1032); bad = bad + 1; }
+    var s33 = 1.0; var i33 = 0; while (i33 < 53) { s33 = s33 * 2.0; i33 = i33 + 1; }
+    var sc33 = 0.50000000000000011102230246251565404236316680908203125 * s33;
+    if (sc33 == 4503599627370497.0) { } else { print(1033); bad = bad + 1; }
+    var s34 = 1.0; var i34 = 0; while (i34 < 28) { s34 = s34 * 2.0; i34 = i34 + 1; }
+    var sc34 = 16777216.0 * s34;
+    if (sc34 == 4503599627370496.0) { } else { print(1034); bad = bad + 1; }
+    var s35 = 1.0; var i35 = 0; while (i35 < 1) { s35 = s35 / 2.0; i35 = i35 + 1; }
+    var sc35 = 9007199254740993.0 * s35;
+    if (sc35 == 4503599627370496.0) { } else { print(1035); bad = bad + 1; }
+    var s36 = 1.0; var i36 = 0; while (i36 < 26) { s36 = s36 * 2.0; i36 = i36 + 1; }
+    var sc36 = 123456789.123456789 * s36;
+    if (sc36 == 8285044871162741.0) { } else { print(1036); bad = bad + 1; }
+    var s37 = 1.0; var i37 = 0; while (i37 < 56) { s37 = s37 * 2.0; i37 = i37 + 1; }
+    var sc37 = -0.1234 * s37;
+    if ((0.0 - sc37) == 8891907104280307.0) { } else { print(1037); bad = bad + 1; }
+    var s38 = 1.0; var i38 = 0; while (i38 < 51) { s38 = s38 * 2.0; i38 = i38 + 1; }
+    var sc38 = -2.5 * s38;
+    if ((0.0 - sc38) == 5629499534213120.0) { } else { print(1038); bad = bad + 1; }
+    var s39 = 1.0; var i39 = 0; while (i39 < 51) { s39 = s39 * 2.0; i39 = i39 + 1; }
+    var sc39 = 2.5 * s39;
+    if (sc39 == 5629499534213120.0) { } else { print(1039); bad = bad + 1; }
+    var s40 = 1.0; var i40 = 0; while (i40 < 48) { s40 = s40 / 2.0; i40 = i40 + 1; }
+    var sc40 = 2358729860042212e15 * s40;
+    if (sc40 == 8379891838367158.0) { } else { print(1040); bad = bad + 1; }
+    var s41 = 1.0; var i41 = 0; while (i41 < 290) { s41 = s41 / 2.0; i41 = i41 + 1; }
+    var sc41 = 1434924069037136e88 * s41;
+    if (sc41 == 7213236603400835.0) { } else { print(1041); bad = bad + 1; }
+    var s42 = 1.0; var i42 = 0; while (i42 < 804) { s42 = s42 * 2.0; i42 = i42 + 1; }
+    var sc42 = 5826799443740708e-242 * s42;
+    if (sc42 == 6216509246137496.0) { } else { print(1042); bad = bad + 1; }
+    var s43 = 1.0; var i43 = 0; while (i43 < 731) { s43 = s43 * 2.0; i43 = i43 + 1; }
+    var sc43 = 6249289124956664e-220 * s43;
+    if (sc43 == 7059231888352432.0) { } else { print(1043); bad = bad + 1; }
+    var s44 = 1.0; var i44 = 0; while (i44 < 854) { s44 = s44 * 2.0; i44 = i44 + 1; }
+    var sc44 = 5570574959566228e-257 * s44;
+    if (sc44 == 6691389640809843.0) { } else { print(1044); bad = bad + 1; }
+    var s45 = 1.0; var i45 = 0; while (i45 < 324) { s45 = s45 * 2.0; i45 = i45 + 1; }
+    var sc45 = 1774142246342872e-97 * s45;
+    if (sc45 == 6063271740908762.0) { } else { print(1045); bad = bad + 1; }
+    var s46 = 1.0; var i46 = 0; while (i46 < 423) { s46 = s46 / 2.0; i46 = i46 + 1; }
+    var sc46 = 1629201619997851e128 * s46;
+    if (sc46 == 7521191860751020.0) { } else { print(1046); bad = bad + 1; }
+    var s47 = 1.0; var i47 = 0; while (i47 < 233) { s47 = s47 * 2.0; i47 = i47 + 1; }
+    var sc47 = 5963389150918617e-70 * s47;
+    if (sc47 == 8231559857368609.0) { } else { print(1047); bad = bad + 1; }
+    var s48 = 1.0; var i48 = 0; while (i48 < 392) { s48 = s48 / 2.0; i48 = i48 + 1; }
+    var sc48 = 8447619574029750e118 * s48;
+    if (sc48 == 8374830915100276.0) { } else { print(1048); bad = bad + 1; }
+    var s49 = 1.0; var i49 = 0; while (i49 < 874) { s49 = s49 / 2.0; i49 = i49 + 1; }
+    var sc49 = 9533868620643363e263 * s49;
+    if (sc49 == 7569251796924261.0) { } else { print(1049); bad = bad + 1; }
+    var s50 = 1.0; var i50 = 0; while (i50 < 292) { s50 = s50 * 2.0; i50 = i50 + 1; }
+    var sc50 = 6651415165875000e-88 * s50;
+    if (sc50 == 5292645307196949.0) { } else { print(1050); bad = bad + 1; }
+    var s51 = 1.0; var i51 = 0; while (i51 < 928) { s51 = s51 / 2.0; i51 = i51 + 1; }
+    var sc51 = 1557207357558185e280 * s51;
+    if (sc51 == 6862944247850020.0) { } else { print(1051); bad = bad + 1; }
+    var s52 = 1.0; var i52 = 0; while (i52 < 910) { s52 = s52 / 2.0; i52 = i52 + 1; }
+    var sc52 = 4572981513456373e274 * s52;
+    if (sc52 == 5283277125776180.0) { } else { print(1052); bad = bad + 1; }
+    var s53 = 1.0; var i53 = 0; while (i53 < 885) { s53 = s53 * 2.0; i53 = i53 + 1; }
+    var sc53 = 2991331420035788e-266 * s53;
+    if (sc53 == 7716328271578078.0) { } else { print(1053); bad = bad + 1; }
+    var s54 = 1.0; var i54 = 0; while (i54 < 893) { s54 = s54 * 2.0; i54 = i54 + 1; }
+    var sc54 = 8732395222603582e-269 * s54;
+    if (sc54 == 5766595799770853.0) { } else { print(1054); bad = bad + 1; }
+    var s55 = 1.0; var i55 = 0; while (i55 < 598) { s55 = s55 * 2.0; i55 = i55 + 1; }
+    var sc55 = 4775268907111830e-180 * s55;
+    if (sc55 == 4953763168913466.0) { } else { print(1055); bad = bad + 1; }
+    var s56 = 1.0; var i56 = 0; while (i56 < 563) { s56 = s56 * 2.0; i56 = i56 + 1; }
+    var sc56 = 2060979503424492e-169 * s56;
+    if (sc56 == 6222447363401114.0) { } else { print(1056); bad = bad + 1; }
+    var s57 = 1.0; var i57 = 0; while (i57 < 890) { s57 = s57 / 2.0; i57 = i57 + 1; }
+    var sc57 = 6046347379550776e268 * s57;
+    if (sc57 == 7324819953358126.0) { } else { print(1057); bad = bad + 1; }
+    var s58 = 1.0; var i58 = 0; while (i58 < 435) { s58 = s58 * 2.0; i58 = i58 + 1; }
+    var sc58 = 6238584938453986e-131 * s58;
+    if (sc58 == 5535211325775980.0) { } else { print(1058); bad = bad + 1; }
+    var s59 = 1.0; var i59 = 0; while (i59 < 889) { s59 = s59 / 2.0; i59 = i59 + 1; }
+    var sc59 = 2692194088932679e268 * s59;
+    if (sc59 == 6522892497914008.0) { } else { print(1059); bad = bad + 1; }
+    var s60 = 1.0; var i60 = 0; while (i60 < 216) { s60 = s60 / 2.0; i60 = i60 + 1; }
+    var sc60 = 5933642236278226e65 * s60;
+    if (sc60 == 5634330183368157.0) { } else { print(1060); bad = bad + 1; }
+    var s61 = 1.0; var i61 = 0; while (i61 < 839) { s61 = s61 * 2.0; i61 = i61 + 1; }
+    var sc61 = 1536838976204995e-252 * s61;
+    if (sc61 == 5633713123545892.0) { } else { print(1061); bad = bad + 1; }
+    var s62 = 1.0; var i62 = 0; while (i62 < 352) { s62 = s62 * 2.0; i62 = i62 + 1; }
+    var sc62 = 7128499556680996e-106 * s62;
+    if (sc62 == 6539681546933481.0) { } else { print(1062); bad = bad + 1; }
+    var s63 = 1.0; var i63 = 0; while (i63 < 758) { s63 = s63 / 2.0; i63 = i63 + 1; }
+    var sc63 = 8000652500086910e228 * s63;
+    if (sc63 == 5277019443907485.0) { } else { print(1063); bad = bad + 1; }
+    var s64 = 1.0; var i64 = 0; while (i64 < 17) { s64 = s64 / 2.0; i64 = i64 + 1; }
+    var sc64 = 6274273378840336e5 * s64;
+    if (sc64 == 4786890700409192.0) { } else { print(1064); bad = bad + 1; }
+    var s65 = 1.0; var i65 = 0; while (i65 < 491) { s65 = s65 / 2.0; i65 = i65 + 1; }
+    var sc65 = 3700058513418584e148 * s65;
+    if (sc65 == 5787362969455986.0) { } else { print(1065); bad = bad + 1; }
+    var s66 = 1.0; var i66 = 0; while (i66 < 207) { s66 = s66 * 2.0; i66 = i66 + 1; }
+    var sc66 = 2619197492491303e-62 * s66;
+    if (sc66 == 5387376763023393.0) { } else { print(1066); bad = bad + 1; }
+    var s67 = 1.0; var i67 = 0; while (i67 < 223) { s67 = s67 * 2.0; i67 = i67 + 1; }
+    var sc67 = 6173945589592895e-67 * s67;
+    if (sc67 == 8322462191065718.0) { } else { print(1067); bad = bad + 1; }
+    var s68 = 1.0; var i68 = 0; while (i68 < 30) { s68 = s68 * 2.0; i68 = i68 + 1; }
+    var sc68 = 5459612828026657e-9 * s68;
+    if (sc68 == 5862214636299141.0) { } else { print(1068); bad = bad + 1; }
+    var s69 = 1.0; var i69 = 0; while (i69 < 116) { s69 = s69 / 2.0; i69 = i69 + 1; }
+    var sc69 = 5042739884551456e35 * s69;
+    if (sc69 == 6069977340883426.0) { } else { print(1069); bad = bad + 1; }
+    var s70 = 1.0; var i70 = 0; while (i70 < 72) { s70 = s70 * 2.0; i70 = i70 + 1; }
+    var sc70 = 9828630014934268e-22 * s70;
+    if (sc70 == 4641439295505217.0) { } else { print(1070); bad = bad + 1; }
+    var s71 = 1.0; var i71 = 0; while (i71 < 804) { s71 = s71 * 2.0; i71 = i71 + 1; }
+    var sc71 = 5611077396074256e-242 * s71;
+    if (sc71 == 5986359209764648.0) { } else { print(1071); bad = bad + 1; }
+    var s72 = 1.0; var i72 = 0; while (i72 < 372) { s72 = s72 / 2.0; i72 = i72 + 1; }
+    var sc72 = 7819717284820180e112 * s72;
+    if (sc72 == 8128916542720192.0) { } else { print(1072); bad = bad + 1; }
+    var s73 = 1.0; var i73 = 0; while (i73 < 114) { s73 = s73 / 2.0; i73 = i73 + 1; }
+    var sc73 = 9406149299205461e34 * s73;
+    if (sc73 == 4528896149179203.0) { } else { print(1073); bad = bad + 1; }
+    var s74 = 1.0; var i74 = 0; while (i74 < 609) { s74 = s74 / 2.0; i74 = i74 + 1; }
+    var sc74 = 1353146907159657e184 * s74;
+    if (sc74 == 6369092992122237.0) { } else { print(1074); bad = bad + 1; }
+    var s75 = 1.0; var i75 = 0; while (i75 < 787) { s75 = s75 * 2.0; i75 = i75 + 1; }
+    var sc75 = 6026699863059102e-237 * s75;
+    if (sc75 == 4905532430360490.0) { } else { print(1075); bad = bad + 1; }
+    var s76 = 1.0; var i76 = 0; while (i76 < 897) { s76 = s76 / 2.0; i76 = i76 + 1; }
+    var sc76 = 8885606294262622e270 * s76;
+    if (sc76 == 8409708761475719.0) { } else { print(1076); bad = bad + 1; }
+    var s77 = 1.0; var i77 = 0; while (i77 < 17) { s77 = s77 / 2.0; i77 = i77 + 1; }
+    var sc77 = 7262665073803842e5 * s77;
+    if (sc77 == 5540973719637941.0) { } else { print(1077); bad = bad + 1; }
+    var s78 = 1.0; var i78 = 0; while (i78 < 139) { s78 = s78 / 2.0; i78 = i78 + 1; }
+    var sc78 = 5473649078247373e42 * s78;
+    if (sc78 == 7854301232743418.0) { } else { print(1078); bad = bad + 1; }
+    var s79 = 1.0; var i79 = 0; while (i79 < 920) { s79 = s79 / 2.0; i79 = i79 + 1; }
+    var sc79 = 5109131778694365e277 * s79;
+    if (sc79 == 5764359970282088.0) { } else { print(1079); bad = bad + 1; }
+    var s80a = 1.0; var i80a = 0; while (i80a < 512) { s80a = s80a * 2.0; i80a = i80a + 1; }
+    var s80b = 1.0; var i80b = 0; while (i80b < 537) { s80b = s80b * 2.0; i80b = i80b + 1; }
+    var sc80 = 1e-300 * s80a * s80b;
+    if (sc80 == 6032057205060441.0) { } else { print(1080); bad = bad + 1; }
+    var a81 = 5e-324 * scale512();
+    var b81 = a81 * scale562();
+    if (b81 == 1.0) { } else { print(2081); bad = bad + 1; }
+    var a82 = 1e-310 * scale512();
+    var b82 = a82 * scale562();
+    if (b82 == 20240225330731.0) { } else { print(2082); bad = bad + 1; }
+    var a83 = 1e-320 * scale512();
+    var b83 = a83 * scale562();
+    if (b83 == 2024.0) { } else { print(2083); bad = bad + 1; }
+    var a84 = 1.5e-323 * scale512();
+    var b84 = a84 * scale562();
+    if (b84 == 3.0) { } else { print(2084); bad = bad + 1; }
+    var a85 = 1e-323 * scale512();
+    var b85 = a85 * scale562();
+    if (b85 == 2.0) { } else { print(2085); bad = bad + 1; }
+    if (bad == 0) { print(777); }
+    return bad;
+}

@@ -1,0 +1,108 @@
+// vector memory safety — exact bounds, overlap ordering, unsafe.
+// Exact-16 (Arr(2)) roundtrips; scalar/vector overlap in both directions;
+// non-overlapping control; unsafe(Cap) raw-pointer path.
+// Expected: T3-VEC-MEM-MATCH + RC=0, on default AND --opt-enable=gvn tiers.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var bad = 0;
+    // ---- exact-16: new Arr(2) is exactly one vector window (must pass).
+    var e2 = new Arr(2);
+    e2[0] = 8589934593;
+    e2[1] = 17179869187;
+    var ve = v128_load_u64(e2);
+    var e2o = new Arr(2);
+    v128_store_u64(e2o, ve);
+    if (check_lane("exact16-0", e2o[0], 8589934593) != 0) { bad = 1; }
+    if (check_lane("exact16-1", e2o[1], 17179869187) != 0) { bad = 1; }
+    // ---- overlap A: scalar load / vector store / scalar load.
+    // A stale GVN forward (VStore not a clobber) returns 222 here.
+    var a = new Arr(4);
+    a[0] = 111;
+    a[1] = 222;
+    a[2] = 333;
+    a[3] = 444;
+    var x = a[1];
+    if (check_lane("overlapA-pre", x, 222) != 0) { bad = 1; }
+    v128_store_u64(a, v128_splat_u64(72623859790382856));
+    var y = a[1];
+    if (check_lane("overlapA-post", y, 72623859790382856) != 0) { bad = 1; }
+    if (check_lane("overlapA-w0", a[0], 72623859790382856) != 0) { bad = 1; }
+    // ---- overlap B: vector load / scalar store / vector load.
+    var b = new Arr(4);
+    b[0] = 8589934593;
+    b[1] = 17179869187;
+    b[2] = 0;
+    b[3] = 0;
+    var v0 = v128_load_u64(b);
+    b[1] = 999;
+    var v1 = v128_load_u64(b);
+    var co = new Arr(4);
+    v128_store_u64(co, v1);
+    if (check_lane("overlapB-keep", co[0], 8589934593) != 0) { bad = 1; }
+    if (check_lane("overlapB-new", co[1], 999) != 0) { bad = 1; }
+    // v0 (pre-store snapshot) is unchanged as a value.
+    var co0 = new Arr(4);
+    v128_store_u64(co0, v0);
+    if (check_lane("overlapB-snap", co0[1], 17179869187) != 0) { bad = 1; }
+    // ---- GVN tripwire: shared (base,idx) vregs across a VStore.
+    // Variable-index reads lower to the SAME vregs, so the two scalar
+    // loads must-alias and GVN would forward z=w if VStore were not a
+    // clobber (the neutered ablation turns this RED). Own array so the
+    // tripwire store cannot disturb the unsafe-raw pattern in `a`.
+    var g2 = new Arr(4);
+    g2[0] = 1;
+    g2[1] = 2;
+    g2[2] = 3;
+    g2[3] = 4;
+    var j = 1;
+    var w = g2[j];
+    if (check_lane("gvn-pre", w, 2) != 0) { bad = 1; }
+    v128_store_u64(g2, v128_splat_u64(8));
+    var z = g2[j];
+    if (check_lane("gvn-post", z, 8) != 0) { bad = 1; }
+    // ---- non-overlap control: store to one array, read another.
+    var n1 = new Arr(4);
+    n1[0] = 5;
+    var n2 = new Arr(4);
+    n2[0] = 6;
+    v128_store_u64(n1, v128_splat_u64(8));
+    if (check_lane("nonoverlap", n2[0], 6) != 0) { bad = 1; }
+    // ---- unsafe(Cap) raw-pointer path (untracked base + authority).
+    if (check_lane("unsafe-raw", rawload(a), 72623859790382856) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-MEM-MATCH\n");
+    } else {
+        print("T3-VEC-MEM-MISMATCH\n");
+    }
+    return bad;
+}
+
+// Untracked base (parameter carries no proven length): legal only under
+// explicit unsafe(Cap) authority (extent rule).
+fn rawload(p: ptr) -> int {
+    let cap: Cap = cap_create(3, 0x09000000, 0x09001000);
+    var r = 0;
+    unsafe(cap) {
+        var vu = v128_load_u64(p);
+        var tu = new Arr(4);
+        v128_store_u64(tu, vu);
+        r = tu[0];
+    }
+    // NOTE: no destroy(cap): arch_svc_auth_destroy is a freestanding-only
+    // leaf (no hosted binding); S2 owns cap lifecycle as compile-verdicts.
+    // This test owns the unsafe lowering-authority path, not cap disposal.
+    return r;
+}

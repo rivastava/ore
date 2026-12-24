@@ -1,0 +1,12 @@
+// FI-REQ-013 negative: raw deref hidden in a closure body without unsafe
+// authority must FAIL (deref gate must traverse EClosure bodies with params
+// and captures bound; unbound params must not fail open).
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    var adder = fn(x: int) -> int captures[p] {
+        let v = *p;
+        return x + v;
+    };
+    print(adder(4));
+    return 0;
+}

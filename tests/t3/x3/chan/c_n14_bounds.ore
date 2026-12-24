@@ -1,0 +1,73 @@
+// X3 N14/c-bounds: alien close (other scope), undrained destroy,
+// open destroy, bad bound, bad channel, exhaustion.
+#include "../../../../stdlib/task.ore"
+struct St0 {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var r1 = scope_try_new();
+    var r2 = scope_try_new();
+    var sa = Scope(0, SyncSeal(atomic_new(0)));
+    var sb = Scope(0, SyncSeal(atomic_new(0)));
+    match (r1) {
+        SyncOk(x) => { sa = x; }
+        SyncErr(e) => { return 1; }
+    }
+    match (r2) {
+        SyncOk(x) => { sb = x; }
+        SyncErr(e) => { return 1; }
+    }
+    var ta = task_spawn<St0>(sa.id, St0(0));
+    var tb = task_spawn<St0>(sb.id, St0(0));
+    var ida = 0;
+    var idb = 0;
+    match (ta) {
+        SyncOk(t) => { ida = t.id; }
+        SyncErr(e) => { return 1; }
+    }
+    match (tb) {
+        SyncOk(t) => { idb = t.id; }
+        SyncErr(e) => { return 1; }
+    }
+    var rc = chan_new(sa.id, 2);
+    match (rc) {
+        SyncOk(ch) => {
+            print(showi(chan_close(&ch, idb)));
+            print(showi(chan_send(&ch, ida, 7)));
+            print(showi(chan_destroy(&ch)));
+        }
+        SyncErr(e) => { print(900); return 1; }
+    }
+    var rc2 = chan_new(sa.id, 2);
+    match (rc2) {
+        SyncOk(ch2) => {
+            print(showi(chan_destroy(&ch2)));
+        }
+        SyncErr(e) => { print(901); return 1; }
+    }
+    var rc3 = chan_new(sa.id, 2);
+    match (rc3) {
+        SyncOk(ch3) => {
+            print(showi(chan_close(&ch3, ida)));
+            print(showi(chan_destroy(&ch3)));
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    var rbad = chan_new(sa.id, 0);
+    match (rbad) {
+        SyncOk(x) => { print(901); }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    var rbad2 = chan_new(sa.id, 5);
+    match (rbad2) {
+        SyncOk(x) => { print(902); }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    return 0;
+}

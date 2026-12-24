@@ -1,0 +1,41 @@
+// option.ore — S3-F Option/Result + ? sugar
+enum Option<T> {
+    Some(v: int),
+    None
+}
+enum Result<T, E> {
+    Ok(v: int),
+    Err(e: int)
+}
+fn maybe(x: int) -> Option<int> {
+    if (x == 0) { return None; }
+    return Some(x);
+}
+fn fallible(x: int) -> Result<int, int> {
+    if (x < 0) { return Err(-1); }
+    return Ok(x);
+}
+fn useOption() -> int {
+    var a = Some(5);
+    var b = a?;
+    // b should be 5
+    return b;
+}
+fn useResult() -> int {
+    var r = Ok(7);
+    var v = r?;
+    return v;
+}
+fn main() -> int {
+    var x = Some(5)?;
+    print(x);
+    var y = useOption();
+    print(y);
+    var z = useResult();
+    print(z);
+    var m = maybe(0);
+    // m is None, not unwrapped here
+    var n = maybe(4)?;
+    print(n);
+    return x + y + z + n;
+}

@@ -1,0 +1,10 @@
+// Invalid: move inside for, then use after.
+#include "_common.inc"
+fn main() -> int {
+    var t = mk();
+    for (var i = 0; i < 2; i = i + 1) {
+        var e = eat(t);
+    }
+    var u = eat(t);
+    return u;
+}

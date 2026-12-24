@@ -1,0 +1,76 @@
+// arch_el0.ore — M13.5 EL0 arch boundary under the ORE kernel: SVC positives
+// + the M13.5 directive §9 raw-MMIO UART negative.
+//
+// Runs as task2 under the ORE kernel (tools/boot_arch_el0.sh) at EL0.
+//
+//   1. EL0 SVC path: arch_svc3(...) is the only way this program can enter
+//      the kernel. Two allocations returning distinct nonzero kalloc bases,
+//      both accepted by free(), prove the trap (x8=number), the kernel's
+//      dispatch, the allocator, and the return-value register all crossed
+//      the EL0->EL1 boundary — no stub, no direct memory access.
+//
+//   2. EL0 SVC UART: putchar via syscall 1 is gated by has_uart_authority()
+//      (M13.5 F4). The demo conf seeds a live DEVICE_RW UART authority for
+//      principal 3, so the kernel emits the char — 'Z' proves the SVC path
+//      with live UART authority.
+//
+//   3. Raw-MMIO UART negative (M13.5 directive §9): the UART page is mapped
+//      AP=0 (EL1-only), so ANY raw EL0 access faults. The final probe polls
+//      PL011 FR (base+0x18) through the raw leaves; that read faults first:
+//      ISOL-KILL EC=24 W=0 VA=0x09000018, asserted host-side by the gate.
+//      Under an A5 ablation (UART AP back to 01) the read succeeds and the
+//      gate goes RED.
+#include "stdlib/arch.ore"
+
+extern static uart_base : int;
+
+// PL011 DR = base+0, FR = base+0x18 (bit5 = TXFF). Poll until a byte fits,
+// then write it — device protocol in ORE, mechanism in the leaves. Used only
+// by the final raw-MMIO probe; under the committed EL1-only UART mapping the
+// FR read faults immediately.
+fn uart_putc(c: int) {
+    var fr = uart_base + 0x18;
+    var busy = 1;
+    while (busy != 0) {
+        var st = arch_mmio_read32(fr);
+        busy = st & 0x20;
+    }
+    arch_mmio_write8(uart_base, c);
+}
+
+fn main() -> int {
+    // SVC path: alloc two blocks through the kernel.
+    var a = arch_svc3(16, 0, 0, 3);
+    if (a != 0) {
+        arch_svc3(67, 0, 0, 1); // 'C' via authority-gated SVC1
+    }
+    var b = arch_svc3(16, 0, 0, 3);
+    if (b != 0) {
+        if (b != a) {
+            arch_svc3(68, 0, 0, 1); // 'D'
+        }
+    }
+
+    // SVC path: free both; 0 = accepted.
+    var fa = arch_svc3(a, 16, 0, 4);
+    if (fa == 0) {
+        arch_svc3(69, 0, 0, 1); // 'E'
+    }
+    var fb = arch_svc3(b, 16, 0, 4);
+    if (fb == 0) {
+        arch_svc3(70, 0, 0, 1); // 'F'
+    }
+
+    // SVC path: putchar via syscall 1 with the live UART authority — the
+    // kernel emits 'Z' (task.ab = 1 in the demo config, so _sys_putchar is
+    // not suppressed).
+    arch_svc3(90, 0, 0, 1);
+
+    // Raw-MMIO probe: uart_putc first reads PL011 FR at uart_base+0x18. The
+    // UART page is EL1-only (AP=0), so the first raw EL0 access faults: the
+    // kernel prints ISOL-KILL EC=24 W=0 VA=0x09000018 and kills this task.
+    // The gate asserts that exact line; with the UART AP weakened to 01 the
+    // read succeeds and the gate goes RED.
+    uart_putc(90); // 'Z' — never printed: the FR read faults first
+    return 0;
+}

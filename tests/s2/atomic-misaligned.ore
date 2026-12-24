@@ -1,0 +1,8 @@
+// atomic misaligned - negative: Atomic<Mis> where Mis size 8 align 4 misaligned
+struct Mis { a: u8, b: u32 }
+fn main() -> int {
+    let a: Atomic<Mis> = atomic_new(Mis(0, 0));
+    let v = atomic_load(a, Relaxed);
+    print(0);
+    return 0;
+}

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "boot_rules.ore"
+extern fn ore_argc()->int;
+extern fn ore_arg(i:int)->str;
+extern fn ore_stdout_span(s:str,off:int,n:int)->int;
+fn boot_fail(s:str)->int {var m=cat("SELFHOST-FAIL: ",cat(s,"\n"));write_bytes(m,len(m));return 1;}
+fn boot_check_text(gpath:str,rpath:str)->int {
+    var guest=vfs_read_text_or_die(gpath,cap_root(2),"guest UART");
+    var expected=vfs_read_text_or_die(rpath,cap_root(2),"seed reference");
+    if(boot_transcript(guest,expected,1000)==0){return boot_fail("guest UART differs, is incomplete, or has an unrecognized trailer");}
+    // Emit the captured bytes, never substitute the seed's reference.
+    var n=len(expected);var p=0;while(p<n){var w=ore_stdout_span(guest,p,n-p);if(w<=0 || w>n-p){return boot_fail("cannot write guest output");}p=p+w;}
+    return 0;
+}
+struct BootBlob { data:ptr, n:int, }
+fn boot_bad_blob()->BootBlob {return BootBlob(null,-1);}
+fn boot_read_size(h:Handle,n:int)->BootBlob {
+    if(n<=0 || n>0xffffffff){var c=vfs_close(h);return boot_bad_blob();}
+    var raw=new Arr((n+7)/8);var bytes=slice_from_ptr(ptr<u8>(raw),n);
+    var rr=vfs_read_exact(&h,bytes,n);var cc=vfs_close(h);
+    match(rr){Err(e)=>{return boot_bad_blob();}Ok(k)=>{}}
+    match(cc){Err(e2)=>{return boot_bad_blob();}Ok(k2)=>{}}
+    return BootBlob(raw,n);
+}
+fn boot_blob_handle(h:Handle)->BootBlob {
+    var sz=vfs_file_size(&h);match(sz){Ok(n)=>{return boot_read_size(h,n);}Err(e)=>{var c=vfs_close(h);return boot_bad_blob();}}return boot_bad_blob();
+}
+fn boot_blob(path:str)->BootBlob {
+    var rd=vfs_open(path,cap_root(2));match(rd){Ok(h)=>{return boot_blob_handle(h);}Err(e)=>{return boot_bad_blob();}}return boot_bad_blob();
+}
+fn boot_equal_ranges(x:Slice<u8>,y:Slice<u8>)->int {
+    var n=slice_len(x);if(n==0 || n!=slice_len(y)){return 0;}
+    var i=0;while(i<n){if((x[i] as int)!=(y[i] as int)){return 0;}i=i+1;}
+    return 1;
+}
+fn boot_same(a:str,b:str)->int {
+    var x=boot_blob(a);var y=boot_blob(b);
+    if(x.n<=0 || x.n!=y.n){return boot_fail("empty, unreadable or unequal image sizes");}
+    var xb=slice_from_ptr(ptr<u8>(x.data),x.n);var yb=slice_from_ptr(ptr<u8>(y.data),y.n);
+    if(boot_equal_ranges(xb,yb)==0){return boot_fail("image bytes differ");}
+    return 0;
+}
+fn main()->int {if(ore_argc()!=4){return boot_fail("expected mode and two artifacts");}
+    var mode=ore_arg(1);
+    if(dev_equal(mode,"transcript")==1){return boot_check_text(ore_arg(2),ore_arg(3));}
+    if(dev_equal(mode,"same-image")==1){return boot_same(ore_arg(2),ore_arg(3));}
+    return boot_fail("unknown provenance operation");
+}

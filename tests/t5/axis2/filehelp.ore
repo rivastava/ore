@@ -1,0 +1,65 @@
+// filehelp.ore — T5 Axis 2 binary file moves through the T2 engine's
+// exact-transfer owners (sto_write_all / sto_read_all), never a parallel
+// completion loop. Contract stays 0/1; error taxonomy lives in the engine.
+//
+// No #include here: the includer provides store.ore (which brings vec.ore
+// and vfs.ore). ORE has no include guards (codec.ore pattern).
+
+fn fh_write_all(path: str, data: &mut ByteBuf) -> int {
+    var n = bytebuf_len(&*data);
+    var c = vfs_create(path, cap_root(2));
+    match (c) {
+        Ok(h) => {
+            var w = sto_write_all(&h, bytebuf_as_slice(&*data), 0, n);
+            match (w) {
+                StOk(k) => {
+                    if (k != n) { return 1; }
+                }
+                StErr(e) => { return 1; }
+            }
+            var cf = vfs_close(h);
+            match (cf) {
+                Ok(x) => { return 0; }
+                Err(e2) => { return 1; }
+            }
+        }
+        Err(e) => { return 1; }
+    }
+    return 1;
+}
+
+fn fh_read_all(path: str, out: &mut ByteBuf) -> int {
+    var o = vfs_open(path, cap_root(2));
+    match (o) {
+        Ok(h) => {
+            var sz = vfs_file_size(&h);
+            match (sz) {
+                Ok(n) => {
+                    if (n < 0) { return 1; }
+                    var tmp = bytebuf_zeroed(n);
+                    var s0 = vfs_seek(&h, 0, 0);
+                    var r = sto_read_all(&h, bytebuf_as_slice(&tmp), n);
+                    match (r) {
+                        StOk(k) => {
+                            if (k != n) { return 1; }
+                        }
+                        StErr(e) => { return 1; }
+                    }
+                    var i = 0;
+                    while (i < n) {
+                        bytebuf_push(&mut *out, bytebuf_get(&tmp, i));
+                        i = i + 1;
+                    }
+                    var cf = vfs_close(h);
+                    match (cf) {
+                        Ok(x) => { return 0; }
+                        Err(e2) => { return 1; }
+                    }
+                }
+                Err(e3) => { return 1; }
+            }
+        }
+        Err(e) => { return 1; }
+    }
+    return 1;
+}

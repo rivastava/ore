@@ -1,0 +1,12 @@
+// fi_f1_borrow_confusion_neg.ore — FI-REQ-009 negative: borrow
+// identities are per-permission. &T and &mut T intern apart; passing an
+// exclusive borrow where a shared borrow is expected must be rejected.
+// Must fail to compile.
+fn foo(x: &int) -> int {
+    return *x;
+}
+fn main() -> int {
+    var x = 5;
+    print(foo(&mut x));
+    return 0;
+}

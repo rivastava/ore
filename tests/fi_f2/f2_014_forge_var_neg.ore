@@ -1,0 +1,10 @@
+// FI-REQ-014 negative (variable): forged Cap via int variable must FAIL.
+fn main() -> int {
+    let x = 42;
+    let fake = x as Cap;
+    unsafe(fake) {
+        let v = volatile_load(fake, 0x1000);
+        print(v);
+    }
+    return 0;
+}

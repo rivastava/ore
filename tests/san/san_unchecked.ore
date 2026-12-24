@@ -1,0 +1,6 @@
+fn get(buf: ptr, i: int) -> int {
+    return buf[i];
+}
+fn main() -> int {
+    return 0;
+}

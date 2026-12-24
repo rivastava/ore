@@ -1,0 +1,11 @@
+// V128 extern returns are rejected (T3 vector ABI freeze).
+// Expected: RC=1 with the V128-return diagnostic.
+extern "C" fn ore_vret() -> V128<u32>;
+
+fn main() -> int {
+    var v = ore_vret();
+    var e = new Arr(2);
+    v128_store_u32(e, v);
+    print(e[0]);
+    return 0;
+}

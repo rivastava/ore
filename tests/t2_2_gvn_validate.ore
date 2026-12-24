@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_2_gvn_validate.ore — OPT-04 cross-block load GVN proof.
+//
+// Positive: a chain b0(load slot0) -> b1(load slot0) folds the second
+// load to IMov under gvn_fn and re-verifies clean. Hostiles (each must
+// leave the program untouched, changed==0): store/call/atomic on the
+// path, clobber after the leader, different slot, and a diamond where
+// the leader block does not dominate the join. (No &&/||: ORE eager.)
+
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+
+fn g_arrays(nv: int, ns: int) -> ptr { return new Arr(nv); }
+
+fn g_mkfn(nm: str, b0: ptr<IBlock>, nblocks: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(10);
+    var velem = fresh_int_slice(10);
+    var locs = fresh_int_slice(10);
+    var i = 0;
+    while (i < 10) {
+        vty[i] = 0; velem[i] = 0; locs[i] = -100;
+        i = i + 1;
+    }
+    var slty = fresh_int_slice(2);
+    slty[0] = 0; slty[1] = 0;
+    var f = IFn(nm, 0, 0, 0, 10, 2, locs, 0, vty, velem, slty, b0, nblocks, null, 0);
+    return f;
+}
+
+// b0: load v2=[slot0]; jump b1. b1: load v3=[slot0]; ret v3.
+fn build_chain() -> ptr<IFn> {
+    var r1 = INode(IRet(3), null);
+    var l1 = INode(ILoad(3, -1, 0), r1);
+    var b1 = IBlock(1, l1, null);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var l0 = INode(ILoad(2, -1, 0), j0);
+    var b0 = IBlock(0, l0, b1);
+    return g_mkfn("gvnchain", b0, 2);
+}
+
+// b0: load; b1: <mid>; b2: load; ret. mid selects the hostile.
+fn build_mid(mid: int) -> ptr<IFn> {
+    var r2 = INode(IRet(3), null);
+    var l2 = INode(ILoad(3, -1, 0), r2);
+    var b2 = IBlock(2, l2, null);
+    var j1 = INode(IBr(-1, b2, b2), null);
+    var midn = null;
+    if (mid == 0) {
+        midn = INode(IStore(-1, 0, 4), j1);
+    }
+    if (mid == 1) {
+        midn = INode(ICall(-1, "extfn", null), j1);
+    }
+    if (mid == 2) {
+        midn = INode(IAtomicLoad(5, -1, 0, 1, 8), j1);
+    }
+    if (mid == 3) {
+        midn = j1;
+    }
+    var b1 = IBlock(1, midn, b2);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var l0 = INode(ILoad(2, -1, 0), j0);
+    var b0 = IBlock(0, l0, b1);
+    return g_mkfn("gvnmid", b0, 3);
+}
+
+// Diamond: b0 -> b1(load) / b2; b1,b2 -> b3(load); b1 never dominates b3.
+fn build_diamond() -> ptr<IFn> {
+    var r3 = INode(IRet(3), null);
+    var l3 = INode(ILoad(3, -1, 0), r3);
+    var b3 = IBlock(3, l3, null);
+    var j2 = INode(IBr(-1, b3, b3), null);
+    var c2 = INode(IConst(0, 0, 1), j2);
+    var b2 = IBlock(2, c2, b3);
+    var j1 = INode(IBr(-1, b3, b3), null);
+    var l1 = INode(ILoad(2, -1, 0), j1);
+    var b1 = IBlock(1, l1, b2);
+    var e0 = INode(IBr(1, b1, b2), null);
+    var cc = INode(IConst(1, 2, 1), e0);
+    var b0 = IBlock(0, cc, b1);
+    return g_mkfn("gvndia", b0, 4);
+}
+
+// Clobber after the leader inside D.
+fn build_after() -> ptr<IFn> {
+    var r1 = INode(IRet(3), null);
+    var l1 = INode(ILoad(3, -1, 0), r1);
+    var b1 = IBlock(1, l1, null);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var st = INode(IStore(-1, 0, 4), j0);
+    var l0 = INode(ILoad(2, -1, 0), st);
+    var b0 = IBlock(0, l0, b1);
+    return g_mkfn("gvnafter", b0, 2);
+}
+
+fn p_mkfn(nm: str, b0: ptr<IBlock>, nblocks: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(4);
+    var velem = fresh_int_slice(4);
+    var locs = fresh_int_slice(4);
+    var i = 0;
+    while (i < 4) {
+        vty[i] = 0; velem[i] = 0; locs[i] = -100;
+        i = i + 1;
+    }
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn(nm, 0, 0, 2, 4, 1, locs, 0, vty, velem, slty, b0, nblocks, null, 0);
+    return f;
+}
+
+// b0: t2 = a0+b1; jump b1. b1: t3 = a0+b1; ret t3. Fires.
+fn build_pure_chain() -> ptr<IFn> {
+    var r1 = INode(IRet(3), null);
+    var c1 = INode(IBin(0, 3, 0, 1), r1);
+    var b1 = IBlock(1, c1, null);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var c0 = INode(IBin(0, 2, 0, 1), j0);
+    var b0 = IBlock(0, c0, b1);
+    return p_mkfn("purechain", b0, 2);
+}
+
+// b0: t2 = a0+b1; jump b1. b1: t3 = b1+a0 (commuted); ret. Fires.
+fn build_pure_comm() -> ptr<IFn> {
+    var r1 = INode(IRet(3), null);
+    var c1 = INode(IBin(0, 3, 1, 0), r1);
+    var b1 = IBlock(1, c1, null);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var c0 = INode(IBin(0, 2, 0, 1), j0);
+    var b0 = IBlock(0, c0, b1);
+    return p_mkfn("purecomm", b0, 2);
+}
+
+// Diamond with the same add in b1 and b3: b1 never dominates b3.
+fn build_pure_diamond() -> ptr<IFn> {
+    var r3 = INode(IRet(3), null);
+    var c3 = INode(IBin(0, 3, 0, 1), r3);
+    var b3 = IBlock(3, c3, null);
+    var j2 = INode(IBr(-1, b3, b3), null);
+    var c2 = INode(IConst(0, 0, 1), j2);
+    var b2 = IBlock(2, c2, b3);
+    var j1 = INode(IBr(-1, b3, b3), null);
+    var c1 = INode(IBin(0, 2, 0, 1), j1);
+    var b1 = IBlock(1, c1, b2);
+    var e0 = INode(IBr(1, b1, b2), null);
+    var cc = INode(IConst(1, 2, 1), e0);
+    var b0 = IBlock(0, cc, b1);
+    return p_mkfn("puredia", b0, 4);
+}
+
+// Same const value, different types: no match.
+fn build_pure_types() -> ptr<IFn> {
+    var r1 = INode(IRet(3), null);
+    var c1 = INode(IConst(3, 212, 9), r1);
+    var b1 = IBlock(1, c1, null);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var c0 = INode(IConst(2, 0, 9), j0);
+    var b0 = IBlock(0, c0, b1);
+    return p_mkfn("puretypes", b0, 2);
+}
+
+// Same div twice in dom order: excluded op, no fire.
+fn build_pure_div() -> ptr<IFn> {
+    var r1 = INode(IRet(3), null);
+    var c1 = INode(IBin(3, 3, 0, 1), r1);
+    var b1 = IBlock(1, c1, null);
+    var j0 = INode(IBr(-1, b1, b1), null);
+    var c0 = INode(IBin(3, 2, 0, 1), j0);
+    var b0 = IBlock(0, c0, b1);
+    return p_mkfn("purediv", b0, 2);
+}
+
+fn main() -> int {
+    var bad = 0;
+    var f = build_chain();
+    var c = gvn_fn(f);
+    if (c != 1) { bad = bad + 1; }
+    var b1 = f.blocks.next;
+    var folded = 0;
+    match (b1.insts.i) { IMov(3, 2) => { folded = 1; } _ => {} }
+    if (folded == 0) { bad = bad + 1; }
+    if (verify_fn(f) != 0) { bad = bad + 1; }
+    var h0 = build_mid(0);
+    if (gvn_fn(h0) != 0) { bad = bad + 1; }
+    var h1 = build_mid(1);
+    if (gvn_fn(h1) != 0) { bad = bad + 1; }
+    var h2 = build_mid(2);
+    if (gvn_fn(h2) != 0) { bad = bad + 1; }
+    var hd = build_diamond();
+    if (gvn_fn(hd) != 0) { bad = bad + 1; }
+    var ha = build_after();
+    if (gvn_fn(ha) != 0) { bad = bad + 1; }
+    // Different slot never aliases: chain over slot1 vs slot0.
+    var s1 = INode(IRet(3), null);
+    var sl1 = INode(ILoad(3, -1, 1), s1);
+    var sb1 = IBlock(1, sl1, null);
+    var sj0 = INode(IBr(-1, sb1, sb1), null);
+    var sl0 = INode(ILoad(2, -1, 0), sj0);
+    var sb0 = IBlock(0, sl0, sb1);
+    var fs = g_mkfn("gvnslot", sb0, 2);
+    if (gvn_fn(fs) != 0) { bad = bad + 1; }
+    // Pure-int cross-block GVN.
+    var pc = build_pure_chain();
+    if (gvn_fn(pc) != 1) { bad = bad + 1; }
+    var pcb1 = pc.blocks.next;
+    var pmoved = 0;
+    match (pcb1.insts.i) { IMov(3, 2) => { pmoved = 1; } _ => {} }
+    if (pmoved == 0) { bad = bad + 1; }
+    if (verify_fn(pc) != 0) { bad = bad + 1; }
+    var pcm = build_pure_comm();
+    if (gvn_fn(pcm) != 1) { bad = bad + 1; }
+    var pd = build_pure_diamond();
+    if (gvn_fn(pd) != 0) { bad = bad + 1; }
+    var pt = build_pure_types();
+    if (gvn_fn(pt) != 0) { bad = bad + 1; }
+    var pv = build_pure_div();
+    if (gvn_fn(pv) != 0) { bad = bad + 1; }
+    if (bad != 0) {
+        print("T2-GVN-VALIDATE FAIL bad=");
+        print(bad);
+        print("\n");
+        return 1;
+    }
+    print("T2-GVN-VALIDATE PASS\n");
+    return 0;
+}

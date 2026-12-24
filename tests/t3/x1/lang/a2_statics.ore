@@ -1,0 +1,12 @@
+// T3 X1 A-layer: atomic storage in statics (zero and constant initialized).
+static Z: Atomic<int>;
+static N: Atomic<int> = 5;
+static B: Atomic<bool> = true;
+fn main() -> int {
+    atomic_store(Z, 3, Release);
+    let z = atomic_load(Z, Acquire);
+    let n = atomic_load(N, Relaxed);
+    let b = atomic_load(B, Acquire);
+    print(z); print(n); print(b);
+    return 0;
+}

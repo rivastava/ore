@@ -1,0 +1,43 @@
+// Y1 N5: stale wake after frame death never resumes. The timer-blocked task
+// is killed; the deadline then fires; an explicit wake of the dead row is
+// NotReady (5); polls skip terminal; the step runs zero times after death;
+// join carries Dead (3).
+#include "../../../stdlib/async.ore"
+struct St {
+    resumed: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<St>(sid, St(0));
+            match (ra) {
+                SyncOk(t) => {
+                    var ida = t.id;
+                    print(showi(sched_poll(sid, ida)));
+                    print(showi(async_sleep_register(ida, 500, 1)));
+                    print(showi(task_kill(ida)));
+                    print(showi(async_mock_advance(1000)));
+                    print(showi(task_wake(ida)));
+                    print(showi(sched_poll(sid, ida)));
+                    print(t.state.resumed);
+                    var rj = task_join<St>(&t);
+                    match (rj) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}

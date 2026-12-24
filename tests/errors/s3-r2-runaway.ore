@@ -1,0 +1,11 @@
+struct Box<T> {
+    value: T,
+}
+
+fn bad<T>(x: T) -> int {
+    return bad<Box<int>>(Box<int>(1));
+}
+
+fn main() -> int {
+    return bad<int>(0);
+}

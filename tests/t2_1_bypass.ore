@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_1_bypass.ore — T2.1 destructive-ablation fixture.
+//
+// Sets the test bypass hook, then feeds the SAME forged witness the accept
+// fixture rejects. Expected: the checker is short-circuited and the forged
+// witness is accepted (proving the checker is load-bearing: the verdict
+// flips 0 -> 1 if and only if enforcement is disabled). The T2.1 gate
+// requires T2-BYPASS-OBSERVED here AND rejection without bypass there;
+// production paths never set the hook (grep opt_accept_set_bypass shows
+// only these two fixtures as callers).
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+fn main() -> int {
+    // Phase 1 (no hook): the SAME forged witness must be REJECTED.
+    // This negative control lives in the same file so a fixture that
+    // unconditionally printed OBSERVED could not pass both phases.
+    var r0 = opt_check_fold_witness(0, 2, 3, 8, 0, 0, 6, "byp", 0);
+    if (r0 != 0) {
+        print("FAIL bypass phase-1: forged accepted without hook\n");
+        return 1;
+    }
+    print("T2-BYPASS-PHASE1-REJECTED\n");
+    // Phase 2 (hook set): must be ACCEPTED (checker load-bearing).
+    opt_accept_set_bypass(1);
+    var r = opt_check_fold_witness(0, 2, 3, 8, 0, 0, 6, "byp", 1);
+    opt_accept_set_bypass(0);
+    if (r == 1) {
+        print("T2-BYPASS-OBSERVED forged-witness accepted under bypass\n");
+        return 0;
+    }
+    print("FAIL bypass did not force-accept (checker not load-bearing?)\n");
+    return 1;
+}

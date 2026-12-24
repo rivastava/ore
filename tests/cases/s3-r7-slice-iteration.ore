@@ -1,0 +1,23 @@
+fn sum_slice(values: Slice<int>) -> int {
+    var i = 0;
+    var total = 0;
+    while (i < slice_len(values)) {
+        total = total + values[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() -> int {
+    var raw = new Arr(3);
+    raw[0] = 2;
+    raw[1] = 4;
+    raw[2] = 6;
+    var values: Slice<int> = slice_from_ptr(raw, 3);
+    print(sum_slice(values));
+    var tail = slice_sub(values, 1, 3);
+    print(slice_len(tail));
+    tail[0] = 9;
+    print(tail[0]);
+    return 0;
+}

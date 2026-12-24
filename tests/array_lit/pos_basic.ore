@@ -1,0 +1,24 @@
+fn total(a: Slice<int>) -> int {
+    var sum = 0;
+    var i = 0;
+    while (i < slice_len(a)) {
+        sum = sum + a[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> int {
+    var a = [3, 1, 4];
+    print(a[0]);
+    print(a[2]);
+    a[1] = 9;
+    print(a[1]);
+    print(total(slice_from_ptr(a, 3)));
+    var b = a;
+    b[0] = 7;
+    print(a[0]);
+    print(b[0]);
+    print([10, 20, 30][1]);
+    return 0;
+}

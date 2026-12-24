@@ -1,0 +1,11 @@
+// F-1038 regression: well-formed hex escapes agree across tiers
+// (native assembler conversion vs --check interpreter). Ambiguous
+// (\x + 3 hex digits) and malformed (\x + 0 digits) fail loudly at lex.
+fn main() -> int {
+    print("a\x41");
+    print("b");
+    print("x\x4ay");
+    print("tab\x09!");
+    print("nl\x0a!");
+    return 0;
+}

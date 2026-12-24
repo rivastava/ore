@@ -1,0 +1,11 @@
+// negative: u16 shuffle whose lanes are not element-stride
+// aligned (lane [1,0] reads bytes [1,0], not an aligned group).
+// Expected: RC!=0 with the stride diagnostic.
+fn main() -> int {
+    var e = new Arr(4);
+    var src = v128_splat_u16(7);
+    var pat = v128_const_u8(1084818905618843912, 506097522914230531);
+    v128_store_u16(e, v128_tbl_u16(src, src, pat));
+    print(e[0]);
+    return 0;
+}

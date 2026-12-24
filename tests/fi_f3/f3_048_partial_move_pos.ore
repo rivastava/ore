@@ -1,0 +1,19 @@
+// f3_048_partial_move_pos: FI-REQ-048 — a valid partial move. Moving one
+// field out of a struct leaves the remaining fields usable.
+// Expected output: 5.
+struct Own {
+    c: Cap,
+}
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+struct Pair {
+    a: Own,
+    b: int,
+}
+fn main() -> int {
+    var p = Pair(mk(), 5);
+    let m = p.a;
+    print(p.b);
+    return 0;
+}

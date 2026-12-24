@@ -1,0 +1,24 @@
+// r6_c2_fatal — T0 fatal-path composition (freestanding only; hosted has
+// no fatal-trap equivalent): live kalloc blocks + a live open Handle are
+// held when a slice-OOB trap kills the task via the R1 owner, which
+// reclaims machine authority, FDs, and tagged kalloc together. The next
+// boot in gate order proves the system remains clean.
+#include "stdlib/vfs.ore"
+extern fn arch_svc_alloc(size: int) -> int;
+fn main() -> int {
+    var i = 0;
+    while (i < 50) {
+        arch_svc_alloc(16);
+        i = i + 1;
+    }
+    var r = vfs_open("tests/r6/r6_c2_fatal.ore", cap_root(2));
+    match (r) {
+        Ok(h) => { print(952); }
+        Err(e) => { print(9503); }
+    }
+    var s = "abc";
+    var t = slice(s, 0, 99);
+    print(t);
+    print(953);
+    return 0;
+}

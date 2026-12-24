@@ -1,0 +1,62 @@
+// Y1 §13 await-spill: ten live ints + an aggregate + a Result-state value
+// survive the register CALL (callee-saved/caller-saved pressure) and the
+// Pending window. Value before == value after, per ownership.
+#include "../../../stdlib/async.ore"
+struct Agg {
+    x: int,
+    y: int,
+    z: int
+}
+struct St {
+    g: Agg,
+    code: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<St>(sid, St(Agg(1, 2, 3), 7));
+            match (ra) {
+                SyncOk(t) => {
+                    var ida = t.id;
+                    var v0 = 10;
+                    var v1 = 11;
+                    var v2 = 12;
+                    var v3 = 13;
+                    var v4 = 14;
+                    var v5 = 15;
+                    var v6 = 16;
+                    var v7 = 17;
+                    var v8 = 18;
+                    var v9 = 19;
+                    print(showi(sched_poll(sid, ida)));
+                    print(showi(async_sleep_register(ida, 250, 1)));
+                    var sum0 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9;
+                    print(sum0);
+                    print(showi(async_mock_advance(250)));
+                    print(showi(sched_poll(sid, ida)));
+                    var sum1 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9;
+                    print(sum1);
+                    print(t.state.g.x + t.state.g.y + t.state.g.z);
+                    print(t.state.code);
+                    print(showi(task_note_done(ida, 0)));
+                    var rj = task_join<St>(&t);
+                    match (rj) {
+                        SyncOk(v) => { print(v); }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(901); return 1; }
+            }
+        }
+        SyncErr(e) => { print(902); return 1; }
+    }
+    return 0;
+}

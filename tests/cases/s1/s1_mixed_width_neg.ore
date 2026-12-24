@@ -1,0 +1,6 @@
+fn main() -> int {
+  var a: i32 = 1 as i32;
+  var b: u32 = 2 as u32;
+  print(a + b);
+  return 0;
+}

@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_2_stage.ore — T2.2 acceptance-boundary staging/rollback proof.
+//
+// Proves on live IR: t2_stage_fn snapshots a multi-block function
+// (branches + typed arrays + counters); multiple mutations (inst rewrite,
+// edge retarget, type-array corruption, honest array growth) change the
+// digest; t2_restore_fn restores the pristine state exactly (digest equal,
+// verify clean). Null/malformed inputs fail closed. Structural ICall-arg
+// cloning proved on a second function. (No &&/||: ORE eager.)
+
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+// Function-level digest: counters + per-block tagged inst hash (IBr target
+// ids included, so edge retargets are visible) + array contents.
+fn t2d_hash(f: ptr<IFn>) -> int {
+    var h = 0;
+    h = h * 31 + f.nblocks;
+    h = h * 31 + f.nvregs;
+    h = h * 31 + f.nslots;
+    var b = f.blocks;
+    while (b != null) {
+        h = h * 31 + b.id;
+        var n = b.insts;
+        while (n != null) {
+            match (n.i) {
+                IConst(dd, tt, vv) => { h = h * 31 + 11; h = h * 31 + dd; h = h * 31 + tt; h = h * 31 + vv; }
+                IBin(op, dd, aa, bb) => { h = h * 31 + 12; h = h * 31 + op; h = h * 31 + dd; h = h * 31 + aa; h = h * 31 + bb; }
+                IMov(dd, ss) => { h = h * 31 + 15; h = h * 31 + dd; h = h * 31 + ss; }
+                IRet(v) => { h = h * 31 + 16; h = h * 31 + v; }
+                IBr(c, tt, ee) => {
+                    h = h * 31 + 18;
+                    h = h * 31 + c;
+                    if (tt == null) { h = h * 31 + 7; } else { h = h * 31 + tt.id; }
+                    if (ee == null) { h = h * 31 + 7; } else { h = h * 31 + ee.id; }
+                }
+                ICall(dd, nm, aa) => {
+                    h = h * 31 + 21;
+                    h = h * 31 + dd;
+                    var q = aa;
+                    while (q != null) { h = h * 31 + q.v; q = q.next; }
+                }
+                _ => { h = h * 31 + 19; }
+            }
+            n = n.next;
+        }
+        b = b.next;
+    }
+    var i = 0;
+    while (i < f.nvregs) {
+        h = h * 31 + f.vty[i];
+        h = h * 31 + f.velem[i];
+        h = h * 31 + f.locs[i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < f.nslots) {
+        h = h * 31 + f.slty[i];
+        i = i + 1;
+    }
+    return h;
+}
+
+// Two-block loop-shape fn: b0: v0=5; v1=true; br(v1, b1, b0); b1: ret v0.
+fn build_stage_fn() -> ptr<IFn> {
+    var r1 = INode(IRet(0), null);
+    var b1 = IBlock(1, r1, null);
+    var b0 = IBlock(0, null, b1);
+    var e0 = INode(IBr(1, b1, b0), null);
+    var c1 = INode(IConst(1, 2, 1), e0);
+    var c0 = INode(IConst(0, 0, 5), c1);
+    b0.insts = c0;
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var locs = fresh_int_slice(2);
+    vty[0] = 0; vty[1] = 2;
+    velem[0] = 0; velem[1] = 0;
+    locs[0] = -100; locs[1] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("t2stage", 0, 0, 0, 2, 1, locs, 0, vty, velem, slty, b0, 2, null, 0);
+    return f;
+}
+
+// Call-shape fn (structural arg-clone check; never verified).
+fn build_call_fn() -> ptr<IFn> {
+    var a1 = IArg(0, null);
+    var cn = INode(ICall(1, "extfn", a1), null);
+    var c0 = INode(IConst(0, 0, 9), cn);
+    var b0 = IBlock(0, c0, null);
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var locs = fresh_int_slice(2);
+    vty[0] = 0; vty[1] = 0;
+    velem[0] = 0; velem[1] = 0;
+    locs[0] = -100; locs[1] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("t2call", 0, 0, 0, 2, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+fn find_const(blk: ptr<IBlock>) -> ptr<INode> {
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IConst(dd, _, _) => { if (dd == 0) { return n; } }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return null;
+}
+fn find_br(blk: ptr<IBlock>) -> ptr<INode> {
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IBr(_, _, _) => { return n; }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return null;
+}
+fn main() -> int {
+    var fails = 0;
+    // Null inputs fail closed.
+    var nullsnap = t2_stage_fn(null);
+    if (nullsnap != null) {
+        print("FAIL stage(null) did not return null\n");
+        fails = 1;
+    }
+    var f0 = build_stage_fn();
+    if (t2_restore_fn(f0, null) != 0) {
+        print("FAIL restore(f, null) did not return 0\n");
+        fails = 1;
+    }
+    if (t2_restore_fn(null, f0) != 0) {
+        print("FAIL restore(null, snap) did not return 0\n");
+        fails = 1;
+    }
+    // Stage the pristine function; digests must match.
+    var f = build_stage_fn();
+    var p0 = IProg(f, null, null, null, "");
+    if (verify_prog(p0, null) != 0) {
+        print("FAIL pristine stage fn does not verify\n");
+        fails = 1;
+    }
+    var hBefore = t2d_hash(f);
+    var snap = t2_stage_fn(f);
+    if (snap == null) {
+        print("FAIL stage returned null on well-formed fn\n");
+        fails = 1;
+    } else {
+        if (t2d_hash(snap) != hBefore) {
+            print("FAIL snapshot digest differs from live\n");
+            fails = 1;
+        }
+        // Snapshot is detached: mutating live must not move the snapshot.
+        var cn = find_const(f.blocks);
+        var br = find_br(f.blocks);
+        if (cn == null) {
+            print("FAIL const site not found\n");
+            fails = 1;
+        } else {
+            if (br == null) {
+                print("FAIL branch site not found\n");
+                fails = 1;
+            } else {
+                // Mutation 1: inst rewrite (const value 5 -> 6).
+                cn.i = IConst(0, 0, 6);
+                // Mutation 2: edge retarget (else b0 -> b1).
+                var b1t = f.blocks.next;
+                br.i = IBr(1, b1t, b1t);
+                // Mutation 3: type-array corruption (v0 int -> u64 id 217).
+                f.vty[0] = 217;
+                // Mutation 4: honest array growth (nvregs 2 -> 3).
+                f.vty = grow_slice(f.vty, f.nvregs, 3);
+                f.velem = grow_slice(f.velem, f.nvregs, 3);
+                f.locs = grow_slice(f.locs, f.nvregs, 3);
+                f.vty[2] = 0;
+                f.velem[2] = 0;
+                f.locs[2] = -100;
+                f.nvregs = 3;
+                var hMut = t2d_hash(f);
+                if (hMut == hBefore) {
+                    print("FAIL four mutations left no digest trace\n");
+                    fails = 1;
+                }
+                if (t2d_hash(snap) != hBefore) {
+                    print("FAIL snapshot moved with live mutations\n");
+                    fails = 1;
+                }
+                // Restore: exact rollback including counters.
+                if (t2_restore_fn(f, snap) != 1) {
+                    print("FAIL restore did not return 1\n");
+                    fails = 1;
+                } else {
+                    if (t2d_hash(f) != hBefore) {
+                        print("FAIL restore digest mismatch (partial rollback)\n");
+                        fails = 1;
+                    }
+                    if (f.nvregs != 2) {
+                        print("FAIL restore did not roll back nvregs\n");
+                        fails = 1;
+                    }
+                    var p1 = IProg(f, null, null, null, "");
+                    if (verify_prog(p1, null) != 0) {
+                        print("FAIL restored fn does not verify\n");
+                        fails = 1;
+                    }
+                }
+            }
+        }
+    }
+    // Structural arg-clone check: mutate live arg list, snapshot unaffected.
+    var g = build_call_fn();
+    var gs = t2_stage_fn(g);
+    if (gs == null) {
+        print("FAIL stage returned null on call fn\n");
+        fails = 1;
+    } else {
+        var hG = t2d_hash(g);
+        if (t2d_hash(gs) != hG) {
+            print("FAIL call snapshot digest differs\n");
+            fails = 1;
+        }
+        var cn2 = g.blocks.insts.next;
+        match (cn2.i) {
+            ICall(_, _, aa) => {
+                if (aa != null) { aa.v = 7; }
+            }
+            _ => {
+                print("FAIL call site not found\n");
+                fails = 1;
+            }
+        }
+        if (t2d_hash(g) == hG) {
+            print("FAIL arg mutation left no trace\n");
+            fails = 1;
+        }
+        if (t2d_hash(gs) != hG) {
+            print("FAIL call snapshot shares arg list with live\n");
+            fails = 1;
+        }
+    }
+    if (fails != 0) {
+        print("T2-STAGE-FIXTURE FAIL\n");
+        return 1;
+    }
+    print("T2-STAGE-FIXTURE PASS\n");
+    return 0;
+}

@@ -1,0 +1,8 @@
+struct Handle {}
+
+fn main() -> int {
+    var handle = Handle();
+    destroy(handle);
+    print(1);
+    return 0;
+}

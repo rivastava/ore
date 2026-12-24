@@ -1,0 +1,6 @@
+// M11.1.5 rejection: a bool static must be initialized with a bool constant.
+// `static b : bool = 5;` would silently store the invalid bool state 5
+// without the initializer-kind check — the value 5 is an int constant, not a
+// bool constant, so the build must fail.
+static b : bool = 5;
+fn main() -> int { return 0; }

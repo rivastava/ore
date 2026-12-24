@@ -1,0 +1,28 @@
+enum Result {
+    Ok(v: int),
+    Err(e: int),
+}
+
+fn inner(x: int) -> Result {
+    if (x < 0) { return Err(7); }
+    return Ok(x + 1);
+}
+
+fn outer(x: int) -> Result {
+    var v = inner(x)?;
+    return Ok(v * 2);
+}
+
+fn main() -> int {
+    var good = outer(4);
+    match (good) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+    var bad = outer(-1);
+    match (bad) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+    return 0;
+}

@@ -1,0 +1,9 @@
+// FI-REQ-013 negative: safe raw-pointer deref without unsafe authority must FAIL.
+// Frozen: safe code cannot deref raw pointers without authorization.
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    p[0] = 42;
+    let v = *p;
+    print(v);
+    return 0;
+}

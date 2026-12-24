@@ -1,0 +1,151 @@
+// array.ore — canonical array type interning for [N]T
+//
+// Array identity is table-backed.  The old Cantor encoding occupied the same
+// numeric interval as closures and function pointers, so a callable could be
+// mistaken for an array before its element was inspected.  Keep the numeric
+// value as an opaque TypeId and make this table the sole category authority.
+struct ArrayInfo {
+    typeId: int,
+    len: int,
+    elem: int,
+    next: ptr<ArrayInfo>,
+}
+
+static g_array_infos: ptr<ArrayInfo> = null;
+// This is a disjoint allocation band from the legacy scalar/borrow/atomic,
+// Slice, and ptr<_,Space> encodings.  Membership is never inferred from it.
+static g_array_next: int = 7696581394432;
+
+fn array_find(len: int, elem: int) -> int {
+    var cur = g_array_infos;
+    while (cur != null) {
+        if (cur.len == len && cur.elem == elem) { return cur.typeId; }
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn array_intern(len: int, elem: int) -> int {
+    if (len < 1 || elem < 0) { return -1; }
+    var ex = array_find(len, elem);
+    if (ex >= 0) { return ex; }
+    var id = g_array_next;
+    g_array_next = g_array_next + 1;
+    g_array_infos = ArrayInfo(id, len, elem, g_array_infos);
+    return id;
+}
+
+fn array_unpair_len(ty: int) -> int {
+    var cur = g_array_infos;
+    while (cur != null) {
+        if (cur.typeId == ty) { return cur.len; }
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn array_unpair_elem(ty: int) -> int {
+    var cur = g_array_infos;
+    while (cur != null) {
+        if (cur.typeId == ty) { return cur.elem; }
+        cur = cur.next;
+    }
+    return -1;
+}
+
+fn array_len(ty: int) -> int { return array_unpair_len(ty); }
+fn array_elem(ty: int) -> int { return array_unpair_elem(ty); }
+
+fn is_array_ty(ty: int) -> int {
+    var cur = g_array_infos;
+    while (cur != null) {
+        if (cur.typeId == ty) { return 1; }
+        cur = cur.next;
+    }
+    return 0;
+}
+
+// Dynamic array growth shared by both compiler pipelines (the stack
+// backend never sees ir.ore, so builder utilities used from front.ore
+// live here, included by every backend root).
+fn arr_grow(a: ptr, n: int, newn: int) -> ptr {
+    var nn = newn;
+    if (nn > 1000000 || nn < 0) {
+        nn = 64;
+    }
+    var nn2 = n;
+    if (nn2 < 0) { nn2 = 0; }
+    if (nn2 > nn) { nn2 = nn; }
+    if (nn2 > 1000000) { nn2 = 0; }
+    if (a == null) {
+        var b0 = new Arr(nn);
+        return b0;
+    }
+    var b = new Arr(nn);
+    var i = 0;
+    // FI-REQ-022 T3: checked lane (copy bound nn2 <= n and <= nn by the
+    // clamps above; the lane enforces it against a lying caller).
+    while (i < nn2) {
+        checked_write(b, nn, i, checked_read(a, n, i));
+        i = i + 1;
+    }
+    return b;
+}
+
+// FI-REQ-022 T1a: Slice<int> growth for converted IFn word arrays. Mirrors
+// arr_grow exactly (same clamps), but operates on Slice values: the copy
+// bound additionally clamps to the source length (empty-safe: a len-0
+// source grows from scratch instead of reading out of bounds), and the
+// result is a fresh Slice<int> of length nn (bounds-checked downstream).
+// ORE && is eager: nested ifs only.
+fn grow_slice(s: Slice<int>, n: int, newn: int) -> Slice<int> {
+    var nn = newn;
+    if (nn > 1000000) { nn = 64; }
+    if (nn < 0) { nn = 64; }
+    var nn2 = n;
+    if (nn2 < 0) { nn2 = 0; }
+    if (nn2 > nn) { nn2 = nn; }
+    if (nn2 > 1000000) { nn2 = 0; }
+    var slen = slice_len(s);
+    if (nn2 > slen) { nn2 = slen; }
+    var raw = new Arr(nn);
+    var b = slice_from_ptr(raw, nn);
+    var i = 0;
+    while (i < nn2) {
+        b[i] = s[i];
+        i = i + 1;
+    }
+    return b;
+}
+
+// FI-REQ-022 T1a: fresh zero-initialized Slice<int> of length n (IFn field
+// init, regalloc locs rebuild). Backed by new Arr; length travels with the
+// value so every later index is runtime-checked.
+fn fresh_int_slice(n: int) -> Slice<int> {
+    var nn = n;
+    if (nn < 1) { nn = 1; }
+    var raw = new Arr(nn);
+    return slice_from_ptr(raw, nn);
+}
+
+// FI-REQ-022 T3: checked-access lane for explicitly-owned raw working sets
+// (free_raw discipline preserved). Lowering emits the bounds check and the
+// access directly, so no Slice header is materialized per call: routing these
+// through slice_from_ptr boxed 16 bytes per call, which at compiler scale
+// (tens of millions of calls) exhausted the guest heap during the self-host
+// compile. An out-of-range index traps RC=134 with the canonical "index out
+// of range" message, exactly like a Slice OOB. These two functions are the
+// ONLY authorized raw thin-index site in supported code (022-B rejects every
+// other raw thin index; the residual_022_ptr_oob witness pins the rule).
+// Word-granular (stride 8), matching the ty==4 thin lane. Callers pass the
+// manifest extent n; a wrong n is a caller bug, not a lane hole (same trust
+// as a Slice length).
+fn checked_read(a: ptr, n: int, i: int) -> int {
+    var s = slice_from_ptr(a, n);
+    return s[i];
+}
+fn checked_write(a: ptr, n: int, i: int, v: int) -> int {
+    var s = slice_from_ptr(a, n);
+    s[i] = v;
+    return 0;
+}

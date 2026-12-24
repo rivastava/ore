@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_2_inline_validate.ore — OPT-02 inline validator proof.
+//
+// Positive: a well-formed two-param callee splices through
+// i_try_checked with ok==1. Hostile: a callee with trailing insts after
+// its return, and a single-block self-loop callee, are both ACCEPTED by
+// the raw producer (no shape check) but must be REJECTED by the
+// validator (ok==0) with caller counters rolled back; recursive and
+// arity-mismatched sites decline. (No &&/||: ORE eager.)
+
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+
+fn n_arrays(nv: int) -> ptr { return new Arr(nv); }
+
+fn mk_callee_add() -> ptr<IFn> {
+    var r0 = INode(IRet(2), null);
+    var b0n = INode(IBin(0, 2, 0, 1), r0);
+    var b0 = IBlock(0, b0n, null);
+    var vty = fresh_int_slice(3);
+    var velem = fresh_int_slice(3);
+    var locs = fresh_int_slice(3);
+    vty[0] = 0; vty[1] = 0; vty[2] = 0;
+    velem[0] = 0; velem[1] = 0; velem[2] = 0;
+    locs[0] = -100; locs[1] = -100; locs[2] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("add", 0, 0, 2, 3, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+
+// Trailing const after the return: i_try accepts, validator must refuse.
+fn mk_callee_trailing() -> ptr<IFn> {
+    var t0 = INode(IConst(3, 0, 9), null);
+    var r0 = INode(IRet(2), t0);
+    var b0n = INode(IBin(0, 2, 0, 1), r0);
+    var b0 = IBlock(0, b0n, null);
+    var vty = fresh_int_slice(4);
+    var velem = fresh_int_slice(4);
+    var locs = fresh_int_slice(4);
+    vty[0] = 0; vty[1] = 0; vty[2] = 0; vty[3] = 0;
+    velem[0] = 0; velem[1] = 0; velem[2] = 0; velem[3] = 0;
+    locs[0] = -100; locs[1] = -100; locs[2] = -100; locs[3] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("bada", 0, 0, 2, 4, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+
+// Single-block self-loop, no return: i_try accepts, validator refuses.
+fn mk_callee_loop() -> ptr<IFn> {
+    var b0 = IBlock(0, null, null);
+    var j0 = INode(IBr(-1, b0, b0), null);
+    b0.insts = j0;
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var locs = fresh_int_slice(2);
+    vty[0] = 0; vty[1] = 0;
+    velem[0] = 0; velem[1] = 0;
+    locs[0] = -100; locs[1] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn("badb", 0, 0, 2, 2, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+
+fn mk_caller(nm: str, callee_nm: str, nargs: int) -> ptr<IFn> {
+    var a1 = IArg(1, null);
+    var a0 = IArg(0, a1);
+    var use_args = a0;
+    if (nargs == 1) { use_args = a0; a0.next = null; }
+    var cn = INode(ICall(2, callee_nm, use_args), null);
+    var c1 = INode(IConst(1, 0, 20), cn);
+    var c0 = INode(IConst(0, 0, 10), c1);
+    var r0 = INode(IRet(2), null);
+    cn.next = r0;
+    var b0 = IBlock(0, c0, null);
+    var vty = fresh_int_slice(3);
+    var velem = fresh_int_slice(3);
+    var locs = fresh_int_slice(3);
+    vty[0] = 0; vty[1] = 0; vty[2] = 0;
+    velem[0] = 0; velem[1] = 0; velem[2] = 0;
+    locs[0] = -100; locs[1] = -100; locs[2] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn(nm, 0, 0, 0, 3, 1, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+
+fn mk_prog(first: ptr<IFn>) -> ptr<IProg> {
+    var p = IProg(first, null, null, null, "");
+    return p;
+}
+
+fn main() -> int {
+    var bad = 0;
+    // Positive: well-formed callee splices.
+    var cal = mk_callee_add();
+    var clr = mk_caller("main", "add", 2);
+    cal.next = clr;
+    var p = mk_prog(cal);
+    var cands = SList("add", null);
+    var once = SList("add", null);
+    var total = fresh_int_slice(1);
+    total[0] = 0;
+    var a1 = IArg(1, null);
+    var a0 = IArg(0, a1);
+    var br = i_try_checked(clr, p, cands, once, total, "add", 2, a0);
+    if (br.ok != 1) { bad = bad + 1; }
+    if (br.head == null) { bad = bad + 1; }
+    // Hostile A: trailing after return — producer accepts, validator refuses.
+    var ta = mk_callee_trailing();
+    var tla = mk_caller("main", "bada", 2);
+    ta.next = tla;
+    var pa = mk_prog(ta);
+    var ca = SList("bada", null);
+    var oa = SList("bada", null);
+    var ta2 = fresh_int_slice(1);
+    ta2[0] = 0;
+    var b1 = IArg(1, null);
+    var b0 = IArg(0, b1);
+    var nv_before = tla.nvregs;
+    var ns_before = tla.nslots;
+    var ra = i_try_checked(tla, pa, ca, oa, ta2, "bada", 2, b0);
+    if (ra.ok != 0) { bad = bad + 1; }
+    if (tla.nvregs != nv_before) { bad = bad + 1; }
+    if (tla.nslots != ns_before) { bad = bad + 1; }
+    // Hostile B: branch body without return — producer accepts, refuse.
+    var tb = mk_callee_loop();
+    var tlb = mk_caller("main", "badb", 2);
+    tb.next = tlb;
+    var pb = mk_prog(tb);
+    var cb = SList("badb", null);
+    var ob = SList("badb", null);
+    var tb2 = fresh_int_slice(1);
+    tb2[0] = 0;
+    var c1 = IArg(1, null);
+    var c0 = IArg(0, c1);
+    var rb = i_try_checked(tlb, pb, cb, ob, tb2, "badb", 2, c0);
+    if (rb.ok != 0) { bad = bad + 1; }
+    // Hostile C: direct recursion declines.
+    var sc = mk_caller("selfr", "selfr", 2);
+    var pc = mk_prog(sc);
+    var cc = SList("selfr", null);
+    var oc = SList("selfr", null);
+    var tc = fresh_int_slice(1);
+    tc[0] = 0;
+    var d1 = IArg(1, null);
+    var d0 = IArg(0, d1);
+    var rc = i_try_checked(sc, pc, cc, oc, tc, "selfr", 2, d0);
+    if (rc.ok != 0) { bad = bad + 1; }
+    // Hostile D: arity mismatch declines.
+    var ad = mk_callee_add();
+    var ald = mk_caller("main", "add", 1);
+    ad.next = ald;
+    var pd = mk_prog(ad);
+    var cd = SList("add", null);
+    var od = SList("add", null);
+    var td = fresh_int_slice(1);
+    td[0] = 0;
+    var e0 = IArg(0, null);
+    var rd = i_try_checked(ald, pd, cd, od, td, "add", 2, e0);
+    if (rd.ok != 0) { bad = bad + 1; }
+    if (bad != 0) {
+        print("T2-INLINE-VALIDATE FAIL bad=");
+        print(bad);
+        print("\n");
+        return 1;
+    }
+    print("T2-INLINE-VALIDATE PASS\n");
+    return 0;
+}

@@ -1,0 +1,12 @@
+// R5: a model token (cap_create, no kernel row) authorizes nothing.
+fn main() -> int {
+    var fake: Cap = cap_create(3, 0x09000000, 0x09001000);
+    print(cap_valid(fake));
+    unsafe(fake) {
+        var v = volatile_load(fake, 0x09000000);
+        print(v);
+        volatile_store(fake, 0x09000000, 90);
+    }
+    print(555);
+    return 0;
+}

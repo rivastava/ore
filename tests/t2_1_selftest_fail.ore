@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_1_selftest_fail.ore — gate self-test decoy (MUST fail the gate).
+//
+// Prints a PASS marker but exits nonzero. The gate's self-test feeds this
+// through the same fixture runner and requires REJECTION: if the runner
+// ever accepts marker-without-status, the gate itself is broken (RED).
+// Never referenced by production code; only tools/t2_1_gate.sh.
+fn main() -> int {
+    print("T2-SELFTEST DECOY-PASS");
+    return 1;
+}

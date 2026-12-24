@@ -1,0 +1,13 @@
+#include "../../stdlib/array.ore"
+// FI-REQ-009 positive: the EXPLICIT borrow-to-raw conversion path.
+// `&x as ptr<int>` converts with an explicit conversion and reads the
+// referent. The implicit path (`take_raw(&x)`) is rejected since 009
+// (see f3_009_take_raw_neg). Expected output: 5, RC=0.
+// The pointer VALUE is what 009 converts; reading it uses the checked lane
+// with an explicit extent (raw thin indexing is rejected by 022-B).
+fn take_raw(p: ptr<int>) -> int { return checked_read(p, 1, 0); }
+fn main() -> int {
+    var x = 5;
+    print(take_raw(&x as ptr<int>));
+    return 0;
+}

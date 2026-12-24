@@ -18,7 +18,7 @@
 //   LDR/STR (unsigned imm):       1111100001:imm12:Rn:Rt          (64-bit LDR)
 //                                 1111100100:imm12:Rn:Rt          (64-bit STR)
 //   LDP/STP (pre/post/index):     1010 1001 0 imm7 Rt2 Rn Rt      (STP 64, pre-index)
-//                                 1010 1010 1 imm7 Rt2 Rn Rt      (LDP 64, post-index?) 
+//                                 1010 1010 1 imm7 Rt2 Rn Rt      (LDP 64, post-index?)
 //   B/BL (uncond branch):         000101 imm26  / 100101 imm26
 //   B.cond:                       01010100 imm19 0 cond
 //   CBZ/CBNZ:                     sf:0110100:imm19:Rt / sf:0110101:imm19:Rt
@@ -176,6 +176,76 @@ fn enc_cbz(rt: int, off19: int) -> int {
 
 // ret: d65f03c0.
 fn enc_ret() -> int { return 0xD65F03C0; }
+// SOV-061 (T1 backend boundary): encodings for every remaining
+// backend-emitted family. Words verified against host `as` (see the REF
+// table in tests/encoder_test.py). sxtb/sxth keep the destination width;
+// uxtb/uxth always encode W-form (gas parity); ldrh/strh take the scaled
+// field (bytes>>1); FP words take d/s and w/x numbers directly.
+fn enc_blr(rn: int) -> int { return 0xD63F0000 | ((rn & 0x1F) << 5); }
+fn enc_ldrh(rt: int, rn: int, imm8: int) -> int { return 0x79400000 | ((imm8 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F); }
+fn enc_strh(rt: int, rn: int, imm8: int) -> int { return 0x79000000 | ((imm8 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F); }
+fn enc_sxtb(rd: int, rm: int, is64: int) -> int {
+    if (is64 == 1) { return 0x93401C00 | ((rm & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x13001C00 | ((rm & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_sxth(rd: int, rm: int, is64: int) -> int {
+    if (is64 == 1) { return 0x93403C00 | ((rm & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x13003C00 | ((rm & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_uxtb(rd: int, rm: int) -> int { return 0x53001C00 | ((rm & 0x1F) << 5) | (rd & 0x1F); }
+fn enc_uxth(rd: int, rm: int) -> int { return 0x53003C00 | ((rm & 0x1F) << 5) | (rd & 0x1F); }
+fn enc_fadd(rd: int, rn: int, rm: int, isdouble: int) -> int {
+    if (isdouble == 1) { return 0x1E602800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E202800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fsub(rd: int, rn: int, rm: int, isdouble: int) -> int {
+    if (isdouble == 1) { return 0x1E603800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E203800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fmul(rd: int, rn: int, rm: int, isdouble: int) -> int {
+    if (isdouble == 1) { return 0x1E600800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E200800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fdiv(rd: int, rn: int, rm: int, isdouble: int) -> int {
+    if (isdouble == 1) { return 0x1E601800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E201800 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fcmp(rn: int, rm: int, isdouble: int) -> int {
+    if (isdouble == 1) { return 0x1E602000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5); }
+    return 0x1E202000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5);
+}
+fn enc_fneg(rd: int, rn: int, isdouble: int) -> int {
+    if (isdouble == 1) { return 0x1E614000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E214000 | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fcvt(rd: int, rn: int, todouble: int) -> int {
+    if (todouble == 1) { return 0x1E22C000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E624000 | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fcvtzs(rd: int, rn: int, is64: int, fromdouble: int) -> int {
+    if (is64 == 1 && fromdouble == 1) { return 0x9E780000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 0 && fromdouble == 0) { return 0x1E380000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 1) { return 0x9E380000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E780000 | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_fcvtzu(rd: int, rn: int, is64: int, fromdouble: int) -> int {
+    if (is64 == 1 && fromdouble == 1) { return 0x9E790000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 0 && fromdouble == 0) { return 0x1E390000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 1) { return 0x9E390000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E790000 | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_scvtf(rd: int, rn: int, is64: int, todouble: int) -> int {
+    if (is64 == 1 && todouble == 1) { return 0x9E620000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 0 && todouble == 0) { return 0x1E220000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 1) { return 0x9E220000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E620000 | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
+fn enc_ucvtf(rd: int, rn: int, is64: int, todouble: int) -> int {
+    if (is64 == 1 && todouble == 1) { return 0x9E630000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 0 && todouble == 0) { return 0x1E230000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    if (is64 == 1) { return 0x9E230000 | ((rn & 0x1F) << 5) | (rd & 0x1F); }
+    return 0x1E630000 | ((rn & 0x1F) << 5) | (rd & 0x1F);
+}
 
 // cmp (immediate) = SUBS xzr: 11110001 1 shift imm12 Rn 11111.
 fn enc_cmp_imm(rn: int, imm12: int) -> int {

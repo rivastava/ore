@@ -1,0 +1,519 @@
+// ramdisk.ore — the ORE-owned ramdisk representation (M10.5D).
+//
+// Defines and emits the deterministic ore-ramdisk-v1 archive for the
+// declared machine:
+//
+//     [nfiles:8][ name_len:8 ][ name bytes ][ data_len:8 ][ data bytes ]*per file
+//
+// The closure walk (#include resolution), the byte packing, the field
+// order, and the label layout (_sources / _task_argv / _argvN) are all
+// decided HERE, in ORE. The host only writes the emitted assembly fragment
+// to a file and feeds it to the assembler; it never interprets or re-packs
+// the archive. The packed byte count is printed to stderr for the _rd_size
+// binding.
+//
+// Output (stdout), byte-identical to the historical Python packer so the
+// machine fixed point is preserved:
+//
+//     .section __DATA,__data
+//     _sources:
+//         .byte v0 v1 ... v7      (archive bytes, 8 per line, last group padded)
+//     _task_argv:
+//         .quad _argv0
+//         ...
+//     _argv0: .asciz "..."
+//     ...
+//     .text
+//
+// Usage: ramdisk.ore <machine.conf>
+//
+// The closure root and task argv are read from the machine description
+// (ramdisk.root, task.argv) — one authority for every construction path.
+//
+// Determinism: same conf -> identical archive bytes and identical fragment.
+//
+// Byte form: the archive is assembled into a ByteBuf (byte abstraction) and
+// file contents are read as text through textio.ore's boundary; file data
+// I/O itself is byte-ranged (vfs.ore).
+#include "vec.ore"
+#include "textio.ore"
+
+// R3 Vec consumer: the file tables are growable Vec<int> (no 512-file
+// cap). Callees keep plain ptr params; call sites pass .buf (the Vec
+// owns the buffer across the call). Tables stay mutually consistent by
+// construction (fa/fb and fda/fdb are pushed in pairs).
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+extern fn strcmp(a: str, b: str) -> int;
+extern fn write_bytes(s: str, n: int) -> int;
+
+struct Pair {
+    a: int,
+    b: int,
+}
+
+fn is_space(c: int) -> bool { return c == 32 || c == 9 || c == 13 || c == 10; }
+
+fn trim_span(s: str, a: int, b: int) -> Pair {
+    while (a < b) {
+        if (is_space(code(s, a)) == false) { break; }
+        a = a + 1;
+    }
+    while (b > a) {
+        if (is_space(code(s, b - 1)) == false) { break; }
+        b = b - 1;
+    }
+    return Pair(a, b);
+}
+
+// extract the value of `key` from a schema-v1 conf text; "" if absent.
+fn conf_get(src: str, key: str) -> str {
+    var n = len(src);
+    var i = 0;
+    var kl = len(key);
+    while (i < n) {
+        var e = i;
+        while (e < n) {
+            if (code(src, e) == 10) { break; }
+            e = e + 1;
+        }
+        var c = i;
+        while (c < e) {
+            if (code(src, c) == 35) { break; }
+            c = c + 1;
+        }
+        var t = trim_span(src, i, c);
+        var eq = -1;
+        var j = t.a;
+        while (j < t.b) {
+            if (code(src, j) == 61) { eq = j; j = t.b; }
+            j = j + 1;
+        }
+        if (eq > t.a) {
+            var lk = trim_span(src, t.a, eq);
+            if (lk.b - lk.a == kl) {
+                var same = 1;
+                var k = 0;
+                while (k < kl) {
+                    if (code(src, lk.a + k) != code(key, k)) { same = 0; k = kl; }
+                    k = k + 1;
+                }
+                if (same == 1) {
+                    var rv = trim_span(src, eq + 1, t.b);
+                    return slice(src, rv.a, rv.b);
+                }
+            }
+        }
+        i = e + 1;
+    }
+    return "";
+}
+
+// does the span s[a,b) start with the literal lit? 1 yes 0 no
+fn starts_with(s: str, a: int, b: int, lit: str) -> int {
+    var l = len(lit);
+    if (b - a < l) { return 0; }
+    var i = 0;
+    while (i < l) {
+        if (code(s, a + i) != code(lit, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// is `path` equal to the stored name span names[fa[i]..fb[i])?
+fn span_eq(path: str, names: str, fa: ptr, fb: ptr, nfiles: int, i: int) -> int {
+    var l = len(path);
+    // explicit extent (nfiles) -> checked lanes.
+    if (checked_read(fb, nfiles, i) - checked_read(fa, nfiles, i) != l) { return 0; }
+    var j = 0;
+    while (j < l) {
+        if (code(path, j) != code(names, checked_read(fa, nfiles, i) + j)) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+
+// is `path` already a discovered file name? returns index or -1
+fn find_file(path: str, names: str, fa: ptr, fb: ptr, nfiles: int) -> int {
+    var i = 0;
+    while (i < nfiles) {
+        if (span_eq(path, names, fa, fb, nfiles, i) == 1) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// parse a non-negative decimal integer (leading whitespace allowed); -1 if
+// malformed. The host passes wc -c output, which is space-padded.
+fn parse_dec(s: str) -> int {
+    var v = 0;
+    var i = 0;
+    var seen = 0;
+    while (i < len(s)) {
+        var c = code(s, i);
+        if (c == 32 || c == 9) { i = i + 1; continue; }
+        if (c < 48 || c > 57) { return -1; }
+        seen = 1;
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    if (seen == 0) { return -1; }
+    return v;
+}
+
+// emit buf bytes as .byte directives, 8 per line, last group padded.
+// R3 ByteBuf consumer: reads packed lanes through word RMW (the buffer
+// is ByteBuf-owned and grown; see pack_files).
+fn emit_bytes(b: &ByteBuf) -> int {
+    var n = b.len;
+    var q9 = 0;
+    var line = "";
+    var cnt = 0;
+    while (q9 < n) {
+        if (cnt == 0) { line = "    .byte "; }
+        var w = bytebuf_word_read(b.buf, b.len, q9 >> 3);
+        var bv = (w >> ((q9 & 7) << 3)) & 255;
+        line = cat(line, cat(itoa(bv), " "));
+        cnt = cnt + 1;
+        if (cnt == 8) {
+            print(slice(line, 0, len(line) - 1));
+            line = "";
+            cnt = 0;
+        }
+        q9 = q9 + 1;
+    }
+    if (cnt > 0) {
+        while (cnt < 8) { line = cat(line, "0 "); cnt = cnt + 1; }
+        print(slice(line, 0, len(line) - 1));
+    }
+    return n;
+}
+
+// kernel-side fragment: the blob lives inside the kernel image. The
+// assembly defines ONLY the `_ramdisk` payload label; the `_rd_size`/
+// `_rd_base` binding slots are defined once in kernel.s (default 0 = no
+// ramdisk) and are patched BY SYMBOL by the ORE image layer (image.ore final
+// mode) from this fragment's blob size and the `_ramdisk` label — one
+// definition per symbol, never an assembler-time last-wins redefinition.
+fn emit_kernel_frag(b: &ByteBuf) {
+    print(".section __DATA,__data");
+    print("_ramdisk:");
+    emit_bytes(b);
+    print(".text");
+}
+
+// pack [nfiles:8][name_len:8][name][data_len:8][data] for the file spans
+// described by (names/fa/fb) and (all/fda/fdb), appended to b. Returns the
+// packed count, or negative on range/overflow failure (-3 range, -2
+// overflow) with b untouched. Atomic: all spans validated and the full run
+// pre-grown first; OOM dies loud inside growth (r1_fatal shape). Growth,
+// doubling from 4 with overflow guards, mirrors bytebuf_push; the emit
+// cursor writes packed lanes inline (every lane written exactly once before
+// b.len advances past it, so output is deterministic regardless of prior
+// word garbage).
+fn pack_files(b: &mut ByteBuf, names: str, fa: ptr, fb: ptr, all: str, fda: ptr, fdb: ptr, nfiles: int) -> int {
+    if (nfiles < 0) { return -3; }
+    var total = 8;
+    var i = 0;
+    while (i < nfiles) {
+        var nl = checked_read(fb, nfiles, i) - checked_read(fa, nfiles, i);
+        var dl = checked_read(fdb, nfiles, i) - checked_read(fda, nfiles, i);
+        if (nl < 0 || dl < 0) { return -3; }
+        if (nl > 9223372036854775807 - 16 - dl) { return -2; }
+        var per = 16 + nl + dl;
+        if (per > 9223372036854775807 - total) { return -2; }
+        total = total + per;
+        i = i + 1;
+    }
+    if (total > 9223372036854775807 - b.len) { return -2; }
+    while (b.cap - b.len < total) {
+        var newcap = b.cap * 2;
+        if (b.cap == 0) { newcap = 4; }
+        if (newcap <= b.cap) { return -2; }
+        if (newcap > 9223372036854775807) { return -2; }
+        var nwords = (newcap + 7) / 8;
+        var nb = new Arr(nwords);
+        var oldw = (b.len + 7) / 8;
+        vec_copy_words(nb, b.buf, oldw);
+        if (b.cap > 0) { free_raw(b.buf as int); }
+        b.buf = nb;
+        b.cap = newcap;
+    }
+    var n = b.len;
+    var v = nfiles;
+    var b8 = 0;
+    while (b8 < 8) {
+        var word = n >> 3;
+        var sh = (n & 7) << 3;
+        var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+        var cleared = w - (((w >> sh) & 255) << sh);
+        bytebuf_word_write(b.buf, b.cap, word, cleared + (((v >> (b8 * 8)) & 0xFF) << sh));
+        n = n + 1;
+        b8 = b8 + 1;
+    }
+    i = 0;
+    while (i < nfiles) {
+        var nl = checked_read(fb, nfiles, i) - checked_read(fa, nfiles, i);
+        b8 = 0;
+        while (b8 < 8) {
+            var word = n >> 3;
+            var sh = (n & 7) << 3;
+            var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+            var cleared = w - (((w >> sh) & 255) << sh);
+            bytebuf_word_write(b.buf, b.cap, word, cleared + (((nl >> (b8 * 8)) & 0xFF) << sh));
+            n = n + 1;
+            b8 = b8 + 1;
+        }
+        var j = 0;
+        while (j < nl) {
+            var word = n >> 3;
+            var sh = (n & 7) << 3;
+            var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+            var cleared = w - (((w >> sh) & 255) << sh);
+            bytebuf_word_write(b.buf, b.cap, word, cleared + ((code(names, checked_read(fa, nfiles, i) + j) & 0xFF) << sh));
+            n = n + 1;
+            j = j + 1;
+        }
+        var dl2 = checked_read(fdb, nfiles, i) - checked_read(fda, nfiles, i);
+        b8 = 0;
+        while (b8 < 8) {
+            var word = n >> 3;
+            var sh = (n & 7) << 3;
+            var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+            var cleared = w - (((w >> sh) & 255) << sh);
+            bytebuf_word_write(b.buf, b.cap, word, cleared + (((dl2 >> (b8 * 8)) & 0xFF) << sh));
+            n = n + 1;
+            b8 = b8 + 1;
+        }
+        var k3 = 0;
+        while (k3 < dl2) {
+            var word = n >> 3;
+            var sh = (n & 7) << 3;
+            var w = bytebuf_word_read_cap(b.buf, b.cap, word);
+            var cleared = w - (((w >> sh) & 255) << sh);
+            bytebuf_word_write(b.buf, b.cap, word, cleared + ((code(all, checked_read(fda, nfiles, i) + k3) & 0xFF) << sh));
+            n = n + 1;
+            k3 = k3 + 1;
+        }
+        i = i + 1;
+    }
+    b.len = n;
+    return total;
+}
+
+// Read exactly `size` bytes of a blob into out through the byte API.
+// Arbitrary byte values (including NUL) are ordinary bytes; a short file
+// fails loudly (never a silent partial archive).
+fn read_blob(path: str, size: int, out: &mut ByteBuf) -> int {
+    var ro = vfs_open(path, cap_root(2));
+    match (ro) {
+        Ok(h) => { return read_blob_h(h, size, out); }
+        Err(e) => { return 1; }
+    }
+    return 1;
+}
+fn read_blob_h(h: Handle, size: int, out: &mut ByteBuf) -> int {
+    var tmp = bytebuf_zeroed(size);
+    var tz = bytebuf_as_slice(&tmp);
+    var rr = vfs_read_exact(&h, tz, size);
+    var c = vfs_close(h);
+    match (rr) {
+        Ok(k) => {
+            var ap = bytebuf_append(out, tmp.buf, size);
+            if (ap != 0) { return 1; }
+            return 0;
+        }
+        Err(e) => { return 1; }
+    }
+    return 1;
+}
+
+fn main() -> int {
+    if (ore_argc() < 2) {
+        write_bytes("usage: ramdisk.ore <machine.conf>\n", 34);
+        write_bytes("       ramdisk.ore pack <file>...\n", 34);
+        write_bytes("       ramdisk.ore emit <blob.bin> <size>\n", 41);
+        return 1;
+    }
+    var mode = ore_arg(1);
+
+    // ---- kernel-side mode: pack an explicit file list ----
+    if (strcmp(mode, "pack") == 0) {
+        var nfiles = ore_argc() - 2;
+        if (nfiles < 1) { write_bytes("ramdisk: pack requires files\n", 29); return 1; }
+        var names = "";
+        var fa = vec_new_int();
+        var fb = vec_new_int();
+        var all = "";
+        var fda = vec_new_int();
+        var fdb = vec_new_int();
+        var i = 0;
+        while (i < nfiles) {
+            var p = ore_arg(i + 2);
+            if (vec_push_int(&mut fa, len(names)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+            names = cat(names, p);
+            if (vec_push_int(&mut fb, len(names)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+            var dc = vfs_read_text_or_die(p, cap_root(2), cat("ramdisk: cannot read '", cat(p, "'")));
+            if (vec_push_int(&mut fda, len(all)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+            all = cat(all, dc);
+            if (vec_push_int(&mut fdb, len(all)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+            i = i + 1;
+        }
+        var buf = bytebuf_new();
+        var n = pack_files(&mut buf, names, fa.buf, fb.buf, all, fda.buf, fdb.buf, nfiles);
+        if (n < 0) { write_bytes("ramdisk: pack failed\n", 21); return 1; }
+        vec_destroy_int(fa);
+        vec_destroy_int(fb);
+        vec_destroy_int(fda);
+        vec_destroy_int(fdb);
+        emit_kernel_frag(&buf);
+        var msg = cat("ramdisk: blob size ", cat(itoa(n), " bytes\n"));
+        write_bytes(msg, len(msg));
+        bytebuf_destroy(buf);
+        return 0;
+    }
+
+    // ---- kernel-side mode: emit the fragment for a pre-packed blob ----
+    // Used by negative fixtures whose bytes deliberately violate the archive
+    // format (a correct packer must not be able to produce them); the host
+    // passes the byte count read from the file (a generic file read).
+    if (strcmp(mode, "emit") == 0) {
+        if (ore_argc() < 4) { write_bytes("ramdisk: emit requires <blob.bin> <size>\n", 40); return 1; }
+        var size = parse_dec(ore_arg(3));
+        if (size < 1) { write_bytes("ramdisk: emit size malformed\n", 29); return 1; }
+        if (size > 1000000) { write_bytes("ramdisk: emit size out of range\n", 32); return 1; }
+        // Blob bytes are read through the BYTE path: the negative fixtures
+        // deliberately contain embedded NULs and invalid archive structure,
+        // so only the host-declared size is authoritative and no text
+        // validation may touch them.
+        var buf = bytebuf_new();
+        if (read_blob(ore_arg(2), size, &mut buf) != 0) {
+            write_bytes("ramdisk: cannot read blob\n", 27);
+            return 1;
+        }
+        emit_kernel_frag(&buf);
+        var msg = cat("ramdisk: blob size ", cat(itoa(size), " bytes\n"));
+        write_bytes(msg, len(msg));
+        bytebuf_destroy(buf);
+        return 0;
+    }
+
+    // ---- task-side mode (default): closure walk from the machine conf ----
+    var conf = vfs_read_text_or_die(ore_arg(1), cap_root(2), "ramdisk: cannot read conf");
+    var root = conf_get(conf, "ramdisk.root");
+    if (len(root) == 0) { write_bytes("ramdisk: ramdisk.root missing\n", 30); return 1; }
+    var argv_str = conf_get(conf, "task.argv");
+    if (len(argv_str) == 0) { write_bytes("ramdisk: task.argv missing\n", 27); return 1; }
+
+    // ---- BFS closure walk (FIFO, deterministic) ----
+    var names = "";                  // concatenated file-path strings
+    var fa = vec_new_int();
+    var fb = vec_new_int();
+    var all = "";                    // concatenated file contents (text)
+    var fda = vec_new_int();
+    var fdb = vec_new_int();
+    var queue = vec_new_int();
+    var qh = 0;
+
+    // seed with the root file
+    names = cat(names, root);
+    if (vec_push_int(&mut fa, 0) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+    if (vec_push_int(&mut fb, len(root)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+    var content = vfs_read_text_or_die(root, cap_root(2), "ramdisk: cannot read root");
+    all = cat(all, content);
+    if (vec_push_int(&mut fda, 0) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+    if (vec_push_int(&mut fdb, len(content)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+    if (vec_push_int(&mut queue, 0) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+
+    while (qh < queue.len) {
+        var idx = vec_word_read(queue.buf, queue.len, queue.stride, qh); qh = qh + 1;
+        var src = slice(all, vec_word_read(fda.buf, fda.len, fda.stride, idx), vec_word_read(fdb.buf, fdb.len, fdb.stride, idx));
+        var sn = len(src);
+        var p = 0;
+        while (p < sn) {
+            var le = p;
+            while (le < sn) {
+                if (code(src, le) == 10) { break; }
+                le = le + 1;
+            }
+            var t = trim_span(src, p, le);
+            if (starts_with(src, t.a, t.b, "#include \"") == 1) {
+                var qa = t.a + 10;
+                var qb = qa;
+                while (qb < t.b) {
+                    if (code(src, qb) == 34) { break; }
+                    qb = qb + 1;
+                }
+                if (qb < t.b) {
+                    var dep = cat("stdlib/", slice(src, qa, qb));
+                    if (find_file(dep, names, fa.buf, fb.buf, fa.len) < 0) {
+                        var ni = fa.len;
+                        if (vec_push_int(&mut fa, len(names)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+                        names = cat(names, dep);
+                        if (vec_push_int(&mut fb, len(names)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+                        var dc = vfs_read_text_or_die(dep, cap_root(2), cat("ramdisk: missing dependency '", cat(dep, "'")));
+                        if (vec_push_int(&mut fda, len(all)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+                        all = cat(all, dc);
+                        if (vec_push_int(&mut fdb, len(all)) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+                        if (vec_push_int(&mut queue, ni) != 0) { write_bytes("ramdisk: table push failed\n", 29); return 1; }
+                    }
+                }
+            }
+            p = le + 1;
+        }
+    }
+
+    // ---- pack the archive: [nfiles:8][name_len:8][name][data_len:8][data] ----
+    var buf = bytebuf_new();
+    var n = pack_files(&mut buf, names, fa.buf, fb.buf, all, fda.buf, fdb.buf, fa.len);
+    if (n < 0) { write_bytes("ramdisk: pack failed\n", 21); return 1; }
+    vec_destroy_int(fa);
+    vec_destroy_int(fb);
+    vec_destroy_int(fda);
+    vec_destroy_int(fdb);
+    vec_destroy_int(queue);
+
+    // ---- emit the task-side assembly fragment ----
+    print(".section __DATA,__data");
+    print("_sources:");
+    emit_bytes(&buf);
+    // task argv pointer table + strings
+    print("_task_argv:");
+    var avs = new Arr(16);
+    var avb = new Arr(16);
+    var avn = 0;
+    var seg_a = 0;
+    var m = 0;
+    var al = len(argv_str);
+    while (m <= al) {
+        var c = 44;
+        if (m < al) { c = code(argv_str, m); }
+        if (c == 44 || m == al) {
+            var seg = trim_span(argv_str, seg_a, m);
+            if (seg.b > seg.a) {
+                avs[avn] = seg.a;
+                avb[avn] = seg.b;
+                avn = avn + 1;
+            }
+            seg_a = m + 1;
+        }
+        m = m + 1;
+    }
+    var ai = 0;
+    while (ai < avn) {
+        print(cat("    .quad _argv", itoa(ai)));
+        ai = ai + 1;
+    }
+    ai = 0;
+    while (ai < avn) {
+        print(cat(cat(cat("_argv", itoa(ai)), ": .asciz \""), cat(slice(argv_str, avs[ai], avb[ai]), "\"")));
+        ai = ai + 1;
+    }
+    print(".text");
+
+    var msg = cat("ramdisk: blob size ", cat(itoa(n), " bytes\n"));
+    write_bytes(msg, len(msg));
+    bytebuf_destroy(buf);
+    return 0;
+}

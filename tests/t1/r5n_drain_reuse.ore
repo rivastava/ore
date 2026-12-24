@@ -1,0 +1,11 @@
+// r5n_drain_reuse.ore -- using a drained source rejects (drain
+// construction moves the collection; the source name is dead).
+#include "../../stdlib/iter.ore"
+
+fn main() -> int {
+    var vv = vec_new_int();
+    vec_push_int(&mut vv, 1);
+    var d = vec_drain(vv);
+    vec_push_int(&mut vv, 2);
+    return 0;
+}

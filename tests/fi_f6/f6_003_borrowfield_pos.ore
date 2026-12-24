@@ -1,0 +1,18 @@
+// F-003 regression: borrow-mediated struct field reads must observe the
+// pointee, not slot garbage. Direct read and &param read must agree.
+// (FI-REQ-044 address-of-local; stale positional nominal-id range in
+// b_deref_borrow_base returned the slot word as the object.)
+struct Buf { len: int, cap: int }
+fn read_len(b: &Buf) -> int {
+    return b.len;
+}
+fn read_cap(b: &Buf) -> int {
+    return b.cap;
+}
+fn main() -> int {
+    var v = Buf(73, 128);
+    print(v.len);
+    print(read_len(&v));
+    print(read_cap(&v));
+    return 0;
+}

@@ -22,7 +22,9 @@
 // value whose live range contains the call). Both must land in x19..x28
 // (locs <= -8) or a spill slot (locs >= 0). Everything else is
 // non-crossing and may use x9..x15 too.
+#include "../stdlib/array.ore"
 #include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
 #include "../stdlib/ir.ore"
 #include "../stdlib/regalloc.ore"
 
@@ -58,10 +60,10 @@ fn main() -> int {
     b0.insts = m1;
     // function: 1 param (%0 = limit), 10 vregs (vreg 6 deliberately
     // unused: exercises the no-interval (0,0) path), 0 frame slots
-    var vty = new Arr(10);
-    var velem = new Arr(10);
-    var slty = new Arr(4);
-    var locs0 = new Arr(10);
+    var vty = fresh_int_slice(10);
+    var velem = fresh_int_slice(10);
+    var slty = fresh_int_slice(4);
+    var locs0 = fresh_int_slice(10);
     var i = 0;
     while (i < 10) {
         vty[i] = 0;
@@ -70,7 +72,7 @@ fn main() -> int {
         i = i + 1;
     }
     slty[0] = 0;
-    var f = IFn("h", 0, 0, 1, 10, 0, locs0, 0, vty, velem, slty, b0, 2, null);
+    var f = IFn("h", 0, 0, 1, 10, 0, locs0, 0, vty, velem, slty, b0, 2, null, 0);
     var p = IProg(f, null, null);
     var rc = ra_allocate(f);
     print("ra rc=");

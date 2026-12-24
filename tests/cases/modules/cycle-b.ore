@@ -1,0 +1,6 @@
+module cycle_b;
+import "cycle-a.ore" as cycle_a;
+
+pub fn b() -> int {
+    return cycle_a::a();
+}

@@ -1,0 +1,93 @@
+// Y3 e1: ready queue — bounded 8, FIFO, duplicate-coalesced (counted),
+// stale-skipping, explicit exhaustion. Eight live tasks fill it exactly;
+// re-pushes coalesce; pops drain in order; empty pops 0.
+#include "../../../stdlib/exec.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var r1 = task_spawn<St>(sid, St(1));
+            var r2 = task_spawn<St>(sid, St(2));
+            var r3 = task_spawn<St>(sid, St(3));
+            var r4 = task_spawn<St>(sid, St(4));
+            var r5 = task_spawn<St>(sid, St(5));
+            var r6 = task_spawn<St>(sid, St(6));
+            var r7 = task_spawn<St>(sid, St(7));
+            var r8 = task_spawn<St>(sid, St(8));
+            match (r1) {
+                SyncOk(t1) => {
+                    match (r2) {
+                        SyncOk(t2) => {
+                            match (r3) {
+                                SyncOk(t3) => {
+                                    match (r4) {
+                                        SyncOk(t4) => {
+                                            match (r5) {
+                                                SyncOk(t5) => {
+                                                    match (r6) {
+                                                        SyncOk(t6) => {
+                                                            match (r7) {
+                                                                SyncOk(t7) => {
+                                                                    match (r8) {
+                                                                        SyncOk(t8) => {
+                                                                            print(showi(exec_ready_push(t1.id)));
+                                                                            print(showi(exec_ready_push(t2.id)));
+                                                                            print(showi(exec_ready_push(t3.id)));
+                                                                            print(showi(exec_ready_push(t4.id)));
+                                                                            print(showi(exec_ready_push(t5.id)));
+                                                                            print(showi(exec_ready_push(t6.id)));
+                                                                            print(showi(exec_ready_push(t7.id)));
+                                                                            print(showi(exec_ready_push(t8.id)));
+                                                                            print(showi(exec_ready_push(t3.id)));
+                                                                            print(showi(exec_ready_push(t5.id)));
+                                                                            print(exec_wake_dup());
+                                                                            print(exec_queue_len());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_ready_pop());
+                                                                            print(exec_queue_len());
+                                                                        }
+                                                                        SyncErr(e) => { print(900); return 1; }
+                                                                    }
+                                                                }
+                                                                SyncErr(e) => { print(901); return 1; }
+                                                            }
+                                                        }
+                                                        SyncErr(e) => { print(902); return 1; }
+                                                    }
+                                                }
+                                                SyncErr(e) => { print(903); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(904); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(905); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(906); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(907); return 1; }
+            }
+        }
+        SyncErr(e) => { print(908); return 1; }
+    }
+    return 0;
+}

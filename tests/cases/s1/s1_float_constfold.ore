@@ -1,0 +1,13 @@
+fn main() -> int {
+  print(1.5 + 2.5);
+  print(10.0 / 4.0);
+  print(3.0 * 0.5);
+  print(1.0 + 2.0 * 3.0);
+  print((1.0 + 2.0) * 3.0);
+  print(1.5 as f32 + 2.5 as f32);
+  print(int(2.99));
+  print(float(7) / 2.0);
+  var nan = 0.0 / 0.0;
+  if (nan != nan) { print(1); } else { print(0); }
+  return 0;
+}

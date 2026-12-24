@@ -1,10 +1,47 @@
-// filetest2.ore — isolate: print a marker BEFORE and AFTER the file read.
-extern fn ore_read_file(path: str) -> str;
+// filetest2.ore — VFS open/read/close with markers around each step:
+// open the program's own source, read a prefix through the slot table,
+// close explicitly, then reopen and positionally reread. Exercises the
+// borrowed-Handle flow on both hosted and freestanding environments.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
 
 fn main() -> int {
     print("start");
-    var src = ore_read_file("tests/filetest2.ore");
-    print(len(src));
+    var ro = vfs_open("tests/filetest2.ore", cap_root(2));
+    match (ro) {
+        Ok(h) => {
+            var buf = bytebuf_zeroed(64);
+            var rr = vfs_read(&h, bytebuf_as_slice(&buf), 16);
+            match (rr) {
+                Ok(n) => { print(n); print(bytebuf_get(&buf, 0)); }
+                Err(e) => { print(9002); }
+            }
+        }
+        Err(e) => { print(9001); }
+    }
+    var ro2 = vfs_open("tests/filetest2.ore", cap_root(2));
+    match (ro2) {
+        Ok(h2) => {
+            var buf2 = bytebuf_zeroed(64);
+            var rr2 = vfs_read_at(&h2, 0, bytebuf_as_slice(&buf2), 8);
+            match (rr2) {
+                Ok(n2) => { print(n2); }
+                Err(e2) => { print(9003); }
+            }
+        }
+        Err(e3) => { print(9004); }
+    }
+    var ro3 = vfs_open("tests/filetest2.ore", cap_root(2));
+    match (ro3) {
+        Ok(h3) => {
+            var c3 = vfs_close(h3);
+            match (c3) {
+                Ok(x3) => { print(x3); }
+                Err(e5) => { print(9006); }
+            }
+        }
+        Err(e4) => { print(9005); }
+    }
     print("end");
     return 0;
 }

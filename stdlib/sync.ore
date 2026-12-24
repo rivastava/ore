@@ -1,0 +1,523 @@
+// sync.ore — T3 X2 justified synchronization: RuntimeTaskId, Lock, Guard.
+//
+// Owner: ORE runtime/library (ordinary library semantics; no kernel mutex
+// policy). The kernel owns only mechanism (yield/preemption/execution
+// context); every synchronization decision here is made by this module.
+//
+// Lock state lives ONLY in the X1 atomic substrate: one Atomic<int> per
+// lock slot. Acquire is CAS (test-and-test-and-set); release is CAS with
+// Release success ordering. There is no second atomic implementation and no
+// ordinary-memory shadow of lock state.
+//
+// State encoding per slot (int):
+//   -1  slot never allocated (all slots start here; allocation stores 0)
+//    0  allocated and unlocked
+//   >0  owned by RuntimeTaskId with that id (ids start at 1)
+//   -2  destroyed (terminal; the slot is never reused)
+//
+// Identity doctrine (never-reuse):
+//   Task ids, lock slots and lock identities are monotonic and never
+//   reused. A stale Guard therefore can never alias a newer unrelated Lock:
+//   there is no newer occupant of the same identity. ABA is excluded by
+//   construction, not by a generation counter.
+//
+// Stable lock identity:
+//   A Lock value is a slot capability { slot, seal }; the Guard carries the
+//   slot, not an address. Moving a Lock value changes no address the Guard
+//   depends on, so move-while-guarded is safe and explicitly proven. Sharing
+//   a lock across execution contexts shares the SLOT (via lock_slot); each
+//   context rebuilds its own Lock value over it. Guards never cross that
+//   boundary implicitly: a Guard is stamped with its acquiring task.
+//
+// Presenter identity (no ambient race):
+//   Acquire/release take the acting task EXPLICITLY (me: RuntimeTaskId)
+//   instead of reading one shared "current" cell. A single shared cell
+//   cannot serve two CPUs at once; the presenter is validated live on every
+//   operation, and release additionally requires presenter == recorded
+//   owner. task_enter/task_current own cooperative suspension and
+//   observability, not operation authority. (See FINDINGS §identity.)
+//
+// Contention:
+//   No yield/park/suspend primitive exists in the current runtime (Lane A:
+//   kern.ore/arch.ore expose exit/kill/mbox-poll/timer only), and a
+//   mutex-only syscall would violate the no-kernelized-mutex rule, so the
+//   smallest truthful path is test-and-test-and-set CAS retry: poll with an
+//   acquire load, attempt CAS only on observed-free. No host sleeps, no
+//   random delays, no timeouts. Kernel timer preemption stays legal and
+//   invisible: preemption is not suspension (see task_enter).
+//
+// Suspension rule:
+//   task_enter is the cooperative suspension point: the outgoing identity
+//   suspends. Switching away while holding Guards is rejected (SuspendHeld)
+//   unless re-entering the same identity. There is no other voluntary
+//   suspension in X2; T4 await semantics are explicitly out of scope.
+//
+// Task death:
+//   Owned by the abort-container owner ore_reclaim_task (kern.ore): language
+//   destructors do not run at death, so a lock held at death stays
+//   observably owned (never silently force-unlocked, never silently
+//   reused). The owner id X2 records is what the X3 task registry will
+//   adjudicate. No silent recovery is claimed.
+//
+// Bounds (truthful static-allocation bounds, same doctrine as the vfs
+// 16-slot table and the kernel AUTH_MAX table; exhaustion is explicit):
+//   SYNC_MAX_TASKS = 8 runtime task identities, ever (never reused).
+//   SYNC_MAX_LOCKS = 8 lock slots, ever (never reused).
+//
+// Move-only mechanism:
+//   ORE has no `moveonly` annotation; move-only-ness is structural
+//   (front.ore is_copyable). SyncSeal carries one Atomic<int> (never
+//   operated on; its membership is what makes Lock/Guard move-only), so
+//   copying, forging-by-copy and double-use are compile-time errors while
+//   deliberate field-forgery still fails closed dynamically. No Drop impl:
+//   Drop takes &mut with an ignored int result, which would make release
+//   failures decorative; release is explicit (lock_release) plus defer.
+
+// ---- identity ----------------------------------------------------------------
+
+struct RuntimeTaskId {
+    id: int
+}
+
+// Structural move-only token. The atomic member is never loaded/stored;
+// its presence is the linearity mechanism (cf. Lock/Guard below).
+struct SyncSeal {
+    w: Atomic<int>
+}
+
+struct Lock {
+    slot: int,
+    seal: SyncSeal
+}
+
+struct Guard {
+    slot: int,
+    owner: int,
+    live: int,
+    seal: SyncSeal
+}
+
+enum SyncError {
+    Busy,
+    Alien,
+    Stale,
+    AlreadyReleased,
+    Deadlock,
+    BadIdentity,
+    Unavailable,
+    WrongLock,
+    SuspendHeld,
+    DestroyHeld
+}
+
+enum SyncResult<T, E> {
+    SyncOk(v: T),
+    SyncErr(e: E)
+}
+
+// Printable/reportable code for an error (tests assert exact codes).
+fn sync_err_code(e: SyncError) -> int {
+    match (e) {
+        Busy => { return 1; }
+        Alien => { return 2; }
+        Stale => { return 3; }
+        AlreadyReleased => { return 4; }
+        Deadlock => { return 5; }
+        BadIdentity => { return 6; }
+        Unavailable => { return 7; }
+        WrongLock => { return 8; }
+        SuspendHeld => { return 9; }
+        DestroyHeld => { return 10; }
+        _ => { return 99; }
+    }
+}
+
+// ---- task table (8 identities, indexed id-1; never reused) -------------------
+
+static SYNC_NEXT_TASK: int = 1;
+static SYNC_CURRENT: int = 0;
+
+static SYNC_TID0: int = 0;
+static SYNC_TID1: int = 0;
+static SYNC_TID2: int = 0;
+static SYNC_TID3: int = 0;
+static SYNC_TID4: int = 0;
+static SYNC_TID5: int = 0;
+static SYNC_TID6: int = 0;
+static SYNC_TID7: int = 0;
+
+static SYNC_HELD0: int = 0;
+static SYNC_HELD1: int = 0;
+static SYNC_HELD2: int = 0;
+static SYNC_HELD3: int = 0;
+static SYNC_HELD4: int = 0;
+static SYNC_HELD5: int = 0;
+static SYNC_HELD6: int = 0;
+static SYNC_HELD7: int = 0;
+
+static SYNC_WAIT0: int = 0;
+static SYNC_WAIT1: int = 0;
+static SYNC_WAIT2: int = 0;
+static SYNC_WAIT3: int = 0;
+static SYNC_WAIT4: int = 0;
+static SYNC_WAIT5: int = 0;
+static SYNC_WAIT6: int = 0;
+static SYNC_WAIT7: int = 0;
+
+fn sync_tid_at(i: int) -> int {
+    if (i == 0) { return SYNC_TID0; }
+    if (i == 1) { return SYNC_TID1; }
+    if (i == 2) { return SYNC_TID2; }
+    if (i == 3) { return SYNC_TID3; }
+    if (i == 4) { return SYNC_TID4; }
+    if (i == 5) { return SYNC_TID5; }
+    if (i == 6) { return SYNC_TID6; }
+    if (i == 7) { return SYNC_TID7; }
+    return -1;
+}
+
+fn sync_tid_set(i: int, v: int) {
+    if (i == 0) { SYNC_TID0 = v; return; }
+    if (i == 1) { SYNC_TID1 = v; return; }
+    if (i == 2) { SYNC_TID2 = v; return; }
+    if (i == 3) { SYNC_TID3 = v; return; }
+    if (i == 4) { SYNC_TID4 = v; return; }
+    if (i == 5) { SYNC_TID5 = v; return; }
+    if (i == 6) { SYNC_TID6 = v; return; }
+    if (i == 7) { SYNC_TID7 = v; return; }
+}
+
+fn sync_held_at(i: int) -> int {
+    if (i == 0) { return SYNC_HELD0; }
+    if (i == 1) { return SYNC_HELD1; }
+    if (i == 2) { return SYNC_HELD2; }
+    if (i == 3) { return SYNC_HELD3; }
+    if (i == 4) { return SYNC_HELD4; }
+    if (i == 5) { return SYNC_HELD5; }
+    if (i == 6) { return SYNC_HELD6; }
+    if (i == 7) { return SYNC_HELD7; }
+    return -1;
+}
+
+fn sync_held_set(i: int, v: int) {
+    if (i == 0) { SYNC_HELD0 = v; return; }
+    if (i == 1) { SYNC_HELD1 = v; return; }
+    if (i == 2) { SYNC_HELD2 = v; return; }
+    if (i == 3) { SYNC_HELD3 = v; return; }
+    if (i == 4) { SYNC_HELD4 = v; return; }
+    if (i == 5) { SYNC_HELD5 = v; return; }
+    if (i == 6) { SYNC_HELD6 = v; return; }
+    if (i == 7) { SYNC_HELD7 = v; return; }
+}
+
+fn sync_wait_at(i: int) -> int {
+    if (i == 0) { return SYNC_WAIT0; }
+    if (i == 1) { return SYNC_WAIT1; }
+    if (i == 2) { return SYNC_WAIT2; }
+    if (i == 3) { return SYNC_WAIT3; }
+    if (i == 4) { return SYNC_WAIT4; }
+    if (i == 5) { return SYNC_WAIT5; }
+    if (i == 6) { return SYNC_WAIT6; }
+    if (i == 7) { return SYNC_WAIT7; }
+    return -1;
+}
+
+fn sync_wait_set(i: int, v: int) {
+    if (i == 0) { SYNC_WAIT0 = v; return; }
+    if (i == 1) { SYNC_WAIT1 = v; return; }
+    if (i == 2) { SYNC_WAIT2 = v; return; }
+    if (i == 3) { SYNC_WAIT3 = v; return; }
+    if (i == 4) { SYNC_WAIT4 = v; return; }
+    if (i == 5) { SYNC_WAIT5 = v; return; }
+    if (i == 6) { SYNC_WAIT6 = v; return; }
+    if (i == 7) { SYNC_WAIT7 = v; return; }
+}
+
+// 1 iff t names a live allocated identity.
+fn sync_task_live(t: RuntimeTaskId) -> int {
+    if (t.id < 1) { return 0; }
+    if (t.id >= SYNC_NEXT_TASK) { return 0; }
+    if (sync_tid_at(t.id - 1) != t.id) { return 0; }
+    return 1;
+}
+
+fn task_alloc() -> SyncResult<RuntimeTaskId, SyncError> {
+    var id = SYNC_NEXT_TASK;
+    if (id > 8) { return SyncErr(Unavailable); }
+    sync_tid_set(id - 1, id);
+    SYNC_NEXT_TASK = id + 1;
+    return SyncOk(RuntimeTaskId(id));
+}
+
+fn task_current() -> RuntimeTaskId {
+    return RuntimeTaskId(SYNC_CURRENT);
+}
+
+// Cooperative suspension point. The outgoing identity suspends; suspending
+// (switching away) while it holds Guards is rejected. Re-entering the
+// identity already current is a no-op success, never a suspension.
+fn task_enter(t: RuntimeTaskId) -> SyncResult<int, SyncError> {
+    if (sync_task_live(t) == 0) { return SyncErr(BadIdentity); }
+    var out = SYNC_CURRENT;
+    if (out != t.id) {
+        if (out >= 1) {
+            if (sync_held_at(out - 1) != 0) { return SyncErr(SuspendHeld); }
+        }
+        SYNC_CURRENT = t.id;
+    }
+    return SyncOk(0);
+}
+
+// Read-only observers for tests and the X3 registry (never authority).
+fn sync_held(t: RuntimeTaskId) -> int {
+    if (sync_task_live(t) == 0) { return -1; }
+    return sync_held_at(t.id - 1);
+}
+
+// Last-contended slot+1 for t (0 = none).
+fn sync_waiting(t: RuntimeTaskId) -> int {
+    if (sync_task_live(t) == 0) { return -1; }
+    return sync_wait_at(t.id - 1);
+}
+
+// ---- lock state (8 slots; the ONLY lock storage, all X1 atomics) -------------
+
+static SYNC_CURSOR: Atomic<int> = 0;
+static SYNC_STATE0: Atomic<int> = -1;
+static SYNC_STATE1: Atomic<int> = -1;
+static SYNC_STATE2: Atomic<int> = -1;
+static SYNC_STATE3: Atomic<int> = -1;
+static SYNC_STATE4: Atomic<int> = -1;
+static SYNC_STATE5: Atomic<int> = -1;
+static SYNC_STATE6: Atomic<int> = -1;
+static SYNC_STATE7: Atomic<int> = -1;
+
+// -1: encoding error (bad slot). Otherwise the raw state word.
+fn sync_state_load_acq(s: int) -> int {
+    if (s == 0) { return atomic_load(SYNC_STATE0, Acquire); }
+    if (s == 1) { return atomic_load(SYNC_STATE1, Acquire); }
+    if (s == 2) { return atomic_load(SYNC_STATE2, Acquire); }
+    if (s == 3) { return atomic_load(SYNC_STATE3, Acquire); }
+    if (s == 4) { return atomic_load(SYNC_STATE4, Acquire); }
+    if (s == 5) { return atomic_load(SYNC_STATE5, Acquire); }
+    if (s == 6) { return atomic_load(SYNC_STATE6, Acquire); }
+    if (s == 7) { return atomic_load(SYNC_STATE7, Acquire); }
+    return -9;
+}
+
+// 1 won / 0 lost (bad slot loses loudly as 0 after the caller's own check).
+fn sync_state_cas_acq(s: int, exp: int, des: int) -> int {
+    if (s == 0) {
+        if (atomic_compare_exchange(SYNC_STATE0, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 1) {
+        if (atomic_compare_exchange(SYNC_STATE1, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 2) {
+        if (atomic_compare_exchange(SYNC_STATE2, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 3) {
+        if (atomic_compare_exchange(SYNC_STATE3, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 4) {
+        if (atomic_compare_exchange(SYNC_STATE4, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 5) {
+        if (atomic_compare_exchange(SYNC_STATE5, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 6) {
+        if (atomic_compare_exchange(SYNC_STATE6, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 7) {
+        if (atomic_compare_exchange(SYNC_STATE7, exp, des, Acquire, Relaxed)) { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+fn sync_state_cas_rel(s: int, exp: int, des: int) -> int {
+    if (s == 0) {
+        if (atomic_compare_exchange(SYNC_STATE0, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 1) {
+        if (atomic_compare_exchange(SYNC_STATE1, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 2) {
+        if (atomic_compare_exchange(SYNC_STATE2, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 3) {
+        if (atomic_compare_exchange(SYNC_STATE3, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 4) {
+        if (atomic_compare_exchange(SYNC_STATE4, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 5) {
+        if (atomic_compare_exchange(SYNC_STATE5, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 6) {
+        if (atomic_compare_exchange(SYNC_STATE6, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    if (s == 7) {
+        if (atomic_compare_exchange(SYNC_STATE7, exp, des, Release, Relaxed)) { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+fn sync_state_store_rel(s: int, v: int) {
+    if (s == 0) { atomic_store(SYNC_STATE0, v, Release); return; }
+    if (s == 1) { atomic_store(SYNC_STATE1, v, Release); return; }
+    if (s == 2) { atomic_store(SYNC_STATE2, v, Release); return; }
+    if (s == 3) { atomic_store(SYNC_STATE3, v, Release); return; }
+    if (s == 4) { atomic_store(SYNC_STATE4, v, Release); return; }
+    if (s == 5) { atomic_store(SYNC_STATE5, v, Release); return; }
+    if (s == 6) { atomic_store(SYNC_STATE6, v, Release); return; }
+    if (s == 7) { atomic_store(SYNC_STATE7, v, Release); return; }
+}
+
+// 1 iff s names an allocated slot.
+fn sync_slot_live(s: int) -> int {
+    if (s < 0) { return 0; }
+    if (s > 7) { return 0; }
+    var cur = atomic_load(SYNC_CURSOR, Relaxed);
+    if (s >= cur) { return 0; }
+    return 1;
+}
+
+fn lock_new() -> SyncResult<Lock, SyncError> {
+    var s = atomic_fetch_add(SYNC_CURSOR, 1, Relaxed);
+    if (s < 0) { return SyncErr(Unavailable); }
+    if (s > 7) { return SyncErr(Unavailable); }
+    // The fetch_add winner owns this slot exclusively: no other claimant
+    // can name it, so the initializing store needs no further protocol.
+    sync_state_store_rel(s, 0);
+    return SyncOk(Lock(s, SyncSeal(atomic_new(0))));
+}
+
+// Read-only observers (never authority).
+fn lock_slot(l: &Lock) -> int {
+    return l.slot;
+}
+
+fn guard_owner(g: &Guard) -> int {
+    return g.owner;
+}
+
+fn guard_slot(g: &Guard) -> int {
+    return g.slot;
+}
+
+fn guard_live(g: &Guard) -> int {
+    return g.live;
+}
+
+// Raw state word for s, or -9 for a bad slot (observer for tests).
+fn sync_lock_state(s: int) -> int {
+    if (s < 0) { return -9; }
+    if (s > 7) { return -9; }
+    return sync_state_load_acq(s);
+}
+
+// True when a == b as owner identities. Separate helper (not inlined) so
+// the PrincipalId-conflation ablation has one exact anchor: forcing this
+// to true must flip the alien-release negatives RED.
+fn sync_same_owner(a: int, b: int) -> int {
+    if (a == b) { return 1; }
+    return 0;
+}
+
+// Non-blocking acquire. Never spins: contention reports Busy, self
+// ownership reports Deadlock (the lock is non-reentrant).
+fn lock_try_acquire(l: &Lock, me: RuntimeTaskId) -> SyncResult<Guard, SyncError> {
+    var s = l.slot;
+    if (sync_slot_live(s) == 0) { return SyncErr(BadIdentity); }
+    if (sync_task_live(me) == 0) { return SyncErr(BadIdentity); }
+    var st = sync_state_load_acq(s);
+    if (st < 0) { return SyncErr(Stale); }
+    if (sync_same_owner(st, me.id) == 1) { return SyncErr(Deadlock); }
+    if (st != 0) {
+        sync_wait_set(me.id - 1, s + 1);
+        return SyncErr(Busy);
+    }
+    if (sync_state_cas_acq(s, 0, me.id) == 1) {
+        sync_held_set(me.id - 1, sync_held_at(me.id - 1) + 1);
+        sync_wait_set(me.id - 1, 0);
+        return SyncOk(Guard(s, me.id, 1, SyncSeal(atomic_new(0))));
+    }
+    sync_wait_set(me.id - 1, s + 1);
+    return SyncErr(Busy);
+}
+
+// Blocking acquire. Test-and-test-and-set: the inner loop polls with an
+// acquire load and the outer loop attempts CAS only on observed-free, so a
+// lost race retries without hammering the exclusive monitor. Self
+// ownership is adjudicated up front (Deadlock), never spun on: spinning on
+// oneself could never terminate. Callers must guarantee progress (the
+// holder releases); there is no timeout, and none is claimed as proof.
+fn lock_acquire(l: &Lock, me: RuntimeTaskId) -> SyncResult<Guard, SyncError> {
+    var s = l.slot;
+    if (sync_slot_live(s) == 0) { return SyncErr(BadIdentity); }
+    if (sync_task_live(me) == 0) { return SyncErr(BadIdentity); }
+    var st0 = sync_state_load_acq(s);
+    if (st0 < 0) { return SyncErr(Stale); }
+    if (sync_same_owner(st0, me.id) == 1) { return SyncErr(Deadlock); }
+    var done = 0;
+    while (done == 0) {
+        if (sync_state_cas_acq(s, 0, me.id) == 1) {
+            done = 1;
+        } else {
+            sync_wait_set(me.id - 1, s + 1);
+            while (sync_state_load_acq(s) != 0) { }
+        }
+    }
+    sync_held_set(me.id - 1, sync_held_at(me.id - 1) + 1);
+    sync_wait_set(me.id - 1, 0);
+    return SyncOk(Guard(s, me.id, 1, SyncSeal(atomic_new(0))));
+}
+
+// Release consumes the Guard (linearity is type-level: the caller cannot
+// name the Guard afterwards). The token funds exactly one attempt: it is
+// consumed even when the release is rejected, but a rejected attempt never
+// changes lock state (the lock stays observably owned). Check order is
+// load-bearing and tested: liveness, lock identity, presenter validity,
+// owner match, state match, then the authoritative CAS.
+fn lock_release(l: &Lock, g: Guard, me: RuntimeTaskId) -> SyncResult<int, SyncError> {
+    if (g.live != 1) { return SyncErr(AlreadyReleased); }
+    if (g.slot != l.slot) { return SyncErr(WrongLock); }
+    if (sync_task_live(me) == 0) { return SyncErr(BadIdentity); }
+    if (sync_same_owner(g.owner, me.id) == 0) { return SyncErr(Alien); }
+    var st = sync_state_load_acq(l.slot);
+    if (st != g.owner) { return SyncErr(Stale); }
+    if (sync_state_cas_rel(l.slot, g.owner, 0) == 1) {
+        sync_held_set(me.id - 1, sync_held_at(me.id - 1) - 1);
+        return SyncOk(0);
+    }
+    return SyncErr(Stale);
+}
+
+// Destroy consumes the Lock and retires the slot terminally (-2). The slot
+// is never reallocated, so no stale Guard can alias a future lock.
+// Destroying while owned (or twice) is rejected, never forced.
+fn lock_destroy(l: Lock) -> SyncResult<int, SyncError> {
+    var s = l.slot;
+    if (sync_slot_live(s) == 0) { return SyncErr(BadIdentity); }
+    var st = sync_state_load_acq(s);
+    if (st < 0) { return SyncErr(Stale); }
+    if (st != 0) { return SyncErr(DestroyHeld); }
+    sync_state_store_rel(s, -2);
+    return SyncOk(0);
+}

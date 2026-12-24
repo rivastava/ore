@@ -1,0 +1,70 @@
+// i1_write.ore — T2 I1 hosted write path: create + partial writes + seek
+// + exact read-back + mode enforcement. The adapter's 4 KiB transfer
+// quantum makes short writes observable, so completion is explicit.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var np = 0;
+    // 6000 bytes of 'x' (120): one owning byte buffer, no text semantics.
+    var chunk = bytebuf_zeroed(6000);
+    var q = 0;
+    while (q < 6000) {
+        var z = bytebuf_set(&mut chunk, q, 120);
+        q = q + 1;
+    }
+    var c = vfs_create("build/t2/i1_out.bin", cap_root(2));
+    match (c) {
+        Ok(h) => {
+            var w1 = vfs_write(&h, bytebuf_as_slice(&chunk), 6000);
+            match (w1) {
+                Ok(n1) => {
+                    if (n1 == 4096) { np = np + 1; } else { print("FAIL i1w_w1"); }
+                }
+                Err(e1) => { print("FAIL i1w_w1e"); }
+            }
+            var w2 = vfs_write_off(&h, bytebuf_as_slice(&chunk), 4096, 1904);
+            match (w2) {
+                Ok(n2) => {
+                    if (n2 == 1904) { np = np + 1; } else { print("FAIL i1w_w2"); }
+                }
+                Err(e2) => { print("FAIL i1w_w2e"); }
+            }
+            var s1 = vfs_seek(&h, 0, 0);
+            var c1 = vfs_close(h);
+            match (c1) {
+                Ok(x1) => { np = np + 1; }
+                Err(e3) => { print("FAIL i1w_close"); }
+            }
+        }
+        Err(e0) => { print("FAIL i1w_create"); }
+    }
+    var ro = vfs_open("build/t2/i1_out.bin", cap_root(2));
+    match (ro) {
+        Ok(h2) => {
+            var big = bytebuf_zeroed(8192);
+            var rr = vfs_read_exact(&h2, bytebuf_as_slice(&big), 6000);
+            match (rr) {
+                Ok(n) => {
+                    if (n == 6000 && bytebuf_get(&big, 0) == 120 && bytebuf_get(&big, 5999) == 120) { np = np + 1; } else { print("FAIL i1w_read"); }
+                }
+                Err(e4) => { print("FAIL i1w_reade"); }
+            }
+            var wr = vfs_write(&h2, bytebuf_as_slice(&big), 4);
+            match (wr) {
+                Ok(n5) => { print("FAIL i1w_mode"); }
+                Err(e5) => {
+                    match (e5) {
+                        Denied => { np = np + 1; }
+                        _ => { print("FAIL i1w_modee"); }
+                    }
+                }
+            }
+            var c2 = vfs_close(h2);
+        }
+        Err(e6) => { print("FAIL i1w_open"); }
+    }
+    print("I1-WRITE-OK");
+    print(np);
+    return 0;
+}

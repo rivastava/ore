@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "lint_rules.ore"
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+fn lint_diagnostic(msg: str) -> int {
+    var full=cat(msg,"\n");
+    write_bytes(full,len(full));
+    return 2;
+}
+fn lint_source(path: str, s: str) -> int {
+    var e=dev_validate(s);
+    if (e.reason != 0) {
+        return lint_diagnostic(cat(path,cat(":",cat(dev_number(e.line),cat(": TOOL ",dev_reason(e.reason))))));
+    }
+    var a=lint_hygiene(path,s); var b=lint_statements(path,s);
+    if (a<0 || b<0) { return lint_diagnostic(cat(path,":0: TOOL invalid scan")); }
+    if (a+b != 0) { return 1; }
+    return 0;
+}
+fn lint_file(path: str) -> int {
+    var read = vfs_read_text(path,cap_root(2));
+    match (read) {
+        Ok(s) => { return lint_source(path,s); }
+        Err(e) => { return lint_diagnostic(cat(path,":0: TOOL cannot read text")); }
+    }
+    return 2;
+}
+fn main() -> int {
+    var n=ore_argc(); var rc=0; var i=1;
+    if (n < 2) { return lint_diagnostic("usage: ore_lint.sh <file.ore>..."); }
+    while (i<n) {
+        var path=ore_arg(i);
+        if (len(path)==0) { return lint_diagnostic("ore_lint: empty path"); }
+        if (code(path,0)==45) { return lint_diagnostic("ore_lint: unknown option"); }
+        var r=lint_file(path);
+        if (r==2) { return 2; }
+        if (r==1) { rc=1; }
+        i=i+1;
+    }
+    return rc;
+}

@@ -1,0 +1,19 @@
+// f4_030_storage_pos — FI-REQ-030: a generic function stores a type-param
+// value in a generic struct local and retrieves it. The local is built
+// from a tparam constructor inside the specialization body, so its type
+// must substitute through the spec args (previously the lowering minted
+// a colliding id and the field load kept the tparam type: ret mismatch).
+// NOTE: no other Box<int> mention exists in this file; that absence is
+// the regression shape. Expected output: 41 then 7.
+struct Box<T> {
+    value: T,
+}
+fn store<T>(x: T) -> T {
+    var b = Box<T>(x);
+    return b.value;
+}
+fn main() -> int {
+    print(store<int>(41));
+    print(store<int>(7));
+    return 0;
+}

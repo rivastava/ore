@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+extern fn ore_fixture_transform(x:int)->int;
+fn main()->int {
+    if(ore_fixture_transform(40)!=42){return 1;}
+    print("T4-FFI-RESOLVED");
+    return 0;
+}

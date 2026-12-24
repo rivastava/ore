@@ -1,0 +1,12 @@
+// FI-REQ-022 negative: Arr unchecked OOB indexing in safe code must FAIL.
+// Frozen honest model: checked safe array OR explicitly unsafe low-level array.
+// Literal OOB on known extent (new Arr(3), index 5) must be rejected.
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    p[0] = 1;
+    p[1] = 2;
+    p[2] = 3;
+    let v = p[5];
+    print(v);
+    return 0;
+}

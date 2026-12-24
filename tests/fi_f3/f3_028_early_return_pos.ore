@@ -1,0 +1,33 @@
+// f3_028_early_return_pos: FI-REQ-028 — exactly-once cleanup on early
+// return. An owned value's Drop witness runs once whether the function
+// returns early or falls through.
+// Expected output: 7 1 100 8 1.
+trait Drop<T> {
+    fn drop(x: &mut T) -> int;
+}
+static DROPS: int = 0;
+struct Own {
+    c: Cap,
+}
+fn own_drop(x: &mut Own) -> int {
+    DROPS = DROPS + 1;
+    return 0;
+}
+impl Drop for Own {
+    drop: own_drop
+}
+fn early(n: int) -> int {
+    var o = Own(cap_create(1, 2, 3));
+    if (n == 0) { return 7; }
+    print(100);
+    return 8;
+}
+fn main() -> int {
+    var d0 = DROPS;
+    print(early(0));
+    print(DROPS - d0);
+    var d1 = DROPS;
+    print(early(1));
+    print(DROPS - d1);
+    return 0;
+}

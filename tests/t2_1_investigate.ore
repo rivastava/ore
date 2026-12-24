@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// The caller checks the printed verifier verdicts independently of exit status.
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+// Build a one-block fn with IBin(0,0,50,50) (vregs 50 out of range for
+// nvregs=1) closed by IRet(0).
+fn build_bad(nm: str) -> ptr<IFn> {
+    var n1 = INode(IRet(0), null);
+    var n0 = INode(IBin(0, 0, 50, 50), n1);
+    var b0 = IBlock(0, null, null);
+    b0.insts = n0;
+    var vty = fresh_int_slice(1);
+    var velem = fresh_int_slice(1);
+    var locs = fresh_int_slice(1);
+    vty[0] = 0; velem[0] = 0; locs[0] = -100;
+    var slty = fresh_int_slice(1);
+    slty[0] = 0;
+    var f = IFn(nm, 0, 0, 0, 1, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    return f;
+}
+fn main() -> int {
+    var f1 = build_bad("print_expr");
+    var p1 = IProg(f1, null, null, null, "");
+    var e1 = verify_prog(p1, null);
+    print("INVESTIGATE skip-print_expr malformed-ir errors=");
+    print(e1);
+    print("\n");
+    var f2 = build_bad("normal_fn");
+    var p2 = IProg(f2, null, null, null, "");
+    var e2 = verify_prog(p2, null);
+    print("INVESTIGATE normal-fn malformed-ir errors=");
+    print(e2);
+    print("\n");
+    // IPrint bare legal form must verify clean (control case)
+    var q1 = INode(IRet(-1), null);
+    var q0 = INode(IPrint(-1, 0), q1);
+    var qb = IBlock(0, null, null);
+    qb.insts = q0;
+    var qv = fresh_int_slice(1);
+    var qe = fresh_int_slice(1);
+    var ql = fresh_int_slice(1);
+    qv[0] = 0; qe[0] = 0; ql[0] = -100;
+    var qs = fresh_int_slice(1);
+    qs[0] = 0;
+    var qf = IFn("printok", 200, 0, 0, 1, 0, ql, 0, qv, qe, qs, qb, 1, null, 0);
+    var qp = IProg(qf, null, null, null, "");
+    var e3 = verify_prog(qp, null);
+    print("INVESTIGATE iprint-bare-legal errors=");
+    print(e3);
+    print("\n");
+    print("T2-INVESTIGATE DONE\n");
+    return 0;
+}

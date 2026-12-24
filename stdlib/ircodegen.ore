@@ -1,9 +1,9 @@
 // ircodegen.ore - IR -> stack-slot AArch64 codegen, written in ORE.
-// Include AFTER backend.ore (reuses Ctx, c_emit, c_emit_i, emit_mov_imm,
+// Include AFTER backend_ir.ore (reuses Ctx, c_emit, c_emit_i, emit_mov_imm,
 // emit_load_int, emit_int_op, emit_runtime) and ir.ore.
 //
-// Every vreg gets its own stack slot at [x29, #16 + 8*v]; frame slots live
-// after the vreg region at [x29, #16 + 8*(nvregs + s)]. Labels are derived
+// Every vreg gets its own stack slot at [sp, #16 + 8*v]; frame slots live
+// after the vreg region at [sp, #16 + 8*(nvregs + s)]. Labels are derived
 // deterministically from the function index and block id, so this backend's
 // output is a fixed point of itself.
 
@@ -12,9 +12,24 @@ fn k_label(fi: int, bi: int) -> str {
     return cat(cat("Lf", itoa(fi)), cat("_", itoa(bi)));
 }
 
-// slot address: vreg v -> 16+8*v; frame slot s -> 16+8*(nvregs+s)
-fn k_vreg_off(f: ptr<IFn>, v: int) -> int { return 16 + 8 * v; }
-fn k_slot_off(f: ptr<IFn>, s: int) -> int { return 16 + 8 * (f.nvregs + s); }
+// Frame layout (S1 invariant — callee-owned, §4):
+//   After prologue `stp x29,x30,[sp,#-16]!; mov x29,sp; sub sp,sp,frame`,
+//   x29 points to saved x29/x30, sp = x29 - frame. Frame = 16+8*(nvregs+nslots+1)
+//   (the +1 is the variadic spill word at [sp]); aligned to 16. Every vreg and
+//   slot lives strictly inside the callee's own frame, addressed from sp so no
+//   callee ever writes into memory whose validity depends on another function's
+//   size. The old scheme used [x29,#16+8*v] (positive, extending into the
+//   caller) and required a per-caller max-callee +256 budget — the invariant
+//   violation that corrupted lex_all's scan state on deep call chains.
+fn k_vreg_off(f: ptr<IFn>, v: int) -> int { return target_word_bytes() * (v + 1); }
+fn k_slot_off(f: ptr<IFn>, s: int) -> int { return target_word_bytes() * (f.nvregs + 1 + s); }
+
+// unsigned integer types (S1.1 widths; mirrors backend_reg is_unsigned_ty).
+// Defined here because ircodegen.ore is included before backend_reg.ore.
+fn k_is_unsigned(t: int) -> int {
+    if (t == 214 || t == 215 || t == 216 || t == 217 || t == 219 || t == 220) { return 1; }
+    return 0;
+}
 
 fn k_emit(c: Ctx, s: str) -> Ctx {
     return c_emit(c, s);
@@ -25,38 +40,59 @@ fn k_str(c: Ctx, s: str, d: int) -> Ctx {
     var c2 = c;
     var l = cat("Lstr", itoa(c2.strcount));
     c2.strcount = c2.strcount + 1;
-    var dd = cat(c2.strdata, l);
-    dd = cat(dd, ": .asciz \"");
-    dd = cat(dd, s);
-    dd = cat(dd, "\"\n");
-    c2.strdata = dd;
+    // String-literal data accumulates as list pieces and is joined once at
+    // end (no per-literal whole-section copy); mirrors backend_reg.ore.
+    c2 = c_sd_emit(c2, l);
+    c2 = c_sd_emit(c2, ": .asciz \"");
+    c2 = c_sd_emit(c2, s);
+    c2 = c_sd_emit(c2, "\"\n");
     c2 = c_emit(c2, "    adrp x9, ");
     c2 = c_emit(c2, l);
     c2 = c_emit(c2, "@PAGE\n    add x9, x9, ");
     c2 = c_emit(c2, l);
-    c2 = c_emit(c2, "@PAGEOFF\n    str x9, [x29, #");
-    c2 = c_emit_i(c2, 16 + 8 * d);
-    c2 = c_emit(c2, "]\n");
-    return c2;
+    c2 = c_emit(c2, "@PAGEOFF\n");
+    free_raw(l as int);
+    return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
 }
 
 fn k_load_slot(c: Ctx, reg: str, off: int) -> Ctx {
     var c2 = c;
-    c2 = c_emit(c2, "    ldr ");
+    // Scaled stack-offset bounds are owned by target_aarch64.ore
+    // (target_mem_ldr_max/_w). The self-hosted source can require tens of
+    // thousands of vreg/slot words, so every stack access must have one
+    // structural large-offset path. Materialize the address in x16 rather
+    // than emitting an assembler-invalid immediate. The _w limit is used
+    // as the common bound so this helper is valid for both 32-bit and
+    // 64-bit register names.
+    if (target_mem_ldr_ok_w(off) == 1) {
+        c2 = c_emit(c2, "    ldr ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    c2 = emit_mov_imm(c2, "x16", off);
+    c2 = c_emit(c2, "    add x16, sp, x16\n    ldr ");
     c2 = c_emit(c2, reg);
-    c2 = c_emit(c2, ", [x29, #");
-    c2 = c_emit_i(c2, off);
-    c2 = c_emit(c2, "]\n");
+    c2 = c_emit(c2, ", [x16]\n");
     return c2;
 }
 
 fn k_store_slot(c: Ctx, reg: str, off: int) -> Ctx {
     var c2 = c;
-    c2 = c_emit(c2, "    str ");
+    if (target_mem_ldr_ok_w(off) == 1) {
+        c2 = c_emit(c2, "    str ");
+        c2 = c_emit(c2, reg);
+        c2 = c_emit(c2, ", [sp, #");
+        c2 = c_emit_i(c2, off);
+        c2 = c_emit(c2, "]\n");
+        return c2;
+    }
+    c2 = emit_mov_imm(c2, "x16", off);
+    c2 = c_emit(c2, "    add x16, sp, x16\n    str ");
     c2 = c_emit(c2, reg);
-    c2 = c_emit(c2, ", [x29, #");
-    c2 = c_emit_i(c2, off);
-    c2 = c_emit(c2, "]\n");
+    c2 = c_emit(c2, ", [x16]\n");
     return c2;
 }
 
@@ -79,6 +115,20 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
         IRet(_) => { tag = 11; }
         IBr(_, _, _) => { tag = 12; }
         INop => { tag = 13; }
+        IAddr(_, _) => { tag = 14; }
+        IExt(_, _, _) => { tag = 15; }
+        ITrunc(_, _, _) => { tag = 16; }
+        FCvt(_, _, _) => { tag = 17; }
+        IStackAddr(_, _) => { tag = 22; }
+        FBin(_, _, _, _) => { tag = 18; }
+        FCmp(_, _, _, _) => { tag = 19; }
+        FConst(_, _, _) => { tag = 20; }
+        FNeg(_, _) => { tag = 21; }
+        ICallIndirect(_, _, _) => { tag = 23; }
+        MkClosure(_, _, _) => { tag = 24; }
+        ClosureCall(_, _, _, _) => { tag = 25; }
+        ICleanup => { tag = 26; }
+        _ => { tag = 99; }
     }
     if (tag == 0) {
         var d = 0; var v = 0;
@@ -93,7 +143,7 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
                 c2 = emit_mov_imm(c2, "x9", 0 - v);
                 c2 = c_emit(c2, "    neg x9, x9\n");
             }
-            return k_store_slot(c2, "x9", 16 + 8 * d);
+            return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
         }
         return emit_load_int(c2, d, v);
     }
@@ -109,12 +159,33 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
         } else {
             match (i) { ICmp(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
         }
-        return emit_int_op(c2, op, d, a, b);
+        // S1.1 unsigned ICmp: ordered compares (lt/gt/le/ge, ops 10/11/14/15)
+        // must use AArch64 unsigned conditions (lo/hi/ls/hs) when either
+        // operand type is unsigned; eq/ne (12/13) are sign-insensitive.
+        var usign = 0;
+        if (tag == 3 && (op == 10 || op == 11 || op == 14 || op == 15)) {
+            // FI-REQ-022 T1a: vty is Slice<int>; nested ifs (eager &&
+            // would evaluate a field of a null base).
+            if (slice_len(f.vty) > 0) {
+                if (a >= 0) {
+                    if (a < f.nvregs) {
+                        if (b >= 0) {
+                            if (b < f.nvregs) {
+                                if (k_is_unsigned(f.vty[a]) == 1 || k_is_unsigned(f.vty[b]) == 1) {
+                                    usign = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return emit_int_op(c2, op, d, a, b, usign);
     }
     if (tag == 4) {
         var op = 0; var d = 0; var s = 0;
         match (i) { IUn(o, dd, ss) => { op = o; d = dd; s = ss; } _ => {} }
-        c2 = k_load_slot(c2, "x9", 16 + 8 * s);
+        c2 = k_load_slot(c2, "x9", target_word_bytes() * (s + 1));
         if (op == 6) {
             c2 = c_emit(c2, "    neg x9, x9\n");
         } else if (op == 28) {
@@ -122,58 +193,430 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
         } else {
             c2 = c_emit(c2, "    eor x9, x9, #1\n");
         }
-        return k_store_slot(c2, "x9", 16 + 8 * d);
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
     }
     if (tag == 5) {
         var d = 0; var s = 0;
         match (i) { IMov(dd, ss) => { d = dd; s = ss; } _ => {} }
-        c2 = k_load_slot(c2, "x9", 16 + 8 * s);
-        return k_store_slot(c2, "x9", 16 + 8 * d);
+        c2 = k_load_slot(c2, "x9", target_word_bytes() * (s + 1));
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
     }
     if (tag == 6) {
         var d = 0; var base = 0; var idx = 0;
         match (i) { ILoad(dd, bb, ii) => { d = dd; base = bb; idx = ii; } _ => {} }
         if (base < 0) {
             c2 = k_load_slot(c2, "x9", k_slot_off(f, idx));
-            return k_store_slot(c2, "x9", 16 + 8 * d);
+            return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
         }
-        c2 = k_load_slot(c2, "x9", 16 + 8 * base);
-        c2 = k_load_slot(c2, "x10", 16 + 8 * idx);
+        c2 = k_load_slot(c2, "x9", target_word_bytes() * (base + 1));
+        c2 = k_load_slot(c2, "x10", target_word_bytes() * (idx + 1));
+        // Heap arrays are word-strided (lower.ore emits element indices; the
+        // reg backend multiplies by 8 identically). Loads stay full-width;
+        // narrow types are then canonicalized so the 64-bit slot always holds
+        // the sign/zero-extended value (a raw full-width load of a packed u8
+        // element or an aligned u8 field would carry neighbour bytes).
+        var lty = f.vty[d];
+        if (lty == 221) {
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    ldr s10, [x9, x10]\n");
+            return k_store_slot(c2, "s10", target_word_bytes() * (d + 1));
+        }
+        if (lty == 222) {
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    ldr d10, [x9, x10]\n");
+            return k_store_slot(c2, "d10", target_word_bytes() * (d + 1));
+        }
         c2 = c_emit(c2, "    lsl x10, x10, #3\n    ldr x9, [x9, x10]\n");
-        return k_store_slot(c2, "x9", 16 + 8 * d);
+        // canonicalize by destination type (210-219 S1.1 integer widths)
+        if (lty == 210) { c2 = c_emit(c2, "    sxtb x9, w9\n"); }
+        if (lty == 214) { c2 = c_emit(c2, "    and x9, x9, #255\n"); }
+        if (lty == 211) { c2 = c_emit(c2, "    sxth x9, w9\n"); }
+        if (lty == 215) { c2 = c_emit(c2, "    and x9, x9, #65535\n"); }
+        if (lty == 212) { c2 = c_emit(c2, "    sxtw x9, w9\n"); }
+        if (lty == 216) { c2 = c_emit(c2, "    mov w9, w9\n"); }
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
     }
     if (tag == 7) {
         var base = 0; var idx = 0; var v = 0;
         match (i) { IStore(bb, ii, vv) => { base = bb; idx = ii; v = vv; } _ => {} }
         if (base < 0) {
-            c2 = k_load_slot(c2, "x9", 16 + 8 * v);
+            c2 = k_load_slot(c2, "x9", 8 * (v + 1));
             return k_store_slot(c2, "x9", k_slot_off(f, idx));
         }
-        c2 = k_load_slot(c2, "x9", 16 + 8 * base);
-        c2 = k_load_slot(c2, "x10", 16 + 8 * idx);
-        c2 = k_load_slot(c2, "x11", 16 + 8 * v);
+        c2 = k_load_slot(c2, "x9", target_word_bytes() * (base + 1));
+        c2 = k_load_slot(c2, "x10", target_word_bytes() * (idx + 1));
+        // Width-exact stores: a packed struct may put a u8 field at byte 4
+        // next to a u32 at byte 8, so an 8-byte store would clobber the
+        // neighbour (the reg backend narrows folded stores identically).
+        // Array elements are word-strided; storing the canonical value's low
+        // bytes is exact for the element and harmless for its neighbours
+        // because loads canonicalize back from the low bits.
+        var sty = f.vty[v];
+        if (sty == 210 || sty == 214) {
+            c2 = k_load_slot(c2, "x11", 8 * (v + 1));
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    strb w11, [x9, x10]\n");
+            return c2;
+        }
+        if (sty == 211 || sty == 215) {
+            c2 = k_load_slot(c2, "x11", 8 * (v + 1));
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    strh w11, [x9, x10]\n");
+            return c2;
+        }
+        if (sty == 212 || sty == 216) {
+            c2 = k_load_slot(c2, "x11", 8 * (v + 1));
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    str w11, [x9, x10]\n");
+            return c2;
+        }
+        if (sty == 221) {
+            c2 = k_load_slot(c2, "s11", 8 * (v + 1));
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    str s11, [x9, x10]\n");
+            return c2;
+        }
+        if (sty == 222) {
+            c2 = k_load_slot(c2, "d11", 8 * (v + 1));
+            c2 = c_emit(c2, "    lsl x10, x10, #3\n    str d11, [x9, x10]\n");
+            return c2;
+        }
+        c2 = k_load_slot(c2, "x11", 8 * (v + 1));
         c2 = c_emit(c2, "    lsl x10, x10, #3\n    str x11, [x9, x10]\n");
         return c2;
     }
     if (tag == 8) {
         var d = 0; var n = 0;
         match (i) { IAlloc(dd, nn) => { d = dd; n = nn; } _ => {} }
-        c2 = k_load_slot(c2, "x0", 16 + 8 * n);
-        c2 = c_emit(c2, "    bl _malloc\n");
-        return k_store_slot(c2, "x0", 16 + 8 * d);
+        c2 = k_load_slot(c2, "x0", 8 * (n + 1));
+        c2 = c_emit(c2, "    bl _malloc_or_die\n");
+        return k_store_slot(c2, "x0", target_word_bytes() * (d + 1));
+    }
+    if (tag == 14) {
+        // address of a named static slot. The adrp@PAGE/add@PAGEOFF
+        // pair resolves on both the host linker and the ORE assembler (the
+        // production encoder already relies on it for the argc/argv data
+        // slots); a plain `adr` to a __DATA symbol is a Mach-O fixup the
+        // host assembler refuses.
+        var d = 0; var nm = "";
+        match (i) { IAddr(dd, nn) => { d = dd; nm = nn; } _ => {} }
+        c2 = c_emit(c2, "    adrp x9, _");
+        c2 = c_emit(c2, nm);
+        c2 = c_emit(c2, "@PAGE\n    add x9, x9, _");
+        c2 = c_emit(c2, nm);
+        c2 = c_emit(c2, "@PAGEOFF\n");
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
+    }
+    // ---- S1.1/S1.5 numeric family (Inst tags 15-21) ----
+    // Every vreg slot holds a canonical 64-bit value: integers are
+    // sign/zero-extended per type, floats carry the IEEE bit pattern (f32 in
+    // the low 32 bits). d16/s16/d17/s17 are scratch — there is never a call
+    // between the load and the store, so callee-save rules do not apply.
+    if (tag == 15 || tag == 16) {
+        var d = 0; var t = 0; var s = 0;
+        if (tag == 15) {
+            match (i) { IExt(dd, tt, ss) => { d = dd; t = tt; s = ss; } _ => {} }
+        } else {
+            match (i) { ITrunc(dd, tt, ss) => { d = dd; t = tt; s = ss; } _ => {} }
+        }
+        c2 = k_load_slot(c2, "x9", target_word_bytes() * (s + 1));
+        // IExt extends per the SOURCE type's signedness (a u8 255 must widen
+        // to 255, not -1; the reg backend keys on f.vty[src] identically).
+        // ITrunc re-derives per its DST type. 8/16-bit unsigned use AND
+        // masks (uxtb/uxth on x9 would need an extra mov); 32-bit w-forms
+        // zero the upper half by hardware.
+        if (tag == 15) {
+            var st = 0;
+            if (s >= 0 && s < f.nvregs) { st = f.vty[s]; }
+            if (st == 210) { c2 = k_emit(c2, "    sxtb x9, w9\n"); }
+            else if (st == 211) { c2 = k_emit(c2, "    sxth x9, w9\n"); }
+            else if (st == 212) { c2 = k_emit(c2, "    sxtw x9, w9\n"); }
+            else if (st == 214) { c2 = k_emit(c2, "    and x9, x9, #255\n"); }
+            else if (st == 215) { c2 = k_emit(c2, "    and x9, x9, #65535\n"); }
+            else if (st == 216) { c2 = k_emit(c2, "    mov w9, w9\n"); }
+        } else {
+            if (t == 210) { c2 = k_emit(c2, "    sxtb x9, w9\n"); }
+            else if (t == 211) { c2 = k_emit(c2, "    sxth x9, w9\n"); }
+            else if (t == 212) { c2 = k_emit(c2, "    sxtw x9, w9\n"); }
+            else if (t == 214) { c2 = k_emit(c2, "    and x9, x9, #255\n"); }
+            else if (t == 215) { c2 = k_emit(c2, "    and x9, x9, #65535\n"); }
+            else if (t == 216) { c2 = k_emit(c2, "    mov w9, w9\n"); }
+        }
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
+    }
+    if (tag == 22) {
+        var d = 0; var sl = 0;
+        match (i) { IStackAddr(dd, ss) => { d = dd; sl = ss; } _ => {} }
+        var off = k_slot_off(f, sl);
+        if (target_mem_addsub_ok(off) == 1) {
+            c2 = c_emit(c2, "    add x9, sp, #");
+            c2 = c_emit_i(c2, off);
+            c2 = c_emit(c2, "\n");
+        } else {
+            c2 = c_emit(c2, "    movz x16, #");
+            c2 = c_emit_i(c2, off & 65535);
+            c2 = c_emit(c2, "\n");
+            if (((off >> 16) & 65535) != 0) {
+                c2 = c_emit(c2, "    movk x16, #");
+                c2 = c_emit_i(c2, (off >> 16) & 65535);
+                c2 = c_emit(c2, ", lsl #16\n");
+            }
+            if (((off >> 32) & 65535) != 0) {
+                c2 = c_emit(c2, "    movk x16, #");
+                c2 = c_emit_i(c2, (off >> 32) & 65535);
+                c2 = c_emit(c2, ", lsl #32\n");
+            }
+            c2 = c_emit(c2, "    add x9, sp, x16\n");
+        }
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
+    }
+    if (tag == 23) {
+        // Indirect calls use the ordinary AAPCS64 argument files: integer and
+        // pointer arguments advance x0..x7, floating arguments advance
+        // s0/d0..s7/d7 independently. The callee is loaded last so x16 is
+        // free to hold the branch target after all argument loads.
+        var d = 0; var callee = 0; var args = null;
+        match (i) { ICallIndirect(dd, cc, aa) => { d = dd; callee = cc; args = aa; } _ => {} }
+        var gp = 0;
+        var fp = 0;
+        var p = args;
+        while (p != null) {
+            var aty = 0;
+            if (p.v >= 0 && p.v < f.nvregs) { aty = f.vty[p.v]; }
+            if (aty == 221) {
+                c2 = k_load_slot(c2, cat("s", itoa(fp)), 8 * (p.v + 1));
+                fp = fp + 1;
+            } else if (aty == 222) {
+                c2 = k_load_slot(c2, cat("d", itoa(fp)), 8 * (p.v + 1));
+                fp = fp + 1;
+            } else {
+                c2 = k_load_slot(c2, cat("x", itoa(gp)), 8 * (p.v + 1));
+                gp = gp + 1;
+            }
+            p = p.next;
+        }
+        c2 = k_load_slot(c2, "x16", 8 * (callee + 1));
+        c2 = c_emit(c2, "    blr x16\n");
+        if (d >= 0) {
+            var dty = 0;
+            if (d < f.nvregs) { dty = f.vty[d]; }
+            if (dty == 221) { c2 = k_store_slot(c2, "s0", target_word_bytes() * (d + 1)); }
+            else if (dty == 222) { c2 = k_store_slot(c2, "d0", target_word_bytes() * (d + 1)); }
+            else { c2 = k_store_slot(c2, "x0", target_word_bytes() * (d + 1)); }
+        }
+        return c2;
+    }
+    if (tag == 24) {
+        // A closure object is two words: code address at offset 0 and the
+        // captured environment pointer at offset 8. The environment itself
+        // is allocated/lowered by lower.ore; this instruction only constructs
+        // the callable pair and stores its pointer in the destination vreg.
+        var d = 0; var fn_nm = ""; var env = 0;
+        match (i) { MkClosure(dd, nn, ee) => { d = dd; fn_nm = nn; env = ee; } _ => {} }
+        c2 = emit_mov_imm(c2, "x0", 16);
+        c2 = c_emit(c2, "    bl _malloc_or_die\n    adrp x16, _");
+        c2 = c_emit(c2, fn_nm);
+        c2 = c_emit(c2, "@PAGE\n    add x16, x16, _");
+        c2 = c_emit(c2, fn_nm);
+        c2 = c_emit(c2, "@PAGEOFF\n    str x16, [x0]\n");
+        c2 = k_load_slot(c2, "x16", 8 * (env + 1));
+        c2 = c_emit(c2, "    str x16, [x0, #8]\n");
+        return k_store_slot(c2, "x0", target_word_bytes() * (d + 1));
+    }
+    if (tag == 25) {
+        // Closure calls prepend the environment as the hidden x0 argument;
+        // source arguments then use the normal independent GP/FP register
+        // sequences. Keep the closure object in x17 while arguments are
+        // loaded: k_load_slot structurally uses x16 for large-offset address
+        // materialization, so the code target must not be live in x16 until
+        // every potentially-large source slot access has finished.
+        var d = 0; var clos = 0; var args = null;
+        match (i) { ClosureCall(dd, cc, aa, _) => { d = dd; clos = cc; args = aa; } _ => {} }
+        c2 = k_load_slot(c2, "x17", 8 * (clos + 1));
+        c2 = c_emit(c2, "    ldr x0, [x17, #8]\n");
+        var gp = 1;
+        var fp = 0;
+        var p = args;
+        while (p != null) {
+            var aty = 0;
+            if (p.v >= 0 && p.v < f.nvregs) { aty = f.vty[p.v]; }
+            if (aty == 221) {
+                c2 = k_load_slot(c2, cat("s", itoa(fp)), 8 * (p.v + 1));
+                fp = fp + 1;
+            } else if (aty == 222) {
+                c2 = k_load_slot(c2, cat("d", itoa(fp)), 8 * (p.v + 1));
+                fp = fp + 1;
+            } else {
+                c2 = k_load_slot(c2, cat("x", itoa(gp)), 8 * (p.v + 1));
+                gp = gp + 1;
+            }
+            p = p.next;
+        }
+        c2 = c_emit(c2, "    ldr x16, [x17]\n    blr x16\n");
+        if (d >= 0) {
+            var dty = 0;
+            if (d < f.nvregs) { dty = f.vty[d]; }
+            if (dty == 221) { c2 = k_store_slot(c2, "s0", target_word_bytes() * (d + 1)); }
+            else if (dty == 222) { c2 = k_store_slot(c2, "d0", target_word_bytes() * (d + 1)); }
+            else { c2 = k_store_slot(c2, "x0", target_word_bytes() * (d + 1)); }
+        }
+        return c2;
+    }
+    if (tag == 26) {
+        // ICleanup is an explicit lowering marker. The following defer body
+        // carries the observable cleanup work; no machine instruction is
+        // required for the marker itself.
+        return c2;
+    }
+    if (tag == 17) {
+        // FCvt: int<->float and float<->float (mirrors backend_reg tag 17)
+        var d = 0; var t = 0; var s = 0;
+        match (i) { FCvt(dd, tt, ss) => { d = dd; t = tt; s = ss; } _ => {} }
+        var st = 0;
+        if (s >= 0 && s < f.nvregs) { st = f.vty[s]; }
+        var dstfp = 0;
+        if (t == 221 || t == 222) { dstfp = 1; }
+        var srcfp = 0;
+        if (st == 221 || st == 222) { srcfp = 1; }
+        if (dstfp == 1 && srcfp == 0) {
+            // int -> float
+            c2 = k_load_slot(c2, "x9", target_word_bytes() * (s + 1));
+            if (k_is_unsigned(st) == 1) { c2 = k_emit(c2, "    ucvtf "); }
+            else { c2 = k_emit(c2, "    scvtf "); }
+            if (t == 221) {
+                c2 = k_emit(c2, "s16, x9\n");
+                return k_store_slot(c2, "s16", target_word_bytes() * (d + 1));
+            }
+            c2 = k_emit(c2, "d16, x9\n");
+            return k_store_slot(c2, "d16", target_word_bytes() * (d + 1));
+        }
+        if (dstfp == 0 && srcfp == 1) {
+            // float -> int
+            if (st == 221) { c2 = k_load_slot(c2, "s16", target_word_bytes() * (s + 1)); }
+            else { c2 = k_load_slot(c2, "d16", target_word_bytes() * (s + 1)); }
+            if (k_is_unsigned(t) == 1) { c2 = k_emit(c2, "    fcvtzu "); }
+            else { c2 = k_emit(c2, "    fcvtzs "); }
+            if (t == 216 || t == 212) { c2 = k_emit(c2, "w9, d16\n"); }
+            else { c2 = k_emit(c2, "x9, d16\n"); }
+            if (t == 212) { c2 = k_emit(c2, "    sxtw x9, w9\n"); }
+            return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
+        }
+        if (dstfp == 1 && srcfp == 1) {
+            // float -> float (f32<->f64)
+            if (st == 221) { c2 = k_load_slot(c2, "s16", target_word_bytes() * (s + 1)); }
+            else { c2 = k_load_slot(c2, "d16", target_word_bytes() * (s + 1)); }
+            if (t == 221) {
+                c2 = k_emit(c2, "    fcvt s16, d16\n");
+                return k_store_slot(c2, "s16", target_word_bytes() * (d + 1));
+            }
+            c2 = k_emit(c2, "    fcvt d16, s16\n");
+            return k_store_slot(c2, "d16", target_word_bytes() * (d + 1));
+        }
+        // int -> int via FCvt is rejected by the verifier; copy defensively.
+        c2 = k_load_slot(c2, "x9", target_word_bytes() * (s + 1));
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
+    }
+    if (tag == 18 || tag == 19) {
+        // FBin (fadd/fsub/fmul/fdiv), FCmp (fcmp + cset). NaN behavior
+        // matches the reg backend by construction (same conditions).
+        var op = 0; var d = 0; var a = 0; var b = 0;
+        if (tag == 18) {
+            match (i) { FBin(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        } else {
+            match (i) { FCmp(o, dd, aa, bb) => { op = o; d = dd; a = aa; b = bb; } _ => {} }
+        }
+        var is32 = 0;
+        if (a >= 0 && a < f.nvregs) {
+            if (f.vty[a] == 221) { is32 = 1; }
+        }
+        var r1 = "d16";
+        var r2 = "d17";
+        if (is32 == 1) { r1 = "s16"; r2 = "s17"; }
+        c2 = k_load_slot(c2, r1, 8 * (a + 1));
+        c2 = k_load_slot(c2, r2, 8 * (b + 1));
+        if (tag == 18) {
+            var m = "fadd";
+            if (op == 1) { m = "fsub"; }
+            if (op == 2) { m = "fmul"; }
+            if (op == 3) { m = "fdiv"; }
+            c2 = k_emit(c2, "    "); c2 = k_emit(c2, m); c2 = k_emit(c2, " ");
+            c2 = k_emit(c2, r1); c2 = k_emit(c2, ", "); c2 = k_emit(c2, r1);
+            c2 = k_emit(c2, ", "); c2 = k_emit(c2, r2); c2 = k_emit(c2, "\n");
+            return k_store_slot(c2, r1, target_word_bytes() * (d + 1));
+        }
+        c2 = k_emit(c2, "    fcmp "); c2 = k_emit(c2, r1);
+        c2 = k_emit(c2, ", "); c2 = k_emit(c2, r2); c2 = k_emit(c2, "\n");
+        var cond = "eq";
+        if (op == 13) { cond = "ne"; }
+        if (op == 10) { cond = "lt"; }
+        if (op == 11) { cond = "gt"; }
+        if (op == 14) { cond = "le"; }
+        if (op == 15) { cond = "ge"; }
+        c2 = k_emit(c2, "    cset x9, "); c2 = k_emit(c2, cond); c2 = k_emit(c2, "\n");
+        return k_store_slot(c2, "x9", target_word_bytes() * (d + 1));
+    }
+    if (tag == 20) {
+        // FConst: materialize the IEEE bit pattern verbatim. Logical chunk
+        // extraction (>>/&) is sign-safe for negative-as-signed patterns,
+        // mirroring backend_reg reg_fconst_mat.
+        var d = 0; var t = 0; var v = 0;
+        match (i) { FConst(dd, tt, vv) => { d = dd; t = tt; v = vv; } _ => {} }
+        if (t == 221) {
+            var c0 = v & 65535;
+            var c1 = (v >> 16) & 65535;
+            c2 = k_emit(c2, "    movz w16, #"); c2 = c_emit_i(c2, c0); c2 = k_emit(c2, "\n");
+            if (c1 != 0) {
+                c2 = k_emit(c2, "    movk w16, #"); c2 = c_emit_i(c2, c1); c2 = k_emit(c2, ", lsl #16\n");
+            }
+            c2 = k_emit(c2, "    fmov s16, w16\n");
+            return k_store_slot(c2, "s16", target_word_bytes() * (d + 1));
+        }
+        var c0 = v & 65535;
+        var c1 = (v >> 16) & 65535;
+        var c2v = (v >> 32) & 65535;
+        var c3 = (v >> 48) & 65535;
+        c2 = k_emit(c2, "    movz x16, #"); c2 = c_emit_i(c2, c0); c2 = k_emit(c2, "\n");
+        if (c1 != 0) {
+            c2 = k_emit(c2, "    movk x16, #"); c2 = c_emit_i(c2, c1); c2 = k_emit(c2, ", lsl #16\n");
+        }
+        if (c2v != 0) {
+            c2 = k_emit(c2, "    movk x16, #"); c2 = c_emit_i(c2, c2v); c2 = k_emit(c2, ", lsl #32\n");
+        }
+        if (c3 != 0) {
+            c2 = k_emit(c2, "    movk x16, #"); c2 = c_emit_i(c2, c3); c2 = k_emit(c2, ", lsl #48\n");
+        }
+        c2 = k_emit(c2, "    fmov d16, x16\n");
+        return k_store_slot(c2, "d16", target_word_bytes() * (d + 1));
+    }
+    if (tag == 21) {
+        var d = 0; var s = 0;
+        match (i) { FNeg(dd, ss) => { d = dd; s = ss; } _ => {} }
+        var is32 = 0;
+        if (s >= 0 && s < f.nvregs) {
+            if (f.vty[s] == 221) { is32 = 1; }
+        }
+        if (is32 == 1) {
+            c2 = k_load_slot(c2, "s16", target_word_bytes() * (s + 1));
+            c2 = k_emit(c2, "    fneg s16, s16\n");
+            c2 = k_store_slot(c2, "s16", target_word_bytes() * (d + 1));
+            return c2;
+        }
+        c2 = k_load_slot(c2, "d16", target_word_bytes() * (s + 1));
+        c2 = k_emit(c2, "    fneg d16, d16\n");
+        c2 = k_store_slot(c2, "d16", target_word_bytes() * (d + 1));
+        return c2;
     }
     if (tag == 9) {
         match (i) {
             ICall(d, name, args) => {
-                // move args into x0..x7
+                // move args into x0..x7 (float args into s0..s7/d0..d7 per
+                // the AAPCS; the slots hold the bit pattern)
                 var p = args;
                 var k = 0;
                 while (p != null) {
-                    c2 = c_emit(c2, "    ldr x");
-                    c2 = c_emit_i(c2, k);
-                    c2 = c_emit(c2, ", [x29, #");
-                    c2 = c_emit_i(c2, 16 + 8 * p.v);
-                    c2 = c_emit(c2, "]\n");
+                    var aty = 0;
+                    if (p.v >= 0 && p.v < f.nvregs) { aty = f.vty[p.v]; }
+                    if (aty == 221) {
+                        c2 = k_load_slot(c2, cat("s", itoa(k)), 8 * (p.v + 1));
+                    } else if (aty == 222) {
+                        c2 = k_load_slot(c2, cat("d", itoa(k)), 8 * (p.v + 1));
+                    } else {
+                        c2 = k_load_slot(c2, cat("x", itoa(k)), 8 * (p.v + 1));
+                    }
                     p = p.next;
                     k = k + 1;
                 }
@@ -195,7 +638,16 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
                     c2 = c_emit(c2, "\n");
                 }
                 if (d >= 0) {
-                    c2 = k_store_slot(c2, "x0", 16 + 8 * d);
+                    var dty = 0;
+                    if (d < f.nvregs) { dty = f.vty[d]; }
+                    // a float-returning call leaves its value in d0/s0
+                    if (dty == 221) {
+                        c2 = k_store_slot(c2, "s0", target_word_bytes() * (d + 1));
+                    } else if (dty == 222) {
+                        c2 = k_store_slot(c2, "d0", target_word_bytes() * (d + 1));
+                    } else {
+                        c2 = k_store_slot(c2, "x0", target_word_bytes() * (d + 1));
+                    }
                 }
             }
             _ => {}
@@ -215,7 +667,20 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
             c2 = c_emit(c2, "    str x1, [sp]\n    adrp x0, Lfmt_s@PAGE\n    add x0, x0, Lfmt_s@PAGEOFF\n    bl _printf\n");
             return c2;
         }
-        c2 = k_load_slot(c2, "x0", 16 + 8 * v);
+        // S1.5 float print: Lfmt_f via a variadic printf. The double is
+        // passed in x1 as its bit pattern (f32 is widened to f64 first).
+        if (t == 221) {
+            c2 = k_load_slot(c2, "s0", 8 * (v + 1));
+            c2 = k_emit(c2, "    fcvt d0, s0\n");
+            c2 = k_emit(c2, "    fmov x1, d0\n    str x1, [sp]\n    adrp x0, Lfmt_f@PAGE\n    add x0, x0, Lfmt_f@PAGEOFF\n    bl _printf\n");
+            return c2;
+        }
+        if (t == 222) {
+            c2 = k_load_slot(c2, "d0", 8 * (v + 1));
+            c2 = k_emit(c2, "    fmov x1, d0\n    str x1, [sp]\n    adrp x0, Lfmt_f@PAGE\n    add x0, x0, Lfmt_f@PAGEOFF\n    bl _printf\n");
+            return c2;
+        }
+        c2 = k_load_slot(c2, "x0", 8 * (v + 1));
         // FZ-FRONT-010: print(bool) must emit "true"/"false" (the Lstr_true/
         // Lstr_false strings already exist in the const section but were never
         // referenced). t==2 is bool; select the string by the value.
@@ -255,7 +720,17 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
         if (v < 0) {
             c2 = c_emit(c2, "    mov x0, xzr\n");
         } else {
-            c2 = k_load_slot(c2, "x0", 16 + 8 * v);
+            // float return values leave main in d0 (AAPCS; f32 widened)
+            var rty = 0;
+            if (v < f.nvregs) { rty = f.vty[v]; }
+            if (rty == 221) {
+                c2 = k_load_slot(c2, "s0", 8 * (v + 1));
+                c2 = k_emit(c2, "    fcvt d0, s0\n");
+            } else if (rty == 222) {
+                c2 = k_load_slot(c2, "d0", 8 * (v + 1));
+            } else {
+                c2 = k_load_slot(c2, "x0", 8 * (v + 1));
+            }
         }
         c2 = c_emit(c2, "    b Lr");
         c2 = c_emit_i(c2, fi);
@@ -270,7 +745,7 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
                     c2 = c_emit(c2, k_label(fi, tgt.id));
                     c2 = c_emit(c2, "\n");
                 } else {
-                    c2 = k_load_slot(c2, "x9", 16 + 8 * cond);
+                    c2 = k_load_slot(c2, "x9", 8 * (cond + 1));
                     c2 = c_emit(c2, "    cbnz x9, ");
                     c2 = c_emit(c2, k_label(fi, tgt.id));
                     c2 = c_emit(c2, "\n    b ");
@@ -285,17 +760,22 @@ fn k_inst(c: Ctx, f: ptr<IFn>, i: Inst, fi: int) -> Ctx {
     return c2;
 }
 
-// one function: prologue, blocks, epilogue. `budget` is the whole-program
-// max (nvregs + nslots): a callee's slot region sits inside the caller's
-// frame, so every frame must be large enough to hold ANY callee's slots
-// (the caller's own slots start at x29+16 and a callee's at caller_sp).
-fn k_emit_fn(c: Ctx, f: ptr<IFn>, fi: int, budget: int) -> Ctx {
+// one function: prologue, blocks, epilogue. Each function owns its own
+// frame: vregs and slots live at [sp, #8*v] / [sp, #8*(nvregs+s)] inside
+// the callee's frame (sp = x29 - frame). No callee ever writes into memory
+// whose validity depends on another function's size — the invariant that the
+// old caller-owned scheme violated (positive [x29,#16+8*v] extending into the
+// caller, requiring a per-caller max-callee +256 budget).
+fn k_emit_fn(c: Ctx, f: ptr<IFn>, fi: int) -> Ctx {
     var c2 = c;
     var nlocals = f.nvregs + f.nslots;
     c2.temp_base = 0;
     c2.ntemp = 0;
     c2.mtemp = 0;
-    var frame = 16 + 8 * (nlocals + budget + 256);
+    // Frame: 8*(nlocals+1) for nlocals vregs+slots plus the variadic spill
+    // word at [sp,#0]; every vreg/slot is at [sp,#off] with off < frame, so
+    // the callee never aliases the caller. No callee-size term, no +256.
+    var frame = 8 * (nlocals + 1);
     var rem = frame - (frame / 16) * 16;
     if (rem != 0) { frame = frame + 8; }
     c2 = c_emit(c2, ".p2align 2\n.globl _");
@@ -308,11 +788,7 @@ fn k_emit_fn(c: Ctx, f: ptr<IFn>, fi: int, budget: int) -> Ctx {
     // params arrive in x0..x7; store into vreg slots 0..nparams-1
     var i = 0;
     while (i < f.nparams) {
-        c2 = c_emit(c2, "    str x");
-        c2 = c_emit_i(c2, i);
-        c2 = c_emit(c2, ", [x29, #");
-        c2 = c_emit_i(c2, 16 + 8 * i);
-        c2 = c_emit(c2, "]\n");
+        c2 = k_store_slot(c2, cat("x", itoa(i)), 8 * (i + 1));
         i = i + 1;
     }
     // blocks
@@ -337,20 +813,22 @@ fn k_emit_fn(c: Ctx, f: ptr<IFn>, fi: int, budget: int) -> Ctx {
     return c2;
 }
 
-// whole program: _start, extern decls, functions, runtime, const sections
-fn k_emit_prog(p: IProg, fns: ptr<FnSig>) -> str {
+// whole program: _start (unless --lib), extern decls, functions, runtime, const sections
+fn k_emit_prog(p: IProg, fns: ptr<FnSig>, lib: int) -> str {
     var c = new_ctx();
     c.structs = p.structs;
     c.enums = p.enums;
     c.fns = fns;
     c = c_emit(c, ".section __TEXT,__text\n");
-    c = c_emit(c, ".globl _start\n_start:\n");
-    c = c_emit(c, "    adrp x2, _ore_argc_data@PAGE\n");
-    c = c_emit(c, "    str x0, [x2, _ore_argc_data@PAGEOFF]\n");
-    c = c_emit(c, "    adrp x2, _ore_argv_data@PAGE\n");
-    c = c_emit(c, "    str x1, [x2, _ore_argv_data@PAGEOFF]\n");
-    c = c_emit(c, "    bl _main\n");
-    c = c_emit(c, "    bl _exit\n");
+    if (lib == 0) {
+        c = c_emit(c, ".globl _start\n_start:\n");
+        c = c_emit(c, "    adrp x2, _ore_argc_data@PAGE\n");
+        c = c_emit(c, "    str x0, [x2, _ore_argc_data@PAGEOFF]\n");
+        c = c_emit(c, "    adrp x2, _ore_argv_data@PAGE\n");
+        c = c_emit(c, "    str x1, [x2, _ore_argv_data@PAGEOFF]\n");
+        c = c_emit(c, "    bl _main\n");
+        c = c_emit(c, "    bl _exit\n");
+    }
     // extern declarations (extern fns are not in the IR fn list)
     var s = fns;
     while (s != null) {
@@ -363,27 +841,78 @@ fn k_emit_prog(p: IProg, fns: ptr<FnSig>) -> str {
     }
     var cur = p.fns;
     var fi = 0;
-    var budget = 0;
-    while (cur != null) {
-        if (cur.nvregs + cur.nslots > budget) { budget = cur.nvregs + cur.nslots; }
-        cur = cur.next;
-    }
     cur = p.fns;
     while (cur != null) {
-        c = k_emit_fn(c, cur, fi, budget);
+        c = k_emit_fn(c, cur, fi);
         fi = fi + 1;
         cur = cur.next;
     }
     c = emit_runtime(c);
     c = c_finish(c);
     var out = c.out;
-    out = cat(out, "\n.section __TEXT,__const\nLfmt_i: .asciz \"%lld\\n\"\n");
-    out = cat(out, "Lstr_empty: .asciz \"\"\n");
-    out = cat(out, "Lslice_err: .asciz \"slice out of range\\n\"\n");
-    out = cat(out, "Lfmt_f: .asciz \"%.10g\\n\"\nLfmt_s: .asciz \"%s\\n\"\n");
-    out = cat(out, "Lstr_true: .asciz \"true\"\nLstr_false: .asciz \"false\"\n");
-    if (len(c.strdata) > 0) {
-        out = cat(out, c.strdata);
+    var sd = c_finish_list(c.sdhead);
+    c.sdhead = null;
+    c.sdtail = null;
+    // Assemble the fixed const section, string-literal data, static slots and
+    // witnesses into a small trailing fragment, then concatenate it to the
+    // generated program ONCE. Re-catting the whole generated program per
+    // static copies (and retains) a multi-megabyte string per declaration —
+    // quadratic memory/time on compiler-size inputs.
+    var tail = "\n.section __TEXT,__const\nLfmt_i: .asciz \"%lld\\n\"\n";
+    tail = cat(tail, "Lstr_empty: .asciz \"\"\n");
+    tail = cat(tail, "Lslice_err: .asciz \"slice out of range\\n\"\n");
+    tail = cat(tail, "Lbounds_err: .asciz \"index out of range\\n\"\n");
+    tail = cat(tail, "Lfmt_f: .asciz \"%.10g\\n\"\nLfmt_s: .asciz \"%s\\n\"\n");
+    tail = cat(tail, "Lstr_true: .asciz \"true\"\nLstr_false: .asciz \"false\"\n");
+    if (len(sd) > 0) {
+        tail = cat(tail, sd);
+        free_raw(sd as int);
     }
-    return out;
+    // M11.1 static slots: deterministic layout — one 8-byte `.quad` per
+    // static in source order. extern statics are defined elsewhere (a machine
+    // patched binding or linked assembly data), so no definition is emitted.
+    // Writable placement: emit_runtime already opened the page-aligned
+    // `ore_data_zone:` zone; statics simply continue inside it.
+    var st = p.statics;
+    if (st != null) {
+        tail = cat(tail, ".section __DATA,__data\n");
+        while (st != null) {
+            if (st.isextern == 0) {
+                var static_linkage_emit = static_linkage_name(st);
+                tail = cat(tail, "_");
+                tail = cat(tail, static_linkage_emit);
+                tail = cat(tail, ": .quad ");
+                if (st.has_init == 1) { tail = cat(tail, itoa(st.init)); } else { tail = cat(tail, "0"); }
+                tail = cat(tail, "\n");
+            }
+            st = st.next;
+        }
+        // The ORE assembler tracks __DATA by line flow; leaving it active
+        // mis-classifies every later text label as data on the freestanding
+        // path (the program .s is concatenated in front of the handwritten
+        // runtime, whose labels would resolve to data addresses). Reset it.
+        tail = cat(tail, ".text\n");
+    }
+    var wi = g_witness_infos;
+    if (wi != null) {
+        tail = cat(tail, ".section __DATA,__data\n");
+        while (wi != null) {
+            tail = cat(tail, "_ore_witness_");
+            tail = cat(tail, itoa(wi.id));
+            tail = cat(tail, ": .quad ");
+            if (len(wi.witnessFn) > 0) {
+                tail = cat(tail, "_");
+                tail = cat(tail, wi.witnessFn);
+            } else {
+                tail = cat(tail, "0");
+            }
+            tail = cat(tail, "\n");
+            wi = wi.next;
+        }
+        tail = cat(tail, ".text\n");
+    }
+    var joined = cat(out, tail);
+    if (len(tail) > 0) { free_raw(tail as int); }
+    if (len(out) > 0) { free_raw(out as int); }
+    return joined;
 }

@@ -1,0 +1,30 @@
+struct Pair { x: int, y: int }
+
+fn main() -> int {
+    var fs = [1.5, 2.5, 3.5];
+    print(fs[1]);
+    fs[2] = fs[0] + fs[1];
+    print(fs[2]);
+    var bs = [true, false, true];
+    print(bs[0]);
+    print(bs[1]);
+    bs[1] = true;
+    print(bs[1]);
+    var ss = ["alpha", "beta"];
+    print(ss[0]);
+    print(ss[1]);
+    ss[0] = "gamma";
+    print(ss[0]);
+    var ps = [Pair(1, 2), Pair(3, 4)];
+    print(ps[0].x);
+    print(ps[1].y);
+    ps[1].y = 9;
+    print(ps[1].y);
+    var raw = new Arr(2);
+    raw[0] = 11;
+    raw[1] = 22;
+    var ptrs = [raw, raw];
+    print(ptrs[0] == raw);
+    print(ptrs[1] == raw);
+    return 0;
+}

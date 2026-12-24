@@ -1,0 +1,10 @@
+// move-while-borrowed: moving Handle h while borrowed should be rejected
+struct Handle { id: int }
+fn take_handle(h: Handle) -> int { return 0; }
+fn main() -> int {
+    var h = Handle(0);
+    let r = &h;
+    let h2 = h;
+    let a = r.id;
+    return 0;
+}

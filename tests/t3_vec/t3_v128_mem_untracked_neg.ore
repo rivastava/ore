@@ -1,0 +1,15 @@
+// negative: vector access through an untracked parameter base
+// without unsafe authority must fail closed at compile time.
+// Expected: RC!=0 with an untracked-extent diagnostic.
+fn helper(p: ptr) -> int {
+    var v = v128_load_u64(p);
+    var t = new Arr(4);
+    v128_store_u64(t, v);
+    return t[0];
+}
+fn main() -> int {
+    var a = new Arr(4);
+    a[0] = 9;
+    print(helper(a));
+    return 0;
+}

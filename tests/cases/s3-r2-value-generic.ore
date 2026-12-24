@@ -1,0 +1,9 @@
+struct Buffer<const N> {
+    data: [N]int,
+}
+
+fn main() -> int {
+    print(sizeof("Buffer<4>"));
+    print(strideof("Buffer<4>"));
+    return 0;
+}

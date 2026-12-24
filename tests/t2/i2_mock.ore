@@ -1,0 +1,253 @@
+// i2_mock.ore — T2 I2 deterministic mock-clock semantics + the deadline
+// policy, exercised with explicit values only. No real time is read
+// anywhere in this file, so hosted and QEMU output must agree byte-for-byte.
+// Covers: construct/read exact, repeated reads, zero advance, positive and
+// composed advances, large valid advance, backward rejection, overflow
+// rejection, state preservation on rejection, nonnegative origin domain,
+// unknown source-kind rejection, advance-on-real rejection, and deadline
+// start/remaining/expired clamping, negative budget, origin independence,
+// and backward elapsed rejection.
+#include "stdlib/clock.ore"
+
+fn main() -> int {
+    var np = 0;
+
+    // 1: construct at an explicit value; read back exactly.
+    var m = clock_mock(1000);
+    var r1 = clock_now(&m);
+    match (r1) {
+        COk(v) => {
+            if (v == 1000) { np = np + 1; } else { print("FAIL i2m_1"); }
+        }
+        CErr(e) => { print("FAIL i2m_1e"); }
+    }
+    // 2: repeated reads without advance are identical.
+    var r2 = clock_now(&m);
+    match (r2) {
+        COk(v) => {
+            if (v == 1000) { np = np + 1; } else { print("FAIL i2m_2"); }
+        }
+        CErr(e) => { print("FAIL i2m_2e"); }
+    }
+    // 3: advance(0) is valid and exact.
+    var a0 = clock_advance(&mut m, 0);
+    match (a0) {
+        COk(v) => {
+            if (v == 1000) { np = np + 1; } else { print("FAIL i2m_3"); }
+        }
+        CErr(e) => { print("FAIL i2m_3e"); }
+    }
+    // 4: positive advance is exact.
+    var a1 = clock_advance(&mut m, 400);
+    match (a1) {
+        COk(v) => {
+            if (v == 1400) { np = np + 1; } else { print("FAIL i2m_4"); }
+        }
+        CErr(e) => { print("FAIL i2m_4e"); }
+    }
+    // 5: multiple advances compose exactly.
+    var a2 = clock_advance(&mut m, 250);
+    match (a2) {
+        COk(v) => {
+            if (v == 1650) { np = np + 1; } else { print("FAIL i2m_5"); }
+        }
+        CErr(e) => { print("FAIL i2m_5e"); }
+    }
+    // 6: a large valid advance is exact.
+    var a3 = clock_advance(&mut m, 9000000000000000000);
+    match (a3) {
+        COk(v) => {
+            if (v == 9000000000000001650) { np = np + 1; } else { print("FAIL i2m_6"); }
+        }
+        CErr(e) => { print("FAIL i2m_6e"); }
+    }
+    // 7: backward movement is rejected (Backward) and preserves state.
+    var b1 = clock_advance(&mut m, -1);
+    match (b1) {
+        COk(v) => { print("FAIL i2m_7"); }
+        CErr(e) => {
+            match (e) {
+                Backward => {
+                    var rb = clock_now(&m);
+                    match (rb) {
+                        COk(v) => {
+                            if (v == 9000000000000001650) { np = np + 1; } else { print("FAIL i2m_7s"); }
+                        }
+                        CErr(e2) => { print("FAIL i2m_7r"); }
+                    }
+                }
+                _ => { print("FAIL i2m_7e"); }
+            }
+        }
+    }
+    // 8: an advance that would overflow the signed domain is rejected
+    // (Overflow) and preserves state.
+    var o1 = clock_advance(&mut m, 9223372036854775807);
+    match (o1) {
+        COk(v) => { print("FAIL i2m_8"); }
+        CErr(e) => {
+            match (e) {
+                Overflow => {
+                    var ro = clock_now(&m);
+                    match (ro) {
+                        COk(v) => {
+                            if (v == 9000000000000001650) { np = np + 1; } else { print("FAIL i2m_8s"); }
+                        }
+                        CErr(e2) => { print("FAIL i2m_8r"); }
+                    }
+                }
+                _ => { print("FAIL i2m_8e"); }
+            }
+        }
+    }
+    // 9: a negative origin is outside the mock domain and fails loudly on
+    // read (BadOrigin), never as a negative timestamp.
+    var neg = clock_mock(-1);
+    var n1 = clock_now(&neg);
+    match (n1) {
+        COk(v) => { print("FAIL i2m_9"); }
+        CErr(e) => {
+            match (e) {
+                BadOrigin => { np = np + 1; }
+                _ => { print("FAIL i2m_9e"); }
+            }
+        }
+    }
+    // 10: advancing a real clock is rejected: the real source advances
+    // itself and cannot be driven by a mock transition.
+    var rc = clock_real();
+    var x1 = clock_advance(&mut rc, 1);
+    match (x1) {
+        COk(v) => { print("FAIL i2m_10"); }
+        CErr(e) => {
+            match (e) {
+                Unavailable => { np = np + 1; }
+                _ => { print("FAIL i2m_10e"); }
+            }
+        }
+    }
+    // 11: deadline start captures one reading; remaining is exact.
+    var dm = clock_mock(1000);
+    var ds1 = deadline_start(&dm, 500);
+    match (ds1) {
+        DOk(d) => {
+            var ga = clock_advance(&mut dm, 200);
+            var rm = deadline_remaining(&dm, &d);
+            match (rm) {
+                COk(v) => {
+                    if (v == 300) { np = np + 1; } else { print("FAIL i2m_11"); }
+                }
+                CErr(e) => { print("FAIL i2m_11e"); }
+            }
+            // 12: remaining clamps at 0 and expired is the 0 predicate;
+            // further advancement never produces a negative remaining.
+            var gb = clock_advance(&mut dm, 300);
+            var rm2 = deadline_remaining(&dm, &d);
+            var ex2 = deadline_expired(&dm, &d);
+            match (rm2) {
+                COk(v) => {
+                    if (v == 0) { np = np + 1; } else { print("FAIL i2m_12"); }
+                }
+                CErr(e) => { print("FAIL i2m_12e"); }
+            }
+            match (ex2) {
+                COk(v) => {
+                    if (v == 1) { np = np + 1; } else { print("FAIL i2m_12x"); }
+                }
+                CErr(e) => { print("FAIL i2m_12xe"); }
+            }
+            var gc = clock_advance(&mut dm, 1);
+            var rm3 = deadline_remaining(&dm, &d);
+            match (rm3) {
+                COk(v) => {
+                    if (v == 0) { np = np + 1; } else { print("FAIL i2m_12z"); }
+                }
+                CErr(e) => { print("FAIL i2m_12ze"); }
+            }
+        }
+        DErr(e) => { print("FAIL i2m_11s"); }
+    }
+    // 13: a negative budget is rejected explicitly (BadBudget).
+    var db = deadline_start(&dm, -1);
+    match (db) {
+        DOk(d) => { print("FAIL i2m_13"); }
+        DErr(e) => {
+            match (e) {
+                BadBudget => { np = np + 1; }
+                _ => { print("FAIL i2m_13e"); }
+            }
+        }
+    }
+    // 14: the policy uses elapsed time only: two clocks with different
+    // origins and the same budget/advances produce identical remaining.
+    var c1 = clock_mock(1000);
+    var c2 = clock_mock(4000000000000);
+    var d1 = deadline_start(&c1, 500);
+    var d2 = deadline_start(&c2, 500);
+    match (d1) {
+        DOk(dd1) => {
+            match (d2) {
+                DOk(dd2) => {
+                    var e1 = clock_advance(&mut c1, 200);
+                    var e2 = clock_advance(&mut c2, 200);
+                    var e3 = clock_advance(&mut c1, 300);
+                    var e4 = clock_advance(&mut c2, 300);
+                    var m1 = deadline_remaining(&c1, &dd1);
+                    var m2 = deadline_remaining(&c2, &dd2);
+                    match (m1) {
+                        COk(v1) => {
+                            match (m2) {
+                                COk(v2) => {
+                                    if (v1 == 0 && v2 == 0) { np = np + 1; } else { print("FAIL i2m_14"); }
+                                }
+                                CErr(e) => { print("FAIL i2m_14b"); }
+                            }
+                        }
+                        CErr(e) => { print("FAIL i2m_14a"); }
+                    }
+                }
+                DErr(e) => { print("FAIL i2m_14d"); }
+            }
+        }
+        DErr(e) => { print("FAIL i2m_14c"); }
+    }
+    // 15: elapsed time that moves backward is reported (Backward), never
+    // clamped silently into extra budget.
+    var back = Deadline(2000, 500);
+    var lb = deadline_left(&back, 1999);
+    match (lb) {
+        COk(v) => { print("FAIL i2m_15"); }
+        CErr(e) => {
+            match (e) {
+                Backward => { np = np + 1; }
+                _ => { print("FAIL i2m_15e"); }
+            }
+        }
+    }
+    // 16: a fresh clock at value 0 reads 0 (origin semantics are explicit).
+    var z = clock_mock(0);
+    var zr = clock_now(&z);
+    match (zr) {
+        COk(v) => {
+            if (v == 0) { np = np + 1; } else { print("FAIL i2m_16"); }
+        }
+        CErr(e) => { print("FAIL i2m_16e"); }
+    }
+    // 17: an unknown source kind is rejected (Unavailable), never silently
+    // treated as a mock clock.
+    var forged = Clock(7, 5);
+    var fr = clock_now(&forged);
+    match (fr) {
+        COk(v) => { print("FAIL i2m_17"); }
+        CErr(e) => {
+            match (e) {
+                Unavailable => { np = np + 1; }
+                _ => { print("FAIL i2m_17e"); }
+            }
+        }
+    }
+
+    print("I2-MOCK-OK");
+    print(np);
+    return 0;
+}

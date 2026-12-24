@@ -1,0 +1,15 @@
+struct Node {
+    val: int,
+    next: ptr<Node>,
+}
+impl Node {
+    fn next(self: ptr<Node>) -> ptr<Node> {
+        return self.next;
+    }
+}
+fn main() -> int {
+    var n = Node(1, null);
+    var m = Node(2, n);
+    print(m.next().val);
+    return 0;
+}

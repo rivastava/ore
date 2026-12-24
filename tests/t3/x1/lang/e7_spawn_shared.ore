@@ -1,0 +1,1 @@
+fn main() -> int { var v = 0; spawn(v); return 0; }

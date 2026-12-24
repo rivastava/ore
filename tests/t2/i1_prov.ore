@@ -1,0 +1,77 @@
+// i1_prov.ore — T2 I1 freestanding-only mechanism proof: exact completion
+// over the offset-read leaf, chunked vs full read equivalence across the
+// kernel's per-page validation, and the read-only medium fact for create.
+#include "stdlib/vec.ore"
+#include "stdlib/vfs.ore"
+
+fn main() -> int {
+    var np = 0;
+    var size = 0;
+    var ro = vfs_open("tests/t2/i1_prov.ore", cap_root(2));
+    match (ro) {
+        Ok(h) => {
+            var bigA = bytebuf_zeroed(16384);
+            var bigB = bytebuf_zeroed(16384);
+            var tail = bytebuf_zeroed(23);
+            var szr = vfs_seek(&h, 0, 2);
+            match (szr) {
+                Ok(sz) => { size = sz; }
+                Err(es) => { print("FAIL i1p_size"); }
+            }
+            var w0 = vfs_seek(&h, 0, 0);
+            // 1: full exact read.
+            var ra = vfs_read_exact(&h, bytebuf_as_slice(&bigA), size);
+            match (ra) {
+                Ok(k) => {
+                    if (k == size) { np = np + 1; } else { print("FAIL i1p_full"); }
+                }
+                Err(e0) => { print("FAIL i1p_fulle"); }
+            }
+            // 2: chunked reads land the same bytes into a second buffer.
+            var s0 = vfs_seek(&h, 0, 0);
+            var got = 0;
+            while (got < size) {
+                var want = size - got;
+                if (want > 137) { want = 137; }
+                var cr = vfs_read_off(&h, bytebuf_as_slice(&bigB), got, want);
+                match (cr) {
+                    Ok(k) => {
+                        if (k == 0) { got = size + 1; } else { got = got + k; }
+                    }
+                    Err(e1) => { print("FAIL i1p_chunkerr"); got = size + 1; }
+                }
+            }
+            var i = 0;
+            var mismatch = 0;
+            while (i < size) {
+                if (bytebuf_get(&bigA, i) != bytebuf_get(&bigB, i)) { mismatch = mismatch + 1; }
+                i = i + 1;
+            }
+            if (got == size && mismatch == 0) { np = np + 1; } else { print("FAIL i1p_chunk"); }
+            // 3: read_at straddling the tail delivers the partial remainder.
+            var rb = vfs_read_at(&h, size - 5, bytebuf_as_slice(&tail), 8);
+            match (rb) {
+                Ok(kb) => {
+                    if (kb == 5) { np = np + 1; } else { print("FAIL i1p_tail"); }
+                }
+                Err(e2) => { print("FAIL i1p_taile"); }
+            }
+            var ch = vfs_close(h);
+        }
+        Err(e3) => { print("FAIL i1p_open"); }
+    }
+    // 4: the boot ramdisk is read-only: create is an explicit medium fact.
+    var cc = vfs_create("tests/t2/i1_prov.ore", cap_root(2));
+    match (cc) {
+        Ok(hc) => { print("FAIL i1p_create"); }
+        Err(ec) => {
+            match (ec) {
+                ReadOnly => { np = np + 1; }
+                _ => { print("FAIL i1p_createe"); }
+            }
+        }
+    }
+    print("I1-PROV-OK");
+    print(np);
+    return 0;
+}

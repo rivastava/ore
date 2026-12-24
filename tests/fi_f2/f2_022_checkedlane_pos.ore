@@ -1,0 +1,19 @@
+// FI-REQ-022 T3 positive: the designated checked-access lane for
+// explicitly-owned raw working sets. In-bounds reads/writes behave exactly
+// like raw indexing (10 99 30, RC=0); the extent is enforced at runtime.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+fn main() -> int {
+    var a = new Arr(4);
+    a[0] = 10;
+    a[1] = 20;
+    a[2] = 30;
+    a[3] = 40;
+    print(checked_read(a, 4, 0));
+    checked_write(a, 4, 1, 99);
+    print(checked_read(a, 4, 1));
+    print(checked_read(a, 4, 2));
+    return 0;
+}

@@ -1,0 +1,195 @@
+// async.ore — T4 Y1 genuine async / suspension (checkpoint-resolved).
+//
+// Owner: ORE runtime/library over the T3 registry (task.ore). This file
+// owns NO tables: registration edges live in the T3 task rows
+// (kinds 4/5), readiness is evaluated by task_wait_ready, cancellation by
+// the T3 cancel flag. This file owns the nominal frame convention, the
+// deadline-establishment + Guard-quarantine entry, and the poll contract.
+//
+// Suspension and resumption invariants
+// - AsyncFrame<S>{pc, state} is an ordinary movable value; self-reference
+// self-reference is rejected by the existing escape checker (H3 rejected:
+// no address-stability wrapper).
+// - Suspension is a Call-like effect boundary (await never Bin): these
+//   entry fns are ordinary calls, already in ra_calllike / pure=0 /
+//   inline-barrier / caller-saved-clobber sets — visible to every
+//   lifetime rule. No Future/Task-specific compiler hack.
+// - Borrows never survive suspension: steps end all loans before calling
+//   the register entry (a frame holding a stack loan is unrepresentable).
+//   No address-stability wrapper exists (H3 REJECTED as unnecessary).
+// - Guard quarantine is enforced at runtime at the lowest capable layer:
+//   registering while holding an X2 Guard is AsyncGuardHeld REJECT.
+//   Kernel timer preemption stays legal and is NOT suspension.
+// - Wake is level-triggered re-evaluation (task_wait_ready); duplicates
+//   are no-ops, stale rows read NotReady, cancel wins at boundaries.
+// - File I/O policy: SYNCHRONOUS BLOCKING in both worlds; async file
+//   completion claim = NO (see checkpoint record).
+//
+// Step poll codes (shared with T3 steps): 0 not-done (caller must end the
+// RunMe in note_yield: kind 0 voluntary, or a wait edge 1..5),
+// 1 done-ok, 2 done-fail, 3 done-cancelled (via note_done).
+#include "task.ore"
+#include "clock.ore"
+
+// ---- nominal async frame (H1 REPLACE shape) --------------------------------
+// pc is the resume point owned by the step fn; state is the whole suspended
+// computation (spilled locals, move-only values, aggregates, Result).
+// The frame travels by value: spawn moves it in, resume takes it by value,
+// completion/cancel drops it by ordinary owned-drop exactly once.
+struct AsyncFrame<S> {
+    pc: int,
+    state: S
+}
+
+fn async_frame<S>(st: S) -> AsyncFrame<S> {
+    return AsyncFrame<S>(0, st);
+}
+
+// ---- timer registration (the Y1 genuine-suspension entry) ------------------
+// Establishes an absolute deadline and parks the Running task on it:
+// mock != 0 selects the explicit registry mock clock (deterministic
+// policy), mock == 0 the live monotonic source (genuine suspension).
+// Budgets arrive in ns; the registry edge is raw ticks, scaled through
+// the SOLE conversion owner clock_ns_to_ticks (SR1: no second copy of
+// clock arithmetic lives here). budget_ns < 0, a nonpositive base,
+// overflow, or a negative raw read is BadDeadline: no frame is ever
+// built on a deadline that could not be established (D12: fallible
+// establishment -> explicit error, never NULL).
+// Holding an X2 Guard across this boundary is AsyncGuardHeld.
+fn async_sleep_register(id: int, budget_ns: int, mock: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (budget_ns < 0) { return SyncErr(BadDeadline); }
+    if (sync_held(RuntimeTaskId(id)) != 0) { return SyncErr(AsyncGuardHeld); }
+    if (mock != 0) {
+        var now = async_mock_now();
+        if (budget_ns > 9223372036854775807 - now) { return SyncErr(BadDeadline); }
+        return task_note_yield(id, 5, now + budget_ns);
+    }
+    var conv = clock_ns_to_ticks(budget_ns, clock_base_num(), clock_base_den());
+    match (conv) {
+        COk(tick_budget) => {
+            var raw = clock_raw_ticks();
+            if (raw < 0) { return SyncErr(BadDeadline); }
+            if (tick_budget > 9223372036854775807 - raw) { return SyncErr(BadDeadline); }
+            return task_note_yield(id, 4, raw + tick_budget);
+        }
+        CErr(e) => { return SyncErr(BadDeadline); }
+    }
+    return SyncErr(BadDeadline);
+}
+
+// Readiness observer for drivers/tests (never authority): 1 the timer edge
+// would wake on the next poll, 0 not, 2 poisoned, -1 bad row.
+fn async_timer_ready(id: int) -> int {
+    return task_wait_ready(id);
+}
+
+// Genuineness discriminator (N1): 1 iff the row holds a LIVE timer edge —
+// a computation that completed without ever registering is synchronous,
+// however it spells its result. Sync wrappers score 0 here by construction.
+fn async_was_genuine(id: int) -> int {
+    if (task_row_live(id) == 0) { return 0; }
+    if (task_at(0, id - 1) != 4) { return 0; }
+    var k = task_at(4, id - 1);
+    if (k == 4 || k == 5) { return 1; }
+    return 0;
+}
+
+// Pending-channel observer (never authority): 1 iff the row is Blocked on
+// a channel edge (single or either select edge). Drivers use it to assert
+// Pending-with-registration (orphan Pending is a bug); Y3 gates it.
+fn async_chan_pending(id: int) -> int {
+    if (task_row_live(id) == 0) { return 0; }
+    if (task_at(0, id - 1) != 4) { return 0; }
+    var k1 = task_at(4, id - 1);
+    var k2 = task_at(6, id - 1);
+    if (k1 == 2 || k1 == 3 || k2 == 2 || k2 == 3) { return 1; }
+    return 0;
+}
+
+// ---- Y2 async channel send/receive (over the T3 ring, unchanged) ------------
+// Try-first composition (§28): the T3 try op runs under the channel Guard;
+// Ok commits immediately (no Pending); Full/Empty parks on the matching
+// edge (kind 2 send / kind 3 receive) with the Y1 wake discipline — the
+// peer's send/recv/close mutates the ring and the next poll re-evaluates.
+// LockBusy parks on the channel's lock edge (kind 1). Closed/double errors
+// return without registering (no waiter to strand).
+// Guard quarantine (§17, same boundary as timers): registering while
+// holding an X2 Guard is AsyncGuardHeld — the send/recv interior already
+// released its Guard, so a hold here means the CALLER holds across suspend.
+// Ownership (§27/§30): a failed send never moves the item (payload stays
+// in sender state by construction — the item is untouched unless Ok); a
+// committed send owns the cell; receive transfers the cell value out.
+// Cancel: the flag wins at the next poll boundary; uncommitted payloads
+// stay sender-owned, committed payloads stay channel-owned (no halfway).
+fn async_chan_send(id: int, ch: &Chan, item: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (sync_held(RuntimeTaskId(id)) != 0) { return SyncErr(AsyncGuardHeld); }
+    var r = chan_send(ch, id, item);
+    match (r) {
+        SyncOk(v) => { return SyncOk(0); }
+        SyncErr(e) => {
+            match (e) {
+                ChanFull => { return task_note_yield(id, 2, ch.id); }
+                LockBusy => { return task_note_yield(id, 1, chan_lockslot(ch.id)); }
+                _ => { return SyncErr(e); }
+            }
+        }
+    }
+    return SyncErr(BadTask);
+}
+
+fn async_chan_recv(id: int, ch: &Chan) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (sync_held(RuntimeTaskId(id)) != 0) { return SyncErr(AsyncGuardHeld); }
+    var r = chan_recv(ch, id);
+    match (r) {
+        SyncOk(v) => { return SyncOk(v); }
+        SyncErr(e) => {
+            match (e) {
+                ChanEmpty => { return task_note_yield(id, 3, ch.id); }
+                LockBusy => { return task_note_yield(id, 1, chan_lockslot(ch.id)); }
+                _ => { return SyncErr(e); }
+            }
+        }
+    }
+    return SyncErr(BadTask);
+}
+
+// ---- Y2 select/fan-in (§32: smallest general deterministic select) ----------
+// Registration parks on BOTH candidates (dual edge, kinds as given).
+// The STEP (below) retries both with hard A-priority: at most one winner
+// per poll, ties go to A, losers keep their buffered state (nothing to
+// retire — readiness persists in the ring, never in a signal). Cancel is
+// observed at the next poll boundary like every other edge.
+fn async_select2(id: int, kind_a: int, target_a: int, kind_b: int, target_b: int) -> SyncResult<int, TaskError> {
+    if (task_row_live(id) == 0) { return SyncErr(BadTask); }
+    if (sync_held(RuntimeTaskId(id)) != 0) { return SyncErr(AsyncGuardHeld); }
+    return task_note_yield2(id, kind_a, target_a, kind_b, target_b);
+}
+
+// Production-owned fan-in step over two INT channels: try A, else try B.
+// Returns Ok(code) with code = 1000*winner + item (items < 1000 by test
+// contract; larger items are a test-shape violation, not silent re-code).
+// Exactly one winner: A-ready wins even when B is also ready (deterministic
+// tie-break); B wins only when A is empty. Neither-ready returns
+// SyncErr(ChanEmpty) and consumes nothing.
+fn async_select_try(ca: &Chan, cb: &Chan, me: int) -> SyncResult<int, TaskError> {
+    var ra = chan_recv(ca, me);
+    match (ra) {
+        SyncOk(v) => { return SyncOk(1000 + v); }
+        SyncErr(e) => {
+            match (e) {
+                ChanEmpty => {
+                    var rb = chan_recv(cb, me);
+                    match (rb) {
+                        SyncOk(w) => { return SyncOk(2000 + w); }
+                        SyncErr(q) => { return SyncErr(q); }
+                    }
+                }
+                _ => { return SyncErr(e); }
+            }
+        }
+    }
+    return SyncErr(BadTask);
+}

@@ -1,0 +1,30 @@
+fn main() -> int {
+    var raw = new Arr(5);
+    raw[0] = 1;
+    raw[1] = 2;
+    raw[2] = 3;
+    raw[3] = 4;
+    raw[4] = 5;
+    var values: Slice<int> = slice_from_ptr(raw, 5);
+    var total = 0;
+    var i = 0;
+    while (i < slice_len(values)) {
+        i = i + 1;
+        if (i == 2) { continue; }
+        if (i == 5) { break; }
+        total = total + i;
+    }
+    var outer = 0;
+    var a = 0;
+    while (a < 2) {
+        var b = 0;
+        while (b < 2) {
+            outer = outer + 1;
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    print(total);
+    print(outer);
+    return 0;
+}

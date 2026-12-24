@@ -1,0 +1,98 @@
+// X3 §34: three-task lock cycle (A→B→C→A) is adjudicated Deadlock.
+// General cycle detection, not pair-only special casing. No wall clock.
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var l1 = lock_new();
+            var l2 = lock_new();
+            var l3 = lock_new();
+            var s1 = -1;
+            var s2 = -1;
+            var s3 = -1;
+            match (l1) {
+                SyncOk(x) => { s1 = lock_slot(&x); }
+                SyncErr(e) => { return 1; }
+            }
+            match (l2) {
+                SyncOk(x) => { s2 = lock_slot(&x); }
+                SyncErr(e) => { return 1; }
+            }
+            match (l3) {
+                SyncOk(x) => { s3 = lock_slot(&x); }
+                SyncErr(e) => { return 1; }
+            }
+            var ra = task_spawn<StA>(sid, StA(1));
+            var rb = task_spawn<StA>(sid, StA(2));
+            var rc = task_spawn<StA>(sid, StA(3));
+            var ida = 0;
+            var idb = 0;
+            var idc = 0;
+            match (ra) {
+                SyncOk(t) => { ida = t.id; }
+                SyncErr(e) => { return 1; }
+            }
+            match (rb) {
+                SyncOk(t) => { idb = t.id; }
+                SyncErr(e) => { return 1; }
+            }
+            match (rc) {
+                SyncOk(t) => { idc = t.id; }
+                SyncErr(e) => { return 1; }
+            }
+            print(showi(sched_poll(sid, ida)));
+            print(showi(sched_poll(sid, idb)));
+            print(showi(sched_poll(sid, idc)));
+            var la = Lock(s1, SyncSeal(atomic_new(0)));
+            var lb = Lock(s2, SyncSeal(atomic_new(0)));
+            var lc = Lock(s3, SyncSeal(atomic_new(0)));
+            var ga = lock_try_acquire(&la, RuntimeTaskId(ida));
+            match (ga) {
+                SyncOk(g) => { print(300); }
+                SyncErr(e) => { print(900); return 1; }
+            }
+            var gb = lock_try_acquire(&lb, RuntimeTaskId(idb));
+            match (gb) {
+                SyncOk(g) => { print(301); }
+                SyncErr(e) => { print(901); return 1; }
+            }
+            var gc = lock_try_acquire(&lc, RuntimeTaskId(idc));
+            match (gc) {
+                SyncOk(g) => { print(302); }
+                SyncErr(e) => { print(902); return 1; }
+            }
+            var t1 = lock_try_acquire(&lb, RuntimeTaskId(ida));
+            match (t1) {
+                SyncOk(gx) => { print(903); return 1; }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+            print(showi(task_note_yield(ida, 1, s2)));
+            var t2 = lock_try_acquire(&lc, RuntimeTaskId(idb));
+            match (t2) {
+                SyncOk(gx) => { print(904); return 1; }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+            print(showi(task_note_yield(idb, 1, s3)));
+            var t3 = lock_try_acquire(&la, RuntimeTaskId(idc));
+            match (t3) {
+                SyncOk(gx) => { print(905); return 1; }
+                SyncErr(e) => { print(sync_err_code(e)); }
+            }
+            print(showi(task_note_yield(idc, 1, s1)));
+            print(showi(sched_check(sid)));
+        }
+        SyncErr(e) => { print(906); return 1; }
+    }
+    return 0;
+}

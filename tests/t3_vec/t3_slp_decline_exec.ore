@@ -1,0 +1,53 @@
+// SLP rollback: shapes the vectorizer must DECLINE stay scalar
+// and lane-exact. No vector instructions may appear in the output
+// (gate asserts no ld1/st1/dup from SLP; this file uses no v128_* calls).
+// Expected: T3-SLP-ROLLBACK-MATCH + RC=0.
+fn main() -> int {
+    var bad = 0;
+    var a = new Arr(4);
+    var b = new Arr(4);
+    var c = new Arr(4);
+    a[0] = 10;
+    a[1] = 20;
+    a[2] = 30;
+    b[0] = 1;
+    b[1] = 2;
+    b[2] = 3;
+    // mul is unpackable on 64-bit lanes (no mul v.2d encoding): scalar.
+    c[0] = a[0] * b[0];
+    c[1] = a[1] * b[1];
+    if (c[0] != 10) {
+        print("MISMATCH mul0 ");
+        print(c[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (c[1] != 40) {
+        print("MISMATCH mul1 ");
+        print(c[1]);
+        print("\n");
+        bad = 1;
+    }
+    // unpairable indices (words 0 and 2, not a first-window pair): scalar.
+    var d = new Arr(4);
+    d[0] = a[0] + b[0];
+    d[2] = a[2] + b[2];
+    if (d[0] != 11) {
+        print("MISMATCH idx0 ");
+        print(d[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (d[2] != 33) {
+        print("MISMATCH idx2 ");
+        print(d[2]);
+        print("\n");
+        bad = 1;
+    }
+    if (bad == 0) {
+        print("T3-SLP-ROLLBACK-MATCH\n");
+    } else {
+        print("T3-SLP-ROLLBACK-MISMATCH\n");
+    }
+    return bad;
+}

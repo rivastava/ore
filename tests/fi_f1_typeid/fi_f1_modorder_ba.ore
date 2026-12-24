@@ -1,0 +1,8 @@
+module main;
+import "fi_f1_mod_beta.ore" as beta;
+import "fi_f1_mod_alpha.ore" as alpha;
+
+fn main() -> int {
+    print(alpha::aval() + beta::bval());
+    return 0;
+}

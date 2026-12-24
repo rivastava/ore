@@ -1,0 +1,7 @@
+// archive consumer: main member. _kdata is undefined here and
+// resolved from the data member at link time (35 + 7 = 42).
+extern static kdata : int;
+
+fn main() -> int {
+    return kdata + 7;
+}

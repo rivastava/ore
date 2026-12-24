@@ -1,0 +1,15 @@
+// space-raw-unsafe: raw arithmetic in unsafe
+fn main() -> int {
+    let cap: Cap = cap_create(3, 0x09000000, 0x09001000);
+    let p: ptr<int, Heap> = new Arr(3);
+    p[0] = 1;
+    p[1] = 2;
+    p[2] = 3;
+    unsafe(cap) {
+        let q: ptr<int, Heap> = p + 1;
+        let v = *q;
+        print(v);
+    }
+    destroy(cap);
+    return 0;
+}

@@ -1,0 +1,7 @@
+// negative: FP add reduction on an int vector fails closed.
+// Expected: RC!=0.
+fn main() -> int {
+    print(v128_redadd_f32(v128_splat_i32(7)));
+    print("\n");
+    return 0;
+}

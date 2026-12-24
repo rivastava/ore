@@ -1,0 +1,199 @@
+// r2_prov.ore — T1 R2 provenance/census proof (QEMU-only, freestanding).
+// Whole-heap census, invalid pointers, and bounds are freestanding truth
+// (hosted malloc_size on foreign pointers is UB); mirrors the R1 split.
+// Each block ends with pass = pass + 1; exact count pinned both layers.
+struct Node { val: int, next: int }
+enum Option<T> {
+    Some(v: int),
+    None
+}
+enum Result<T, E> {
+    Ok(v: int),
+    Err(e: int)
+}
+extern fn heap_live_bytes() -> int;
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+extern fn arch_mmio_write64(addr: int, value: int);
+extern fn arch_mmio_read64(addr: int) -> int;
+extern fn arena_create() -> int;
+extern fn arena_alloc(a: int, n: int) -> int;
+extern fn arena_destroy(a: int);
+extern fn slab_ctl_create(stride: int, per: int) -> int;
+extern fn slab_ctl_alloc(s: Slab, n: int) -> int;
+extern fn slab_ctl_free(s: Slab, p: int) -> int;
+extern fn slab_ctl_owns(s: Slab, p: int) -> int;
+extern fn slab_ctl_destroy(s: Slab);
+fn ret_reg() -> int {
+    region arena {
+        let p = arena.alloc<int>(7);
+        if (p == 7) { return 100; }
+        return -1;
+    }
+    return -2;
+}
+fn qfail(v: int) -> Result<int, int> {
+    region arena {
+        let p = arena.alloc<int>(v);
+        if (v < 0) {
+            var e: Result<int, int> = Err(-1);
+            let z = e?;
+            if (z != 0) { return Err(-2); }
+            return Err(-3);
+        }
+        if (p != v) { return Err(-4); }
+        return Ok(0);
+    }
+    return Err(-5);
+}
+fn main() -> int {
+    var pass = 0;
+    // whole-region reclaim, exact: several objects then live == L
+    var l0 = heap_live_bytes();
+    var a0 = heap_nalloc();
+    var f0 = heap_nfree();
+    region arena {
+        let x1 = arena.alloc<int>(1);
+        let x2 = arena.alloc<int>(2);
+        let x3 = arena.alloc<int>(3);
+        if (x1 + x2 + x3 != 6) { print("FAIL w1"); return 1; }
+    }
+    if (heap_live_bytes() != l0) { print("FAIL w2"); return 1; }
+    if (heap_nalloc() - a0 != heap_nfree() - f0) { print("FAIL w3"); return 1; }
+    pass = pass + 1;
+    // P5 destructor-before-reclaim: a defer (user destructor) observes full
+    // live heap and valid region data; after the region live == L0. A
+    // swapped order (reclaim first) would print shrunken live here.
+    var l5 = heap_live_bytes();
+    region arena {
+        let d = arena.alloc<int>(77);
+        defer {
+            print(heap_live_bytes());
+            print(d);
+        }
+    }
+    if (heap_live_bytes() != l5) { print("FAIL p5b"); return 1; }
+    pass = pass + 1;
+    // return-path reclaim
+    var l7 = heap_live_bytes();
+    if (ret_reg() != 100) { print("FAIL p7"); return 1; }
+    if (heap_live_bytes() != l7) { print("FAIL p7b"); return 1; }
+    pass = pass + 1;
+    // break-path reclaim
+    var l8 = heap_live_bytes();
+    var i = 0;
+    var acc = 0;
+    while (i < 9) {
+        region arena {
+            let p = arena.alloc<int>(i);
+            acc = acc + p;
+            if (i == 2) { break; }
+        }
+        i = i + 1;
+    }
+    if (acc != 3) { print("FAIL p8"); return 1; }
+    if (heap_live_bytes() != l8) { print("FAIL p8b"); return 1; }
+    pass = pass + 1;
+    // continue-path reclaim
+    var l9 = heap_live_bytes();
+    var j = 0;
+    var acc9 = 0;
+    while (j < 4) {
+        j = j + 1;
+        region arena {
+            let p = arena.alloc<int>(j);
+            if (p == 2) { continue; }
+            acc9 = acc9 + p;
+        }
+    }
+    if (acc9 != 8) { print("FAIL p9"); return 1; }
+    if (heap_live_bytes() != l9) { print("FAIL p9b"); return 1; }
+    pass = pass + 1;
+    // ?-failure-path reclaim (? propagates out of the region cleanly).
+    // Structural note: each call returns its Ok/Err shell to the caller,
+    // and copyable enum shells are never auto-dropped (frozen T0 rule, the
+    // same leak as plain `return Ok(0)` with no region anywhere). The
+    // region itself must reclaim everything it owns, so the net count
+    // delta is exactly the 2 returned shells — any region leak grows it.
+    var na10 = heap_nalloc();
+    var nf10 = heap_nfree();
+    var r1 = qfail(5);
+    match (r1) { Ok(v) => { if (v != 0) { print("FAIL p10"); return 1; } } Err(e) => { print("FAIL p10b"); return 1; } }
+    var r2 = qfail(-5);
+    match (r2) { Ok(v) => { print("FAIL p10b"); return 1; } Err(e) => { if (e != -1) { print("FAIL p10c"); return 1; } } }
+    if (heap_nalloc() - na10 - (heap_nfree() - nf10) != 2) { print("FAIL p10d"); return 1; }
+    pass = pass + 1;
+    // P11 defer LIFO: second-pushed runs first; gate asserts line order.
+    region arena {
+        let e = arena.alloc<int>(1);
+        defer { print(1001); }
+        defer { print(1002); }
+        if (e != 1) { print("FAIL p11"); return 1; }
+    }
+    pass = pass + 1;
+    // cycle: count-delta equals the two inherited ctor-temp shells (copyable
+    // temps leak by the frozen T0 rule, exactly as `let n = Node(..)` does
+    // today); everything the ARENA owns is reclaimed (delta would grow).
+    var a12 = heap_nalloc();
+    var f12 = heap_nfree();
+    region arena {
+        let n1 = arena.alloc<Node>(Node(1, 0));
+        let n2 = arena.alloc<Node>(Node(2, 0));
+        n1.next = 2;
+        n2.next = 1;
+        if (n1.val + n2.val + n1.next + n2.next != 6) { print("FAIL p12"); return 1; }
+    }
+    if (heap_nalloc() - a12 - (heap_nfree() - f12) != 2) { print("FAIL p12b"); return 1; }
+    pass = pass + 1;
+    // explicit destroy frees blocks now (live drops), control at region end
+    var l13 = heap_live_bytes();
+    region arena {
+        let k = arena.alloc<int>(4);
+        let lmid = heap_live_bytes();
+        if (lmid <= l13) { print("FAIL p13"); return 1; }
+        if (k != 4) { print("FAIL p13c"); return 1; }
+        destroy(arena);
+        if (heap_live_bytes() >= lmid) { print("FAIL p13b"); return 1; }
+    }
+    if (heap_live_bytes() != l13) { print("FAIL p13d"); return 1; }
+    pass = pass + 1;
+    // slab: reuse identity, double/stale rejection, ownership, reclaim
+    var l14 = heap_live_bytes();
+    var s = slab_create(32, 4);
+    var p1 = slab_ctl_alloc(s, 8);
+    var p2 = slab_ctl_alloc(s, 8);
+    if (p1 == 0 || p2 == 0 || p1 == p2) { print("FAIL s1"); return 1; }
+    if (slab_ctl_owns(s, p1) != 1) { print("FAIL s2"); return 1; }
+    if (slab_ctl_owns(s, 12345) != 0) { print("FAIL s3"); return 1; }
+    arch_mmio_write64(p1, 61);
+    if (slab_ctl_free(s, p1) != 0) { print("FAIL s4"); return 1; }
+    if (slab_ctl_free(s, p1) != -1) { print("FAIL s5"); return 1; }
+    var p3 = slab_ctl_alloc(s, 8);
+    if (p3 != p1) { print("FAIL s6"); return 1; }
+    if (slab_ctl_free(s, p3) != 0) { print("FAIL s7"); return 1; }
+    if (slab_ctl_free(s, p3) != -1) { print("FAIL s8"); return 1; }
+    var q1 = slab_ctl_alloc(s, 8);
+    var q2 = slab_ctl_alloc(s, 8);
+    var q3 = slab_ctl_alloc(s, 8);
+    var q4 = slab_ctl_alloc(s, 8);
+    var q5 = slab_ctl_alloc(s, 8);
+    if (q5 == 0 || slab_ctl_owns(s, q5) != 1) { print("FAIL s9"); return 1; }
+    // oversized/negative values for the stride fail closed (no overflow)
+    if (slab_ctl_alloc(s, 1000000) != 0) { print("FAIL s9b"); return 1; }
+    if (slab_ctl_alloc(s, -1) != 0) { print("FAIL s9c"); return 1; }
+    slab_ctl_destroy(s);
+    if (heap_live_bytes() != l14) { print("FAIL s10"); return 1; }
+    // bad constructors fail closed without moving census (a null Slab is
+    // unexpressible in safe source — no constructor takes int — so
+    // use-after-destroy through a forged handle cannot be written).
+    if (slab_ctl_create(0, 4) != 0) { print("FAIL s10b"); return 1; }
+    if (slab_ctl_create(7, 4) != 0) { print("FAIL s10c"); return 1; }
+    if (slab_ctl_create(32, 0) != 0) { print("FAIL s10d"); return 1; }
+    if (heap_live_bytes() != l14) { print("FAIL s10f"); return 1; }
+    pass = pass + 1;
+    // Current R2 manifest count (program + gate pin it; see r2_func).
+    if (pass != 10) { print("FAIL count"); return 1; }
+    print("R2-PROV-OK passes=");
+    print(pass);
+    return 0;
+}

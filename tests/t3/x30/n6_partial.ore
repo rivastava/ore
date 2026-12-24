@@ -1,0 +1,19 @@
+// X3-0 N6: partial (field) move from a capture rejects: the env-drop
+// path has no mask domain, so a partially moved capture could not be
+// destroyed exactly once. Move the whole capture or borrow it.
+#include "../../../stdlib/vec.ore"
+struct Pair {
+    a: Vec<int>,
+    b: int
+}
+fn sink(v: Vec<int>) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var p = Pair(v, 3);
+    var f = fn() -> int captures[move p] { sink(p.a); return p.b; };
+    print(f());
+    return 0;
+}

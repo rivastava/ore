@@ -1,0 +1,35 @@
+// FFI float/bool conformance: f32/f64/bool extern round-trips
+// through real foreign code (clang-compiled oracle providers).
+// Expected: T4-FFI-FP-OK + RC=0.
+extern "C" fn ore_f32id(x: f32) -> f32;
+extern "C" fn ore_f64id(x: float) -> float;
+extern "C" fn ore_bid(b: bool) -> bool;
+
+fn main() -> int {
+    var bad = 0;
+    if (ore_f32id(1.5f32) != 1.5f32) {
+        print("MISMATCH f32\n");
+        bad = 1;
+    }
+    if (ore_f64id(2.75) != 2.75) {
+        print("MISMATCH f64\n");
+        bad = 1;
+    }
+    if (ore_bid(true) != true) {
+        print("MISMATCH bool-true\n");
+        bad = 1;
+    }
+    if (ore_bid(false) != false) {
+        print("MISMATCH bool-false\n");
+        bad = 1;
+    }
+    // Negative zero / large exact integers through f64 (exactness pin).
+    if (ore_f64id(0 - 0.0) != 0 - 0.0) {
+        print("MISMATCH f64-negzero\n");
+        bad = 1;
+    }
+    if (bad == 0) {
+        print("T4-FFI-FP-OK\n");
+    }
+    return bad;
+}

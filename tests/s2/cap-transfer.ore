@@ -1,0 +1,10 @@
+// cap-transfer: move Cap to function, original not used after
+fn take(c: Cap) -> int {
+    destroy(c);
+    return 0;
+}
+fn main() -> int {
+    let root: Cap = cap_create(1, 0x1000, 0x2000);
+    take(root);
+    return 0;
+}

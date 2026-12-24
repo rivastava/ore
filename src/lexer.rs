@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
     pub line: u32,
     pub col: u32,
@@ -7,6 +7,18 @@ pub struct Span {
 impl Span {
     pub fn new(line: u32, col: u32) -> Self {
         Span { line, col }
+    }
+    /// UNKNOWN sentinel: line 0 never a valid source location (lexer starts at 1,1).
+    /// Must be rendered as "<unknown>", never "0:0".
+    pub fn is_unknown(self) -> bool {
+        self.line == 0
+    }
+    pub fn format(self) -> String {
+        if self.is_unknown() {
+            "<unknown>".to_string()
+        } else {
+            format!("{}:{}", self.line, self.col)
+        }
     }
 }
 
@@ -73,7 +85,16 @@ pub enum TokKind {
     Extern,
     Enum,
     Match,
+    Mut,
     Dot,
+    Region,
+    Arena,
+    Cap,
+    Unsafe,
+    Destroy,
+    Trait,
+    Impl,
+    Dyn,
     Eof,
 }
 
@@ -191,13 +212,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (String, Span)> {
         if c.is_ascii_digit() {
             let mut is_float = false;
             // hex
-            if c == '0' && peek(i, 1) == Some('x') {
+            if c == '0' && (peek(i, 1) == Some('x') || peek(i, 1) == Some('X')) {
                 advance(&mut i, &mut line, &mut col);
                 advance(&mut i, &mut line, &mut col);
                 // hex literals are bit patterns: allow up to u64::MAX, stored
                 // as the two's-complement i64 interpretation
                 let mut val: u64 = 0;
                 let start = sp;
+                let mut hex_digits = 0;
                 while let Some(h) = peek(i, 0) {
                     let d = h.to_digit(16);
                     match d {
@@ -207,9 +229,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (String, Span)> {
                                 .and_then(|v| v.checked_add(d as u64))
                                 .ok_or_else(|| ("integer literal out of range".to_string(), start))?;
                             advance(&mut i, &mut line, &mut col);
+                            hex_digits += 1;
                         }
                         None => break,
                     }
+                }
+                if hex_digits == 0 {
+                    return Err(("empty hex literal".to_string(), start));
                 }
                 toks.push(Token {
                     kind: TokKind::Int(val as i64),
@@ -218,18 +244,26 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (String, Span)> {
                 continue;
             }
             // decimal (int or float)
-            let mut int_part: i64 = 0;
+            // allow 9223372036854775808 as INT64_MIN edge
+            let mut int_part_u: u64 = 0;
             while let Some(d) = peek(i, 0) {
                 if let Some(v) = d.to_digit(10) {
-                    int_part = int_part
+                    int_part_u = int_part_u
                         .checked_mul(10)
-                        .and_then(|x| x.checked_add(v as i64))
+                        .and_then(|x| x.checked_add(v as u64))
                         .ok_or_else(|| ("integer literal out of range".to_string(), sp))?;
                     advance(&mut i, &mut line, &mut col);
                 } else {
                     break;
                 }
             }
+            let int_part: i64 = if int_part_u <= i64::MAX as u64 {
+                int_part_u as i64
+            } else if int_part_u == 9223372036854775808u64 {
+                i64::MIN
+            } else {
+                return Err(("integer literal out of range".to_string(), sp));
+            };
             // fraction
             let mut frac = 0.0f64;
             if peek(i, 0) == Some('.') && peek(i, 1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
@@ -328,6 +362,15 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (String, Span)> {
                 "extern" => TokKind::Extern,
                 "enum" => TokKind::Enum,
                 "match" => TokKind::Match,
+                "mut" => TokKind::Mut,
+                "region" => TokKind::Region,
+                "Arena" => TokKind::Arena,
+                "Cap" => TokKind::Cap,
+                "unsafe" => TokKind::Unsafe,
+                "destroy" => TokKind::Destroy,
+                "trait" => TokKind::Trait,
+                "impl" => TokKind::Impl,
+                "dyn" => TokKind::Dyn,
                 _ => TokKind::Ident(name),
             };
             toks.push(Token { kind, span: sp });
@@ -494,7 +537,16 @@ pub fn token_name(k: &TokKind) -> String {
         TokKind::Extern => "'extern'".into(),
         TokKind::Enum => "'enum'".into(),
         TokKind::Match => "'match'".into(),
+        TokKind::Mut => "'mut'".into(),
         TokKind::Dot => "'.'".into(),
+        TokKind::Region => "'region'".into(),
+        TokKind::Arena => "'Arena'".into(),
+        TokKind::Cap => "'Cap'".into(),
+        TokKind::Unsafe => "'unsafe'".into(),
+        TokKind::Destroy => "'destroy'".into(),
+        TokKind::Trait => "'trait'".into(),
+        TokKind::Impl => "'impl'".into(),
+        TokKind::Dyn => "'dyn'".into(),
         TokKind::Eof => "end of file".into(),
     }
 }

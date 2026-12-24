@@ -1,0 +1,22 @@
+#include "../../../stdlib/front.ore"
+#include "../../../stdlib/array.ore"
+#include "../../../stdlib/module.ore"
+#include "../../../stdlib/ir.ore"
+fn main() -> int {
+  var b0 = IBlock(0, null, null);
+  var n2 = INode(IRet(-1), null);
+  // IBin i32 + u32 mismatch: dst i32, a i32, b u32 -> should VERIFY-FAIL width mismatch
+  var n1 = INode(IBin(0, 2, 0, 1), n2);
+  b0.insts = n1;
+  var vty = fresh_int_slice(3);
+  var velem = fresh_int_slice(3);
+  var slty = fresh_int_slice(1);
+  var locs = fresh_int_slice(3);
+  vty[0]=212; vty[1]=216; vty[2]=212; velem[0]=0; velem[1]=0; velem[2]=0; locs[0]=-100; locs[1]=-100; locs[2]=-100; slty[0]=0;
+  var f = IFn("bad_width_bin", 200, 0, 0, 3, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+  var p = IProg(f, null, null, null, "");
+  var e = verify_prog(p, null);
+  if (e > 0) { print("VERIFY-FAIL width bin correctly rejected\n"); return 0; }
+  print("FAIL: width-mismatched bin not rejected\n");
+  return 1;
+}

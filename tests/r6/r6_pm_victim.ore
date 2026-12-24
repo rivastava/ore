@@ -1,0 +1,24 @@
+// r6_pm_victim — §18 death-reclaim principal: holds 200 kalloc blocks,
+// signals the task1 postmortem runner, then exits WITHOUT freeing. The
+// R1 owner must reclaim all 200; the postmortem proves it by draining 256.
+extern fn arch_svc_alloc(size: int) -> int;
+extern fn arch_svc_mbox_send(target: int, cmd: int, arg: int) -> int;
+extern fn arch_svc_exit(code: int);
+fn main() -> int {
+    var i = 0;
+    var held = 0;
+    while (i < 200) {
+        var b = arch_svc_alloc(16);
+        if (b == 0) {
+            print(9100);
+            arch_svc_exit(1);
+        }
+        held = held + 1;
+        i = i + 1;
+    }
+    print(held);
+    arch_svc_mbox_send(2, 83, 0);
+    arch_svc_exit(0);
+    print(9101);
+    return 0;
+}

@@ -1,0 +1,73 @@
+// Y2 CONSUMER cancel variant: mid-stream producer cancel fails the scope
+// (frozen first-failure rule), so the sibling consumer auto-cancels at its
+// first poll (zero-exec 102). The committed items are still readable
+// through the live rows (no loss: 101, 102); the dead-but-live producer
+// row still holds close authority (scope match + row live); destroy
+// adjudicates. Cancellation is contained AND observable, never silent.
+#include "../../../stdlib/async.ore"
+struct St {
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 2);
+            match (rc) {
+                SyncOk(ch) => {
+                    var rp = task_spawn<St>(sid, St(0));
+                    var rq = task_spawn<St>(sid, St(0));
+                    match (rp) {
+                        SyncOk(tp) => {
+                            match (rq) {
+                                SyncOk(tq) => {
+                                    var idp = tp.id;
+                                    var idq = tq.id;
+                                    var stp = tp.state;
+                                    print(showi(sched_poll(sid, idp)));
+                                    print(showi(async_chan_send(idp, &ch, 1)));
+                                    print(showi(async_chan_send(idp, &ch, 2)));
+                                    print(showi(async_chan_send(idp, &ch, 3)));
+                                    print(async_chan_pending(idp));
+                                    print(showi(task_cancel(idp)));
+                                    print(showi(sched_poll(sid, idp)));
+                                    stp.cleaned = stp.cleaned + 1;
+                                    print(showi(task_note_done(idp, 2)));
+                                    print(stp.cleaned);
+                                    print(showi(sched_poll(sid, idq)));
+                                    print(showi(async_chan_recv(idq, &ch)));
+                                    print(showi(async_chan_recv(idq, &ch)));
+                                    print(showi(chan_close(&ch, idp)));
+                                    print(showi(async_chan_recv(idq, &ch)));
+                                    print(showi(chan_destroy(&ch)));
+                                    var jp = task_join<St>(&tp);
+                                    match (jp) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                    var jq = task_join<St>(&tq);
+                                    match (jq) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(902); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(903); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(904); return 1; }
+            }
+        }
+        SyncErr(e) => { print(905); return 1; }
+    }
+    return 0;
+}

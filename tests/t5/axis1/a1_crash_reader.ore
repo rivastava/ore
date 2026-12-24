@@ -1,0 +1,14 @@
+// a1_crash_reader: process B (fresh process, same paths). ACKed rows
+// survive via WAL recovery; unacked row 99 is absent; integrity clean.
+// Unacked-absence is the adjudicated outcome (may-lose, never corrupt).
+#include "sql.ore"
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_crash.db", "build/t5/a1_crash.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 1"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 2"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 99"));
+    print(sql_exec(&mut db, &mut sess, "INTEGRITY"));
+    return 0;
+}

@@ -1,0 +1,7 @@
+module main;
+import "modules/math.ore" as arithmetic;
+
+fn main() -> int {
+    print(arithmetic::add(4, 6));
+    return 0;
+}

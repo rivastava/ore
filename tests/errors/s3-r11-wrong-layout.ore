@@ -1,0 +1,16 @@
+struct Pair {
+    left: int,
+    right: int,
+}
+
+struct Other {
+    left: int,
+    right: int,
+}
+
+extern "C" fn ore_pair_sum(pair: ptr<Pair>) -> int;
+
+fn main() -> int {
+    var other = Other(5, 7);
+    return ore_pair_sum(other);
+}

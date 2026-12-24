@@ -1,0 +1,10 @@
+// space-ref-to-raw: safe ref→raw conversion (provenance preserving)
+fn main() -> int {
+    var x = 5;
+    let p: ptr<int, Heap> = &x as ptr<int, Heap>;
+    let q: ptr<int, Heap> = p;
+    // copy and compare allowed in safe code
+    let eq = q == p;
+    print(eq);
+    return 0;
+}

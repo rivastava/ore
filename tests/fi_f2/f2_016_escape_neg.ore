@@ -1,0 +1,6 @@
+// FI-REQ-016 negative: returning reference to local must FAIL (escape).
+fn bad() -> &int {
+    var x = 0;
+    return &x;
+}
+fn main() -> int { return 0; }

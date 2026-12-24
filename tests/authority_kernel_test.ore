@@ -1,0 +1,71 @@
+#include "stdlib/arch.ore"
+extern fn arch_svc_auth_derive(parent: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_auth_revoke(target: int) -> int;
+extern fn arch_svc_auth_destroy(target: int) -> int;
+
+fn print_result(prefix: str, code: int) {
+    var i = 0;
+    var n = len(prefix);
+    while (i < n) {
+        arch_svc_putchar(code(prefix, i));
+        i = i + 1;
+    }
+    // print code as decimal
+    if (code < 0) {
+        arch_svc_putchar(45);
+        code = 0 - code;
+    }
+    if (code == 0) {
+        arch_svc_putchar(48);
+    } else {
+        var digits = new Arr(20);
+        var len2 = 0;
+        var tmp = code;
+        while (tmp > 0) {
+            digits[len2] = tmp % 10;
+            tmp = tmp / 10;
+            len2 = len2 + 1;
+        }
+        var j = len2 - 1;
+        while (j >= 0) {
+            arch_svc_putchar(48 + digits[j]);
+            j = j - 1;
+        }
+    }
+    arch_svc_putchar(10);
+}
+
+fn main() -> int {
+    // This is called as _main from the runtime's _start, but the task entry is _ore_task which will call this?
+    // For the test, we just run the checks and exit
+    var passed = 0;
+    var failed = 0;
+    // Test P1: valid derive from heap parent 5
+    var r1 = arch_svc_auth_derive(5, 1, 0x42000000, 0x42100000, 0, 0);
+    if (r1 >= 0) { passed = passed + 1; } else { failed = failed + 1; print_result("P1 fail ", r1); }
+    // Test N3: try to derive from heap with canDelegate 0's child - first create a child with canDelegate 0, then try to derive from it
+    // For now, just test that derive with wrong holder fails? Actually holder is target, actor is 1, so any holder is allowed
+    // Test N4: unknown parent
+    var r2 = arch_svc_auth_derive(999, 1, 0x42000000, 0x42100000, 0, 0);
+    if (r2 == -1) { passed = passed + 1; } else { failed = failed + 1; print_result("N4 fail ", r2); }
+    // Test N1: bounds amplification
+    var r3 = arch_svc_auth_derive(5, 1, 0x41000000, 0x42100000, 0, 0);
+    if (r3 == -1) { passed = passed + 1; } else { failed = failed + 1; print_result("N1 fail ", r3); }
+    // If we have a valid derived id, test revoke
+    if (r1 >= 0) {
+        var rev = arch_svc_auth_revoke(r1);
+        if (rev == 0) { passed = passed + 1; } else { failed = failed + 1; print_result("revoke fail ", rev); }
+        // Try to derive from revoked id (should fail)
+        var r4 = arch_svc_auth_derive(r1, 1, 0x42000000, 0x42010000, 0, 0);
+        if (r4 == -1) { passed = passed + 1; } else { failed = failed + 1; print_result("stale fail ", r4); }
+    }
+    print_result("PASSED ", passed);
+    print_result("FAILED ", failed);
+    return 0;
+}
+
+fn _ore_task() -> int {
+    main();
+    arch_svc_exit(0);
+    return 0;
+}

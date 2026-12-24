@@ -1,0 +1,12 @@
+// FI-REQ-027/032: closure argument order, 3-arg + capturing shapes.
+// Regression for the double-reversed closure param bug (front prepend +
+// lower prepend): t(1,2,3) printed 321, sk(10,3) printed 93.
+// Expected output: 123 107 (RC=0).
+fn main() -> int {
+    var t = fn(a: int, b: int, c: int) -> int captures[] { return a * 100 + b * 10 + c; };
+    print(t(1, 2, 3));
+    var k = 100;
+    var sk = fn(a: int, b: int) -> int captures[k] { return a - b + k; };
+    print(sk(10, 3));
+    return 0;
+}

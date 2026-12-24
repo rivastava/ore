@@ -1,0 +1,16 @@
+// r3_oob.ore — T1 R3 checked index failure, FREESTANDING ONLY.
+//
+// An out-of-bounds Vec access traps closed through the checked bounds
+// lane: the kernel task prints the bounds diagnostic and exits (134).
+// The gate asserts PRE + "index out of range" present and POST absent:
+// failure is loud, never a silent out-of-bounds read, never continuation.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    print("R3-OOB-PRE");
+    var v = vec_new_int();
+    vec_push_int(&mut v, 5);
+    let r = &v;
+    print(vec_get_int(r, 7));
+    print("R3-OOB-POST");
+    return 0;
+}

@@ -1,0 +1,8 @@
+// negative: u8 lane extract at index 16 (max 15) must fail closed.
+// Expected: RC!=0.
+fn main() -> int {
+    var a = v128_splat_u8(7);
+    print(v128_extract_u8(a, 16));
+    print("\n");
+    return 0;
+}

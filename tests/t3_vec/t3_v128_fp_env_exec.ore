@@ -1,0 +1,68 @@
+// S5 reconciliation finding A: FP-environment witness. Proves the
+// FPCR startup pin takes effect semantically: subnormal preservation
+// (would flush under FZ=1) and RNE int->float rounding (would differ
+// under any directed mode), with the `msr fpcr` pin asserted on the
+// artifact by the gate. Expected: T3-VEC-FPENV-MATCH + RC=0.
+fn check_lane(name: str, got: int, want: int) -> int {
+    if (got != want) {
+        print("MISMATCH ");
+        print(name);
+        print(": got ");
+        print(got);
+        print(" want ");
+        print(want);
+        print("\n");
+        return 1;
+    }
+    return 0;
+}
+fn lane32(w: int, i: int) -> int { return (w >> (i * 32)) & 4294967295; }
+
+fn main() -> int {
+    var bad = 0;
+    var zf = v128_splat_f32(0);
+    // ---- f32 subnormal preservation: lanes [0x00000001 x2, 0, 0].
+    // Under FZ==1 these flush to zero on add; the contract pins FZ==0.
+    var sub = v128_const_f32(4294967297, 0);
+    var e = new Arr(4);
+    v128_store_f32(e, v128_add_f32(sub, zf));
+    if (check_lane("sub32-0", lane32(e[0], 0), 1) != 0) { bad = 1; }
+    if (check_lane("sub32-1", lane32(e[0], 1), 1) != 0) { bad = 1; }
+    // fmul by 1.0 is exact: subnormal in, subnormal out.
+    var one = v128_splat_f32(1065353216);
+    v128_store_f32(e, v128_mul_f32(sub, one));
+    if (check_lane("submul32", lane32(e[0], 0), 1) != 0) { bad = 1; }
+    // ---- f64 subnormal preservation: lanes [0x1, 0x1].
+    var sub64 = v128_const_f64(1, 1);
+    var zd = v128_const_f64(0, 0);
+    var d = new Arr(4);
+    v128_store_f64(d, v128_add_f64(sub64, zd));
+    if (check_lane("sub64-0", d[0], 1) != 0) { bad = 1; }
+    if (check_lane("sub64-1", d[1], 1) != 0) { bad = 1; }
+    // ---- RNE int->float: 16777219 needs rounding (25-bit value).
+    // RNE (even) -> 0x4B800002; toward-zero -> 0x4B800001.
+    v128_store_f32(e, v128_scvtf_f32(v128_splat_i32(16777219)));
+    if (check_lane("rne32p", lane32(e[0], 0), 1266679810) != 0) { bad = 1; }
+    // Negative side splits RNE from toward-+inf: RNE -> 0xCB800002.
+    v128_store_f32(e, v128_scvtf_f32(v128_splat_i32(0 - 16777219)));
+    if (check_lane("rne32m", lane32(e[0], 0), 3414163458) != 0) { bad = 1; }
+    // ---- 64-bit convert direction: scvtf(-5) is exact negative;
+    // a scvtf/ucvtf swap would produce a huge positive instead.
+    // (-5.0 = 0xC014000000000000; halves compared: low 32 bits are 0.)
+    v128_store_f64(d, v128_scvtf_f64(v128_splat_i64(0 - 5)));
+    if (check_lane("s2d-neg5-lo", lane32(d[0], 0), 0) != 0) { bad = 1; }
+    if (check_lane("s2d-neg5-hi", lane32(d[0], 1), 3222536192) != 0) { bad = 1; }
+    // u64 max -> 2^64 (RNE) = 0x43F0000000000000; halves (0, 0x43F00000).
+    var big = new Arr(4);
+    big[0] = 0 - 1;
+    big[1] = 0 - 1;
+    v128_store_f64(d, v128_ucvtf_f64(v128_load_u64(big)));
+    if (check_lane("u2d-max-lo", lane32(d[0], 0), 0) != 0) { bad = 1; }
+    if (check_lane("u2d-max-hi", lane32(d[0], 1), 1139802112) != 0) { bad = 1; }
+    if (bad == 0) {
+        print("T3-VEC-FPENV-MATCH\n");
+    } else {
+        print("T3-VEC-FPENV-MISMATCH\n");
+    }
+    return bad;
+}

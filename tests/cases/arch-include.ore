@@ -1,0 +1,16 @@
+// arch-include.ore — regression: the M11.2 canonical arch boundary
+// (stdlib/arch.ore) must be includable from a program that does NOT live in
+// stdlib/ (ABI.md's include resolution: the including file's directory, then
+// the current directory). This program declares the whole typed arch
+// interface but calls nothing architectural, so it runs in every execution
+// mode — the splice alone is the thing under test. It exercises the CWD
+// fallback in the include expander that M11.2 added.
+#include "stdlib/arch.ore"
+
+fn main() -> int {
+    var x = 21;
+    var y = 7;
+    print(x / y);       // 3
+    print(x - y);       // 14
+    return 0;
+}

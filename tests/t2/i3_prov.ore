@@ -1,0 +1,119 @@
+// i3_prov.ore — I3 D13-A truthfulness in the ORE machine: the boot ramdisk
+// is read-only and non-persistent, so every durability leaf denies with
+// ReadOnly and the file-backend engine cannot even format. The same engine
+// runs over the volatile ram backend, where a commit is reported
+// TdbVolatile BY CONSTRUCTION — never an ACK. QEMU-only (the hosted medium
+// is writable by design; i1_prov is the RO-medium precedent).
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    // 1: create on the RO medium denies ReadOnly
+    var c = vfs_create("build/t2/i3_prov.bin", cap_root(2));
+    match (c) {
+        Ok(h) => {
+            var cc = vfs_close(h);
+            tdb_fail("FAIL create");
+        }
+        Err(e) => {
+            match (e) {
+                ReadOnly => { np = np + 1; }
+                _ => { tdb_fail("FAIL createE"); }
+            }
+        }
+    }
+    // 2: open_write denies ReadOnly
+    var w = vfs_open_write("tests/t2/i3_prov.ore", cap_root(2));
+    match (w) {
+        Ok(h2) => {
+            var cc2 = vfs_close(h2);
+            tdb_fail("FAIL openwrite");
+        }
+        Err(e2) => {
+            match (e2) {
+                ReadOnly => { np = np + 1; }
+                _ => { tdb_fail("FAIL openwriteE"); }
+            }
+        }
+    }
+    // 3: sync on a live RO handle denies ReadOnly (a "flush" that cannot
+    //    reach a durable medium never reports success)
+    var r = vfs_open("tests/t2/i3_prov.ore", cap_root(2));
+    match (r) {
+        Ok(h3) => {
+            var sy = vfs_sync(&h3);
+            match (sy) {
+                Ok(x) => { tdb_fail("FAIL syncok"); }
+                Err(e3) => {
+                    match (e3) {
+                        ReadOnly => { np = np + 1; }
+                        _ => { tdb_fail("FAIL syncokE"); }
+                    }
+                }
+            }
+            var c3 = vfs_close(h3);
+            match (c3) {
+                Ok(x2) => { np = np + 1; }
+                Err(e4) => { tdb_fail("FAIL close"); }
+            }
+        }
+        Err(e5) => { tdb_fail("FAIL open"); }
+    }
+    // 4: file-backend engine cannot format on a read-only medium
+    var db = sto_db_file("build/t2/i3_prov.db", "build/t2/i3_prov.wal");
+    var o = sto_open(&mut db);
+    match (o) {
+        StOk(a) => { tdb_fail("FAIL fmt"); }
+        StErr(e6) => {
+            match (e6) {
+                TdbReadOnly => { np = np + 1; }
+                _ => { tdb_fail("FAIL fmtE"); }
+            }
+        }
+    }
+    // 5: the same engine over the volatile ram backend: logical behavior
+    //    works, and the commit outcome is TdbVolatile, never an ACK.
+    var db2 = sto_db_ram(16, 131072);
+    if (sto_ram_bounds_ok(16, 131072) == 1) { np = np + 1; } else { tdb_fail("FAIL ramI"); }
+    var o2 = sto_open(&mut db2);
+    match (o2) {
+        StOk(a2) => { np = np + 1; }
+        StErr(e8) => { tdb_fail("FAIL ramOpen"); }
+    }
+    var b = sto_begin(&mut db2);
+    var tx = 0;
+    match (b) {
+        StOk(t) => { tx = t; np = np + 1; }
+        StErr(e9) => { tdb_fail("FAIL begin"); }
+    }
+    var ins = sto_btree_insert(&mut db2, tx, 7, 700);
+    match (ins) {
+        StOk(x4) => { np = np + 1; }
+        StErr(e10) => { tdb_fail("FAIL insert"); }
+    }
+    var cv = sto_commit_volatile(&mut db2, tx);
+    match (cv) {
+        StOk(v) => { tdb_fail("FAIL volack"); }
+        StErr(e11) => {
+            match (e11) {
+                TdbVolatile => { np = np + 1; }
+                _ => { tdb_fail("FAIL volE"); }
+            }
+        }
+    }
+    var f = sto_btree_find(&mut db2, 7);
+    match (f) {
+        StOk(v2) => {
+            if (v2 == 700) { np = np + 1; } else { tdb_fail("FAIL findV"); }
+        }
+        StErr(e12) => { tdb_fail("FAIL find"); }
+    }
+    print("I3-PROV-OK");
+    print(np);
+    return 0;
+}

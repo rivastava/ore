@@ -68,7 +68,11 @@ pub fn optimize(ir: &mut IrProgram) {
 // Observable pass pipeline. `observe` is called after every optimizer phase
 // with the phase name and the current (post-pass) IR. The default observer is
 // a no-op; --verify-passes uses a semantic bisector here.
+// Pass-boundary IR verification: verify(before) -> pass -> verify(after).
+// verify_program is a no-op unless ORE_VERIFY_IR=1 or debug build, but when
+// enabled it must catch the pass that produced malformed IR immediately.
 pub fn optimize_with(ir: &mut IrProgram, observe: &mut dyn FnMut(&IrProgram, &str)) {
+    verify_program(ir, "entry");
     let mut sem = SemanticCheck::new(ir);
     inline_functions(ir);
     verify_program(ir, "inline");
@@ -1598,11 +1602,21 @@ fn opt_fn(f: &mut Function) {
         let mut known: HashMap<VReg, Known> = HashMap::new();
         let mut out: Vec<Inst> = Vec::with_capacity(block.insts.len());
         for inst in std::mem::take(&mut block.insts) {
+            // width-changing moves (int U8->Int, float F32<->Float) are not pure copies;
+            // rewriting them via const/copy propagation would lose the conversion and break
+            // width-exact verification and float bit patterns
+            if let Inst::Move { dst, src } = &inst {
+                if f.vreg_ty.get(dst) != f.vreg_ty.get(src) {
+                    record_defs(&inst, &mut known);
+                    out.push(inst);
+                    continue;
+                }
+            }
             // rewrite operands via known copies/consts
             let rw = rewrite_inst(&inst, &known);
             match rw {
                 Some(Inst::Move { dst, src }) => {
-                    // record copy: dst holds whatever src holds
+                    // record copy: dst holds whatever src holds (same type, checked above)
                     let k = known.get(&src).cloned().unwrap_or(Known::Copy(src));
                     known.insert(dst, k);
                     out.push(Inst::Move { dst, src });

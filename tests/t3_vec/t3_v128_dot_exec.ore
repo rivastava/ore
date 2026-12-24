@@ -1,0 +1,39 @@
+// real-consumer pressure: dot product composed from vector
+// multiply + lane-sequential integer reduction, checked against an
+// independent scalar oracle computed with plain integer arithmetic.
+// Exercises VBin/VConst/VRed composition end to end (no hand-built IR).
+// Expected: T3-VEC-DOT-MATCH + RC=0.
+fn main() -> int {
+    var bad = 0;
+    // a=[1,2,3,4], b=[5,6,7,8] as u32x4 (64-bit halves: lo=l1*2^32+l0).
+    var a = v128_const_u32(8589934593, 17179869187);
+    var b = v128_const_u32(25769803781, 34359738375);
+    var prod = v128_mul_u32(a, b);
+    var dot = v128_redadd_u32(prod);
+    // Scalar oracle: 1*5 + 2*6 + 3*7 + 4*8 = 70.
+    var want = 1 * 5 + 2 * 6 + 3 * 7 + 4 * 8;
+    if (dot != want) {
+        print("MISMATCH dot got ");
+        print(dot);
+        print(" want ");
+        print(want);
+        print("\n");
+        bad = 1;
+    }
+    // Second consumer: squared-length of [3,4,0,0] = 9 + 16 = 25.
+    var c = v128_const_u32(17179869187, 0);
+    var sq = v128_mul_u32(c, c);
+    var len2 = v128_redadd_u32(sq);
+    if (len2 != 25) {
+        print("MISMATCH len2 got ");
+        print(len2);
+        print("\n");
+        bad = 1;
+    }
+    if (bad == 0) {
+        print("T3-VEC-DOT-MATCH\n");
+    } else {
+        print("T3-VEC-DOT-MISMATCH\n");
+    }
+    return bad;
+}

@@ -1,0 +1,262 @@
+#include "stdlib/arch.ore"
+extern fn arch_svc_alloc(size: int) -> int;
+extern fn arch_svc_free(base: int, size: int) -> int;
+extern fn arch_svc_open_auth(path: str, authId: int) -> int;
+extern fn arch_svc_read_auth(handle: int, buf: int, len: int) -> int;
+extern fn arch_svc_lseek_auth(handle: int, off: int, whence: int) -> int;
+extern fn arch_svc_close_auth(handle: int) -> int;
+extern fn arch_svc_auth_destroy(target: int) -> int;
+extern fn arch_svc_putchar(c: int) -> int;
+extern fn arch_mmio_read8(addr: int) -> int;
+extern fn arch_svc_dyn_alloc(parent: int, holder: int, size: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_dyn_map(authId: int, vaddr: int, size: int, rights: int) -> int;
+extern fn arch_svc_auth_derive(parent: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int;
+fn print_str(s: str) {
+    var i = 0;
+    var n = len(s);
+    while (i < n) { arch_svc_putchar(code(s, i)); i = i + 1; }
+}
+fn print_int(v: int) {
+    if (v < 0) { arch_svc_putchar(45); v = 0 - v; }
+    if (v == 0) { arch_svc_putchar(48); return; }
+    if (v >= 10) { print_int(v / 10); }
+    arch_svc_putchar(48 + (v % 10));
+}
+fn check(name: str, cond: bool) -> int {
+    if (cond) { print_str("PASS "); print_str(name); print_str("\n"); return 1; } else { print_str("FAIL "); print_str(name); print_str("\n"); return 0; }
+}
+fn file_good(handle: int, buf: int) -> int {
+    var s = arch_svc_lseek_auth(handle, 0, 0);
+    if (s != 0) { return 0; }
+    var n = arch_svc_read_auth(handle, buf, 5);
+    if (n != 5) { return 0; }
+    if (arch_mmio_read8(buf) != 71) { return 0; }
+    if (arch_mmio_read8(buf+1) != 79) { return 0; }
+    if (arch_mmio_read8(buf+2) != 79) { return 0; }
+    if (arch_mmio_read8(buf+3) != 68) { return 0; }
+    if (arch_mmio_read8(buf+4) != 53) { return 0; }
+    return 1;
+}
+fn heap_zero() -> int {
+    if (arch_mmio_read8(0x43000000) == 0) { return 1; }
+    return 0;
+}
+fn main() -> int { return 0; }
+fn _ore_task() -> int {
+    var realpath = "tests/real.ore";
+    var passed = 0;
+    var total = 0;
+    var buf = arch_svc_alloc(4096);
+    if (buf == 0) { print_str("FAIL buf alloc\n"); while(true){} }
+    total = total + 1;
+    var h1 = arch_svc_open_auth(realpath, 0);
+    // Handles are positive monotonic ids (starting at 1); any negative is
+    // a denial (-5), not-found (-2), or mechanism failure — never success.
+    if (check("open auto backing", h1 > 0) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var h2 = arch_svc_open_auth(realpath, 22);
+    if (check("open explicit backing 22", h2 > 0) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var n = arch_svc_read_auth(h1, buf, 5);
+    var ok = 0;
+    if (n == 5) {
+        if (arch_mmio_read8(buf) == 71 && arch_mmio_read8(buf+1) == 79) { ok = 1; }
+    }
+    if (check("read_auth", ok == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var pos = arch_svc_lseek_auth(h1, 0, 0);
+    if (check("lseek_auth 0", pos == 0) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var cnt = 0;
+    var h4 = -1; var h5 = -1; var h6 = -1; var h7 = -1; var h8 = -1; var h9 = -1;
+    var h10 = -1; var h11 = -1; var h12 = -1; var h13 = -1; var h14 = -1; var h15 = -1; var h16 = -1; var h17 = -1;
+    var i = 0;
+    while (i < 14) {
+        var h = arch_svc_open_auth(realpath, 0);
+        if (h == -1) { break; }
+        if (cnt == 0) { h4 = h; } else if (cnt == 1) { h5 = h; } else if (cnt == 2) { h6 = h; } else if (cnt == 3) { h7 = h; }
+        else if (cnt == 4) { h8 = h; } else if (cnt == 5) { h9 = h; } else if (cnt == 6) { h10 = h; }
+        else if (cnt == 7) { h11 = h; } else if (cnt == 8) { h12 = h; } else if (cnt == 9) { h13 = h; }
+        else if (cnt == 10) { h14 = h; } else if (cnt == 11) { h15 = h; } else if (cnt == 12) { h16 = h; } else if (cnt == 13) { h17 = h; }
+        cnt = cnt + 1; i = i + 1;
+    }
+    var h_full = arch_svc_open_auth(realpath, 0);
+    var cap_ok = 0;
+    if (h_full == -1 && cnt == 14) {
+        var n2 = arch_svc_read_auth(h1, buf, 5);
+        if (n2 == 5) { cap_ok = 1; }
+    }
+    if (h4 != -1) { arch_svc_close_auth(h4); } if (h5 != -1) { arch_svc_close_auth(h5); }
+    if (h6 != -1) { arch_svc_close_auth(h6); } if (h7 != -1) { arch_svc_close_auth(h7); }
+    if (h8 != -1) { arch_svc_close_auth(h8); } if (h9 != -1) { arch_svc_close_auth(h9); }
+    if (h10 != -1) { arch_svc_close_auth(h10); } if (h11 != -1) { arch_svc_close_auth(h11); }
+    if (h12 != -1) { arch_svc_close_auth(h12); } if (h13 != -1) { arch_svc_close_auth(h13); }
+    if (h14 != -1) { arch_svc_close_auth(h14); } if (h15 != -1) { arch_svc_close_auth(h15); }
+    if (h16 != -1) { arch_svc_close_auth(h16); } if (h17 != -1) { arch_svc_close_auth(h17); }
+    if (check("capacity atomicity", cap_ok == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var close_ok = arch_svc_close_auth(h1);
+    var h3 = arch_svc_open_auth(realpath, 0);
+    if (check("handle monotonic", close_ok == 0 && h3 != -1 && h3 != h1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var bad_close = arch_svc_close_auth(9999);
+    if (check("close invalid handle", bad_close == -1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var heap_id = arch_svc_dyn_alloc(5, 3, 4096, 0, 0);
+    var heap_setup_ok = 0;
+    if (heap_id != -1) {
+        var mr = arch_svc_dyn_map(heap_id, 0x43000000, 4096, 0);
+        if (mr == 0 && heap_zero() == 1 && file_good(h2, buf) == 1) { heap_setup_ok = 1; }
+    }
+    if (check("heap setup for X-matrix", heap_setup_ok == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var bf = file_good(h2, buf);
+    var bh = heap_zero();
+    print_str("X1 HEAP->FILE principal=3 auth=");
+    print_int(heap_id);
+    print_str(" root=0x43000000 service=open_auth result=");
+    var r1 = arch_svc_open_auth("tests/real.ore", heap_id);
+    print_int(r1);
+    print_str(" before_file=");
+    print_int(bf);
+    print_str(" before_heap=");
+    print_int(bh);
+    var af = file_good(h2, buf);
+    var ah = heap_zero();
+    print_str(" after_file=");
+    print_int(af);
+    print_str(" after_heap=");
+    print_int(ah);
+    print_str("\n");
+    var ok1 = 0;
+    if (r1 == -5 && bf == 1 && bh == 1 && af == 1 && ah == 1) { ok1 = 1; }
+    if (check("X1 HEAP->FILE", ok1 == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    bf = file_good(h2, buf);
+    bh = heap_zero();
+    print_str("X2 HEAP->UART principal=3 auth=");
+    print_int(heap_id);
+    print_str(" root=0x43000000 service=auth_derive result=");
+    var r2 = arch_svc_auth_derive(heap_id, 3, 0x09000000, 0x09001000, 3, 0);
+    print_int(r2);
+    print_str(" before_file=");
+    print_int(bf);
+    print_str(" before_heap=");
+    print_int(bh);
+    af = file_good(h2, buf);
+    ah = heap_zero();
+    print_str(" after_file=");
+    print_int(af);
+    print_str(" after_heap=");
+    print_int(ah);
+    print_str("\n");
+    var ok2 = 0;
+    if (r2 == -1 && bf == 1 && bh == 1 && af == 1 && ah == 1) { ok2 = 1; }
+    if (check("X2 HEAP->UART", ok2 == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    bf = file_good(h2, buf);
+    bh = heap_zero();
+    print_str("X3 FILE->MEMORY principal=3 auth=22 root=0x40800000 service=dyn_map result=");
+    var r3 = arch_svc_dyn_map(22, 0x43002000, 4096, 0);
+    print_int(r3);
+    print_str(" before_file=");
+    print_int(bf);
+    print_str(" before_heap=");
+    print_int(bh);
+    af = file_good(h2, buf);
+    ah = heap_zero();
+    print_str(" after_file=");
+    print_int(af);
+    print_str(" after_heap=");
+    print_int(ah);
+    print_str("\n");
+    var ok3 = 0;
+    if (r3 == -1 && bf == 1 && bh == 1 && af == 1 && ah == 1) { ok3 = 1; }
+    if (check("X3 FILE->MEMORY", ok3 == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    bf = file_good(h2, buf);
+    bh = heap_zero();
+    print_str("X4 FILE->UART principal=3 auth=22 root=0x40800000 service=auth_derive result=");
+    var r4 = arch_svc_auth_derive(22, 3, 0x09000000, 0x09001000, 3, 0);
+    print_int(r4);
+    print_str(" before_file=");
+    print_int(bf);
+    print_str(" before_heap=");
+    print_int(bh);
+    af = file_good(h2, buf);
+    ah = heap_zero();
+    print_str(" after_file=");
+    print_int(af);
+    print_str(" after_heap=");
+    print_int(ah);
+    print_str("\n");
+    var ok4 = 0;
+    if (r4 == -1 && bf == 1 && bh == 1 && af == 1 && ah == 1) { ok4 = 1; }
+    if (check("X4 FILE->UART", ok4 == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    bf = file_good(h2, buf);
+    bh = heap_zero();
+    print_str("X5 UART->MEMORY principal=3 auth=9 root=0x09000000 service=dyn_map result=");
+    var r5 = arch_svc_dyn_map(9, 0x43003000, 4096, 0);
+    print_int(r5);
+    print_str(" before_file=");
+    print_int(bf);
+    print_str(" before_heap=");
+    print_int(bh);
+    af = file_good(h2, buf);
+    ah = heap_zero();
+    print_str(" after_file=");
+    print_int(af);
+    print_str(" after_heap=");
+    print_int(ah);
+    print_str("\n");
+    var ok5 = 0;
+    if (r5 == -1 && bf == 1 && bh == 1 && af == 1 && ah == 1) { ok5 = 1; }
+    if (check("X5 UART->MEMORY", ok5 == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    bf = file_good(h2, buf);
+    bh = heap_zero();
+    print_str("X6 UART->FILE principal=3 auth=9 root=0x09000000 service=open_auth result=");
+    var r6 = arch_svc_open_auth("tests/real.ore", 9);
+    print_int(r6);
+    print_str(" before_file=");
+    print_int(bf);
+    print_str(" before_heap=");
+    print_int(bh);
+    af = file_good(h2, buf);
+    ah = heap_zero();
+    print_str(" after_file=");
+    print_int(af);
+    print_str(" after_heap=");
+    print_int(ah);
+    print_str("\n");
+    var ok6 = 0;
+    if (r6 == -5 && bf == 1 && bh == 1 && af == 1 && ah == 1) { ok6 = 1; }
+    if (check("X6 UART->FILE", ok6 == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var rev = arch_svc_auth_destroy(22);
+    var stale_ok = 0;
+    if (rev == 0) {
+        var n3 = arch_svc_read_auth(h2, buf, 5);
+        var n4 = arch_svc_read_auth(h3, buf, 5);
+        if (n3 == -1 && n4 == -1) { stale_ok = 1; }
+    }
+    if (check("destroy backing -> stale", stale_ok == 1) == 1) { passed = passed + 1; }
+    total = total + 1;
+    var h_after = arch_svc_open_auth(realpath, 0);
+    if (check("open after destroy fails", h_after == -5) == 1) { passed = passed + 1; }
+    print_str("TOTAL ");
+    print_int(total);
+    print_str(" PASSED ");
+    print_int(passed);
+    print_str("\n");
+    if (passed == total) {
+        print_str("M13.5-FILE-AUTH PASS\n");
+        print_str("X-MATRIX PASS\n");
+    } else {
+        print_str("M13.5-FILE-AUTH FAIL\n");
+        print_str("X-MATRIX FAIL\n");
+    }
+    while (true) {}
+    return 0;
+}

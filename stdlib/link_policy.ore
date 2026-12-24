@@ -1,0 +1,730 @@
+fn link_decimal(v: int) -> str {
+    if (v == 0) { return "0"; }
+    var neg = 0;
+    var x = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    var buf = "00000000000000000000";
+    var i = 20;
+    while (x > 0) {
+        i = i - 1;
+        var d = x % 10;
+        buf = cat(slice(buf, 0, i), cat(slice("0123456789", d, d + 1), slice(buf, i + 1, 20)));
+        x = x / 10;
+    }
+    var out = slice(buf, i, 20);
+    if (neg == 1) { out = cat("-", out); }
+    return out;
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Hosted Mach-O policy. Both passes read the exact objects supplied to ld.
+// A shim's undefined externals belong to libSystem unless another shim
+// supplies them. Binding one of them to an ordinary input changes the ABI.
+struct LinkSymbol {
+    name: str,
+    owner: str,
+    stub:int,
+    lane: int,
+    rel: int,
+    shim_owner: int,
+    shim_import: int,
+    imported_by: str,
+    emitted: int,
+    left: ptr<LinkSymbol>,
+    right: ptr<LinkSymbol>,
+    next: ptr<LinkSymbol>,
+}
+// A contribution has one fixed offset within each admitted output section.
+struct LinkSegment { index:int, vm:int, mem:int, file:int, files:int, next:ptr<LinkSegment>, }
+struct LinkImage {
+    path: str,
+    shim: int,
+    final_image: int,
+    text: int,
+    text_addr: int,
+    text_off: int,
+    text_size: int,
+    data: int, data_addr: int, data_off: int, data_size: int,
+    ta: int, da: int, tb: int, db: int,
+    entry_off: int,
+    symtab: int,
+    tq:int, dq:int, stubq:int, gotq:int, fixq:int, base:int,
+    raw:ptr, bytes:int, marks:ptr, count:int, consumed:int,
+    segs:ptr<LinkSegment>, nseg:int,
+
+}
+
+struct LinkPart {
+    path: str, text: int, tsize: int, data: int, dsize: int, image:ptr<LinkImage>, next: ptr<LinkPart>,
+}
+struct LinkPlan {
+    entry: str,
+    root: ptr<LinkSymbol>,
+    symbols: ptr<LinkSymbol>,
+    first: ptr<LinkPart>, last: ptr<LinkPart>, tc: int, dc: int,
+}
+
+fn link_die(msg: str) {
+    var line = cat("ore_link: ", cat(msg, "\n"));
+    write_bytes(line, len(line));
+    exit(1);
+}
+
+// Lookup uses hash bits for routing only. Equality always compares the
+// complete case-sensitive symbol, including after a hash collision.
+// H11 compiler/linker bootstrap imports plus the two frozen clock-shim
+// calls. Foreign S3 providers may define additional symbols in supplied
+// object files; unknown imports must not be satisfied from ambient SDKs.
+fn link_runtime_import(name:str)->int {
+    if(strcmp(name,"___error")==0){return 1;}
+    if(strcmp(name,"_close")==0){return 1;}
+    if(strcmp(name,"_creat")==0){return 1;}
+    if(strcmp(name,"_exit")==0){return 1;}
+    if(strcmp(name,"_free")==0){return 1;}
+    if(strcmp(name,"_fsync")==0){return 1;}
+    if(strcmp(name,"_ftruncate")==0){return 1;}
+    if(strcmp(name,"_lseek")==0){return 1;}
+    if(strcmp(name,"_mach_absolute_time")==0){return 1;}
+    if(strcmp(name,"_mach_timebase_info")==0){return 1;}
+    if(strcmp(name,"_malloc")==0){return 1;}
+    if(strcmp(name,"_malloc_size")==0){return 1;}
+    if(strcmp(name,"_open")==0){return 1;}
+    if(strcmp(name,"_posix_memalign")==0){return 1;}
+    if(strcmp(name,"_printf")==0){return 1;}
+    if(strcmp(name,"_putchar")==0){return 1;}
+    if(strcmp(name,"_read")==0){return 1;}
+    if(strcmp(name,"_realloc")==0){return 1;}
+    if(strcmp(name,"_strcmp")==0){return 1;}
+    if(strcmp(name,"_strlen")==0){return 1;}
+    if(strcmp(name,"_write")==0){return 1;}
+    return 0;
+}
+fn link_intern(plan: LinkPlan, name: str) -> ptr<LinkSymbol> {
+    var h = 5381;
+    var i = 0;
+    var n = len(name);
+    while (i < n) {
+        h = (h * 33 + code(name, i)) % 2147483647;
+        i = i + 1;
+    }
+    var cur = plan.root;
+    var prev: ptr<LinkSymbol> = null;
+    var bit = 0;
+    while (cur != null) {
+        if (strcmp(cur.name, name) == 0) { return cur; }
+        prev = cur;
+        bit = h % 2;
+        h = h / 2;
+        if (bit == 0) { cur = cur.left; } else { cur = cur.right; }
+    }
+    var sym = LinkSymbol(name, "", 0, 0, 0, 0, 0, "", 0, null, null, plan.symbols);
+    plan.symbols = sym;
+    if (prev == null) { plan.root = sym; }
+    else if (bit == 0) { prev.left = sym; }
+    else { prev.right = sym; }
+    return sym;
+}
+
+// All file offsets and table sizes in the supported format are u32.
+// Arithmetic on their products is widened to int before bounds checks.
+fn link_u32(b: Slice<u8>, i: int) -> int {
+    return (b[i] as int) + (b[i+1] as int)*256 + (b[i+2] as int)*65536 + (b[i+3] as int)*16777216;
+}
+fn link_u64(b: Slice<u8>, i: int) -> int {
+    return link_u32(b,i) + link_u32(b,i+4)*4294967296;
+}
+fn link_name(b: Slice<u8>, pos: int, limit: int) -> str {
+    var p = pos;
+    while (p < limit) {
+        if ((b[p] as int) == 0) { break; }
+        p = p + 1;
+    }
+    if (p == limit || p == pos) { link_die("invalid Mach-O name"); }
+    var n = p - pos;
+    var a = new Arr((n + 8) / 8);
+    var buf = slice_from_ptr(ptr<u8>(a), n + 1);
+    var i = 0;
+    while (i < n) { buf[i] = b[pos+i]; i = i + 1; }
+    buf[n] = 0 as u8;
+    return text_term(a as int, n);
+}
+
+
+fn link_segment(img: LinkImage, b: Slice<u8>, pos: int, size: int, first: int) -> int {
+    if (size < 72) { link_die("short segment command"); }
+    if(img.final_image==1){
+        var vm=link_u64(b,pos+24);var mem=link_u64(b,pos+32);var off=link_u64(b,pos+40);var fs=link_u64(b,pos+48);
+        if(vm<0 || mem<0 || off<0 || fs<0 || fs>mem || off>slice_len(b) || fs>slice_len(b)-off){link_die("invalid final segment bounds");}
+        if(vm>0x3fffffffffff || mem>0x3fffffffffff-vm){link_die("segment virtual bounds exceed supported image");}
+        var old=img.segs;
+        while(old!=null){
+            if(mem!=0 && old.mem!=0 && vm<old.vm+old.mem && old.vm<vm+mem){link_die("overlapping segment virtual mappings");}
+            if(fs!=0 && old.files!=0 && off<old.file+old.files && old.file<off+fs){link_die("overlapping segment file mappings");}
+            old=old.next;
+        }
+        var sg=LinkSegment(img.nseg,vm,mem,off,fs,img.segs);img.segs=sg;img.nseg=img.nseg+1;
+        if(strcmp(link_name(b,pos+8,pos+24),"__TEXT")==0){
+            if(img.base!=0 || off!=0 || vm==0){link_die("invalid image base");}img.base=vm;
+        }
+    }
+    var count = link_u32(b,pos+64);
+    if (72 + count * 80 != size) { link_die("section count mismatch"); }
+    var i = 0;
+    while (i < count) {
+        var q = pos + 72 + i*80;
+        var section = link_name(b,q,q+16);
+        var seg = link_name(b,q+16,q+32);
+        if (strcmp(seg,"__TEXT") == 0 && strcmp(section,"__text") == 0) {
+            if (img.text != 0) { link_die("duplicate text section"); }
+            img.text = first + i; img.tq=q;
+            img.text_addr = link_u64(b,q+32);
+            img.text_size = link_u64(b,q+40);
+            img.ta = link_u32(b,q+52);
+            img.text_off = link_u32(b,q+48);
+            if (img.text_size < 0 || img.text_size > slice_len(b) - img.text_off) { link_die("invalid text extent"); }
+        }
+        if (strcmp(seg,"__DATA") == 0 && strcmp(section,"__data") == 0) {
+            if (img.data != 0) { link_die("duplicate data section"); }
+            img.data = first+i; img.dq=q;
+            img.data_addr = link_u64(b,q+32); img.data_size = link_u64(b,q+40);
+            img.data_off = link_u32(b,q+48); img.da = link_u32(b,q+52);
+            if (img.data_size < 0 || img.data_size > slice_len(b)-img.data_off) { link_die("invalid data extent"); }
+        }
+        if(img.final_image==1 && (first+i==img.text || first+i==img.data || strcmp(section,"__stubs")==0 || strcmp(section,"__got")==0)){
+            var segp=img.segs;var sa=link_u64(b,q+32);var sz=link_u64(b,q+40);var so=link_u32(b,q+48);
+            var prot=link_u32(b,pos+60);var hdr=link_name(b,pos+8,pos+24);
+            if(strcmp(hdr,seg)!=0 || sa-segp.vm!=so-segp.file){link_die("section VM mapping disagrees with its file bytes");}
+            link_guard(so-segp.file,sz,segp.files);link_guard(sa-segp.vm,sz,segp.mem);
+            if(first+i==img.text || strcmp(section,"__stubs")==0){
+                if((prot & 7)!=5){link_die("text is not mapped read/execute only");}
+            }else{if((prot & 4)!=0 || (prot & 1)==0){link_die("data has incompatible mapping protections");}}
+        }
+        if(img.final_image==1 && strcmp(section,"__stubs")==0 && strcmp(seg,"__TEXT")==0){
+            if(img.stubq!=0){link_die("duplicate stub section");}img.stubq=q;
+        }
+        if(img.final_image==1 && strcmp(section,"__got")==0){
+            if(strcmp(seg,"__DATA")!=0 && strcmp(seg,"__DATA_CONST")!=0){link_die("invalid GOT segment");}
+            if(img.gotq!=0){link_die("duplicate GOT");}img.gotq=q;
+        }
+        if (img.final_image == 0 && first+i != img.text && first+i != img.data && link_u64(b,q+40) != 0) {
+            link_die(cat("unsupported input section in frozen hosted plan: ",section));
+        }
+        if (img.final_image == 1 && strcmp(seg,"__DATA") == 0 && strcmp(section,"__data") == 0 && img.text == 0) {
+            link_die("final binary section order diverged (want __TEXT,__text before __DATA,__data)");
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn link_commands(img: LinkImage, b: Slice<u8>) -> int {
+    if (slice_len(b) < 32) { link_die(cat("not a 64-bit Mach-O object: ", img.path)); }
+    if (link_u32(b,0) != 0xfeedfacf) { link_die(cat("not a 64-bit Mach-O object: ", img.path)); }
+    if (link_u32(b,4) != 16777228) { link_die(cat("expected arm64: ", img.path)); }
+    if (link_u32(b,12) != 1 + img.final_image) { link_die(cat("unexpected Mach-O filetype: ", img.path)); }
+    var n = link_u32(b,16);
+    var end = 32 + link_u32(b,20);
+    if (end > slice_len(b)) { link_die("truncated load commands"); }
+    var p = 32;
+    var sections = 0;
+    var dylibs = 0;
+    var versions = 0;
+    var i = 0;
+    while (i < n) {
+        if (p+8 > end) { link_die("truncated load command"); }
+        var cmd = link_u32(b,p);
+        var size = link_u32(b,p+4);
+        if (size < 8 || size % 8 != 0 || p + size > end) { link_die("invalid load command extent"); }
+        if (cmd == 25) {
+            sections = sections + link_segment(img,b,p,size,sections+1);
+        } else if (cmd == 2) {
+            if (size != 24 || img.symtab != 0) { link_die("invalid symbol table command"); }
+            img.symtab = p;
+        } else if (cmd == 0x80000028) {
+            if (size != 24 || img.entry_off != -1 || img.final_image == 0) { link_die("invalid LC_MAIN"); }
+            img.entry_off = link_u64(b,p+8);
+            if (img.entry_off < 0 || img.entry_off >= slice_len(b)) { link_die("entry offset out of bounds"); }
+        } else if(cmd==0x80000034){
+            if(img.final_image!=1 || size!=16 || img.fixq!=0){link_die("invalid chained fixups command");}img.fixq=p;
+        } else if (cmd == 50 && img.final_image == 1) {
+            if (size < 24) { link_die("truncated LC_BUILD_VERSION"); }
+            if (link_u32(b,p+8) != 1 || link_u32(b,p+12) != 0x1a0000 || link_u32(b,p+16) != 0x1a0100) {
+                link_die("frozen-plan drift: want macos 26.0/26.1");
+            }
+            versions = versions + 1;
+        } else if (cmd == 12) {
+            if (size < 24 || img.final_image == 0) { link_die("invalid LC_LOAD_DYLIB"); }
+            var start = link_u32(b,p+8);
+            if (start < 24 || start >= size) { link_die("invalid library name offset"); }
+            if (strcmp(link_name(b,p+start,p+size),"/usr/lib/libSystem.B.dylib") != 0) { link_die("final binary dylib closure diverged from plan"); }
+            dylibs = dylibs + 1;
+        } else if (cmd == 0x80000018 || cmd == 0x8000001f || cmd == 0x80000023 || cmd == 0x20 || cmd == 0x27 || cmd == 0x2d) {
+            link_die("unsupported dynamic link command");
+        }
+        p = p + size;
+        i = i + 1;
+    }
+    if (p != end || img.symtab == 0) { link_die("incomplete Mach-O commands"); }
+    if (img.final_image == 1) {
+        if (img.text == 0 || img.entry_off < 0 || dylibs != 1 || versions != 1) { link_die("missing or duplicate final link metadata"); }
+    }
+    return sections;
+}
+
+fn link_align(at: int, pow: int) -> int {
+    if (pow < 0 || pow > 30 || at < 0 || at > 0xffffffff) { link_die("section alignment or extent out of range"); }
+    var alignment = 1 << pow;
+    return ((at + alignment - 1) / alignment) * alignment;
+}
+fn link_place(plan: LinkPlan, img: LinkImage) {
+    if (img.final_image == 1) {
+        if (img.text_size < plan.tc || img.data_size < plan.dc) { link_die("final binary truncates a planned section"); }
+        return;
+    }
+    img.tb=plan.tc; img.db=plan.dc;
+    if (img.text != 0 && img.text_size != 0) {
+        img.tb=link_align(plan.tc,img.ta); plan.tc=img.tb+img.text_size;
+    }
+    if (img.data != 0 && img.data_size != 0) {
+        img.db=link_align(plan.dc,img.da); plan.dc=img.db+img.data_size;
+    }
+    if (plan.tc>0xffffffff || plan.dc>0xffffffff) {link_die("section exceeds hosted object limit");}
+    var part=LinkPart(img.path,img.tb,img.text_size,img.db,img.data_size,img,null);
+    if (plan.last == null) {plan.first=part;} else {plan.last.next=part;}
+    plan.last=part;
+}
+fn link_symbols(plan: LinkPlan, img: LinkImage, b: Slice<u8>, sections: int) {
+    var sym = link_u32(b,img.symtab+8);
+    var count = link_u32(b,img.symtab+12);
+    var names = link_u32(b,img.symtab+16);
+    var limit = names + link_u32(b,img.symtab+20);
+    if (sym + count*16 > names || limit > slice_len(b)) { link_die("invalid symbol or string table extent"); }
+    var i = 0;
+    while (i < count) {
+        var p = sym + i*16;
+        i = i + 1;
+        var kind = b[p+4] as int;
+        if (kind % 2 == 1) {
+            var off = names + link_u32(b,p);
+            if (off >= limit) { link_die("invalid symbol name offset"); }
+            var name = link_name(b,off,limit);
+            var s = link_intern(plan,name);
+            var sec = b[p+5] as int;
+            var value = link_u64(b,p+8);
+            if ((b[p+6] as int) >= 64) { link_die(cat("unsupported symbol attributes: ", name)); }
+            if (kind == 1 && value == 0 && sec == 0) {
+                if (img.final_image == 1) {
+                    if ((b[p+7] as int) != 1 || len(s.owner) != 0) { link_die(cat("unexpected library binding: ",name)); }
+                    if (len(s.imported_by) == 0) { link_die(cat("unplanned import: ",name)); }
+                } else if (img.shim == 1 || len(s.imported_by) == 0) {
+                    s.imported_by = img.path;
+                    if (img.shim == 1) { s.shim_import = 1; }
+                }
+            } else if (kind == 15 && sec > 0 && sec <= sections) {
+                if (strcmp(name,plan.entry) == 0) {
+                    if (sec != img.text) { link_die(cat("entry misplaced outside __TEXT,__text: ",name)); }
+                    if (img.final_image == 1) {
+                        var delta = img.entry_off - img.text_off;
+                        if (delta < 0 || delta >= img.text_size || value != img.text_addr + delta) {
+                            link_die(cat("final LC_MAIN does not select entry ",name));
+                        }
+                    }
+                }
+                if (img.final_image == 1) {
+                    if (len(s.owner) == 0 && strcmp(name,"__mh_execute_header") != 0) { link_die(cat("final binary defines unplanned symbol: ",name)); }
+                    if (s.emitted == 1) { link_die(cat("multiple final definitions: ",name)); }
+                    if (len(s.owner) != 0) {
+                        if (s.lane == 1) {
+                            if (sec != img.text || value != img.text_addr+s.rel) {link_die(cat("planned text symbol moved: ",name));}
+                        } else {
+                            if (sec != img.data || value != img.data_addr+s.rel) {link_die(cat("planned data symbol moved: ",name));}
+                        }
+                    }
+                    s.emitted = 1;
+                } else {
+                    if (len(s.owner) != 0) {
+                        link_die(cat("duplicate-defined symbols in link set (single-prelude-owner rule): ",cat(name,cat(" defined in ",cat(s.owner,cat(" and ",img.path))))));
+                    }
+                    if (sec == img.text) {
+                        var tr=value-img.text_addr;
+                        if (tr<0 || tr>img.text_size) {link_die("input symbol outside text");}
+                        s.lane=1; s.rel=img.tb+tr;
+                    } else if (sec == img.data) {
+                        var dr=value-img.data_addr;
+                        if (dr<0 || dr>img.data_size) {link_die("input symbol outside data");}
+                        s.lane=2; s.rel=img.db+dr;
+                    } else {link_die(cat("unsupported defined-symbol section: ",name));}
+                    s.owner = img.path;
+                    if (img.shim == 1) { s.shim_owner = 1; }
+                }
+            } else { link_die(cat("unsupported external symbol: ",name)); }
+        }
+    }
+}
+
+// Hosted ARM64 materialization policy. All offsets below are checked against
+// the staged artifact. Dynamic addresses are not accepted on symbol-table
+// evidence alone: the actual dyld chain has to reach the pointer consumed.
+fn link_u16(b:Slice<u8>,p:int)->int{return (b[p] as int)+256*(b[p+1] as int);}
+fn link_sx(x:int,bits:int)->int{
+    var top=1 << (bits-1);if((x & top)!=0){return x-(top*2);}return x;
+}
+fn link_guard(p:int,n:int,end:int){if(p<0 || n<0 || p>end || n>end-p){link_die("link policy range exceeds artifact");}}
+fn link_marker(img:LinkImage,p:int)->int{
+    link_guard(p,8,img.bytes);if(p%4!=0){link_die("unaligned dynamic pointer");}
+    var marks=img.marks;return (checked_read(marks,(img.bytes+31)/32,p/32) >> (((p/4)%8)*4)) & 15;
+}
+fn link_mark(img:LinkImage,p:int,v:int){
+    var marks=img.marks;var k=((p/4)%8)*4;var w=checked_read(marks,(img.bytes+31)/32,p/32);
+    var wrote=checked_write(marks,(img.bytes+31)/32,p/32,(w & (0xffffffff ^ (15 << k))) | (v << k));
+}
+fn link_use(img:LinkImage,p:int)->int{
+    var v=link_marker(img,p);if(v==0){link_die("pointer absent from dyld fixup chain");}
+    if(v<8){link_mark(img,p,v+8);img.consumed=img.consumed+1;}return v & 7;
+}
+fn link_chain_walk(img:LinkImage,b:Slice<u8>,page:int,span:int,start:int,fmt:int){
+    var n=start;
+    while(true){
+        link_guard(n,8,span);var pos=page+n;
+        if(link_marker(img,pos)!=0){link_die("overlapping dynamic fixup chains");}
+        link_mark(img,pos,fmt);img.count=img.count+1;
+        var next=(link_u32(b,pos+4) >> 19) & 4095;
+        if(next==0){return;}if(next<2){link_die("overlapping chained pointer words");}n=n+next*4;
+    }
+}
+fn link_scan_chains(img:LinkImage,b:Slice<u8>){
+    var cap=(img.bytes+31)/32;img.marks=new Arr(cap);var mi=0;
+    while(mi<cap){var cleared=checked_write(img.marks,cap,mi,0);mi=mi+1;}
+    if(img.fixq==0){return;}
+    var a=link_u32(b,img.fixq+8);var n=link_u32(b,img.fixq+12);link_guard(a,n,img.bytes);link_guard(0,28,n);
+    var end=a+n;
+    if(link_u32(b,a)!=0 || link_u32(b,a+24)!=0){link_die("unsupported dyld fixup/symbol encoding");}
+    var t=a+link_u32(b,a+4);link_guard(t,4,end);
+    var ns=link_u32(b,t);if(ns>img.nseg){link_die("dyld segment inventory differs");}link_guard(t+4,ns*4,end);
+    var sg=img.segs;
+    while(sg!=null){
+        var d=0;if(sg.index<ns){d=link_u32(b,t+4+sg.index*4);}
+        if(d!=0){
+            var z=t+d;link_guard(z,22,end);var zs=link_u32(b,z);link_guard(z,zs,end);
+            var pg=link_u16(b,z+4);var fmt=link_u16(b,z+6);var pages=link_u16(b,z+20);
+            if((pg!=4096 && pg!=16384) || (fmt!=2 && fmt!=6) || link_u64(b,z+8)!=sg.vm-img.base || link_u32(b,z+16)!=0){
+                link_die("unsupported or inconsistent dyld segment plan");
+            }
+            link_guard(22,pages*2,zs);var i=0;
+            while(i<pages){
+                var off=link_u16(b,z+22+2*i);
+                if(off!=65535){
+                    var lim=sg.files-i*pg;if(lim>pg){lim=pg;}if(lim<0){link_die("dyld fixup outside file-backed page");}
+                    var pos=sg.file+i*pg;
+                    if(off<32768){link_chain_walk(img,b,pos,lim,off,fmt);}
+                    else{
+                        var k=off & 32767;if(k<pages){link_die("dyld multi-start overlaps page table");}
+                        while(true){link_guard(22+k*2,2,zs);var v=link_u16(b,z+22+k*2);
+                            link_chain_walk(img,b,pos,lim,v & 32767,fmt);
+                            if(v>=32768){break;}k=k+1;
+                        }
+                    }
+                }
+                i=i+1;
+            }
+        }
+        sg=sg.next;
+    }
+}
+// Only one strong libSystem import ordinal is admitted. Imported addends
+// are applied by ORE, not inferred from the final symbol's spelling.
+fn link_import(img:LinkImage,b:Slice<u8>,site:int,add:int)->str{
+    var fmt=link_use(img,site);var lo=link_u32(b,site);var hi=link_u32(b,site+4);
+    if((hi & 0x80000000)==0 || (hi & 0x7ffff)!=0){link_die("expected an ordinary chained import");}
+    var ord=lo & 0xffffff;var value=(lo >> 24) & 255;
+    var a=link_u32(b,img.fixq+8);var end=a+link_u32(b,img.fixq+12);
+    var table=a+link_u32(b,a+8);var strings=a+link_u32(b,a+12);
+    var count=link_u32(b,a+16);var kind=link_u32(b,a+20);
+    if(ord>=count || strings>=end){link_die("invalid dyld import index");}
+    var stride=4;if(kind==2){stride=8;}else if(kind==3){stride=16;}else if(kind!=1){link_die("unsupported chained import table");}
+    link_guard(table,count*stride,end);var record=table+ord*stride;var w=link_u32(b,record);var name=0;
+    if(kind==3){
+        if(w!=1){link_die("non-libSystem, weak or noncanonical import");}
+        name=link_u32(b,record+4);value=value+link_u64(b,record+8);
+    }else{
+        if((w & 511)!=1){link_die("non-libSystem or weak import");}
+        name=w >> 9;if(kind==2){value=value+link_sx(link_u32(b,record+4),32);}
+    }
+    if(value!=add){link_die("dynamic binding addend differs from plan");}
+    link_guard(strings+name,1,end);return link_name(b,strings+name,end);
+}
+fn link_local_pointer(img:LinkImage,b:Slice<u8>,site:int,want:int){
+    var fmt=link_use(img,site);var lo=link_u32(b,site);var hi=link_u32(b,site+4);
+    if((hi & 0x8007fff0)!=0){link_die("unexpected chained rebase form");}
+    var addr=lo+(hi & 15)*4294967296;if(fmt==6){addr=addr+img.base;}
+    if(addr!=want){link_die("relocated data pointer targets the wrong address");}
+}
+fn link_page_target(pc:int,w:int)->int{
+    var imm=((w >> 5) & 0x7ffff)*4+((w >> 29) & 3);return (pc/4096+link_sx(imm,21))*4096;
+}
+fn link_stubs(plan:LinkPlan,img:LinkImage,b:Slice<u8>){
+    if(img.stubq==0){return;}var q=img.stubq;var g=img.gotq;
+    if(g==0 || link_u32(b,q+72)!=12 || (link_u32(b,q+64) & 255)!=8 || (link_u32(b,g+64) & 255)!=6){
+        link_die("unsupported hosted stub/GOT layout");
+    }
+    var n=link_u64(b,q+40);var pos=link_u32(b,q+48);var addr=link_u64(b,q+32);
+    var ga=link_u64(b,g+32);var gs=link_u64(b,g+40);var go=link_u32(b,g+48);
+    link_guard(pos,n,img.bytes);link_guard(go,gs,img.bytes);if(n%12!=0){link_die("partial libSystem stub");}
+    var k=0;while(k<n){
+        var pc=addr+k;var w=link_u32(b,pos+k);var l=link_u32(b,pos+k+4);
+        if((w & 0x9f00001f)!=0x90000010 || (l & 0xffc003ff)!=0xf9400210 || link_u32(b,pos+k+8)!=0xd61f0200){
+            link_die("unrecognized AArch64 libSystem stub");
+        }
+        var target=link_page_target(pc,w)+((l>>10) & 4095)*8;
+        var delta=target-ga;link_guard(delta,8,gs);if(delta%8!=0){link_die("stub targets unaligned GOT address");}
+        var name=link_import(img,b,go+delta,0);var sym=link_intern(plan,name);
+        if(len(sym.imported_by)==0 || len(sym.owner)!=0 || sym.stub!=0){link_die(cat("unplanned or duplicate import stub: ",name));}
+        sym.stub=pc;k=k+12;
+    }
+}
+
+struct LinkTarget { lane:int, rel:int, imported:ptr<LinkSymbol>, }
+fn link_choose(plan:LinkPlan,input:LinkImage,ib:Slice<u8>,info:int,choice:LinkTarget){
+    choice.lane=0;choice.rel=0;choice.imported=null;
+    if(((info>>27)&1)!=1){link_die("unsupported non-symbol AArch64 relocation");}
+    var index=info & 0xffffff;var symtab=input.symtab;
+    if(index>=link_u32(ib,symtab+12)){link_die("relocation symbol index exceeds input table");}
+    var sp=link_u32(ib,symtab+8)+index*16;var flags=ib[sp+4] as int;var sec=ib[sp+5] as int;var value=link_u64(ib,sp+8);
+    if(flags==14 || flags==15){
+        if(sec==input.text && sec!=0){var t=value-input.text_addr;link_guard(t,0,input.text_size);choice.lane=1;choice.rel=input.tb+t;return;}
+        if(sec==input.data && sec!=0){var d=value-input.data_addr;link_guard(d,0,input.data_size);choice.lane=2;choice.rel=input.db+d;return;}
+        link_die("relocation references unsupported section");
+    }else if(flags==1 && sec==0 && value==0){
+        var names=link_u32(ib,symtab+16);var limit=names+link_u32(ib,symtab+20);
+        var off=names+link_u32(ib,sp);link_guard(off,1,limit);var symbol=link_intern(plan,link_name(ib,off,limit));
+        if(len(symbol.owner)!=0){choice.lane=symbol.lane;choice.rel=symbol.rel;return;}
+        if(len(symbol.imported_by)==0){link_die("unplanned symbol reference");}
+        choice.imported=symbol;return;
+    }else{link_die("unsupported relocation symbol kind");}
+}
+fn link_emit_refs(plan:LinkPlan,input:LinkImage,ib:Slice<u8>,which:int,choice:LinkTarget){
+    var q=input.tq;var base=input.tb;if(which==2){q=input.dq;base=input.db;}if(q==0){return;}
+    var n=link_u64(ib,q+40);var table=link_u32(ib,q+56);var count=link_u32(ib,q+60);link_guard(table,count*8,input.bytes);
+    var k=0;while(k<count){
+        var off=link_u32(ib,table+k*8);var info=link_u32(ib,table+k*8+4);
+        var size=1<<((info>>25)&3);var kind=(info>>28)&15;var p=(info>>24)&1;
+        link_guard(off,size,n);
+        if(!((which==2 && kind==0 && size==8 && p==0) || (which==1 && size==4 && (((kind==2 || kind==3) && p==1) || (kind==4 && p==0))))){link_die("unsupported input site in link plan");}
+        link_choose(plan,input,ib,info,choice);
+        var dest="";
+        if(choice.lane==0){var dep=choice.imported;dest=cat("LIBSYSTEM ",dep.name);}
+        else{dest=cat(link_decimal(choice.lane),cat(" ",link_decimal(choice.rel)));}
+        print(cat("FIX ",cat(link_decimal(which),cat(" ",cat(link_decimal(base+off),cat(" ",cat(link_decimal(kind),cat(" ",dest))))))));
+        k=k+1;
+    }
+}
+// ARM64 unsigned ldst immediate forms use scaled offsets. ADD uses bytes.
+// This does not accept arbitrary words as instructions to rewrite.
+fn link_page_scale(w:int)->int{
+    if((w & 0x7fc00000)==0x11000000){return 1;}
+    if((w & 0x3b000000)==0x39000000){
+        if((w & 0x04800000)==0x04800000 && ((w>>30)&3)==0){return 16;}
+        return 1 << ((w>>30)&3);
+    }
+    link_die("unsupported PAGEOFF12 instruction");return 0;
+}
+fn link_reloc(plan:LinkPlan,input:LinkImage,fin:LinkImage,ib:Slice<u8>,fb:Slice<u8>,info:int,site:int,fsite:int,pc:int,which:int,choice:LinkTarget){
+    var kind=(info>>28) & 15;var size=(info>>25) & 3;var pcrel=(info>>24) & 1;
+    var lib=0;var name="";var target=0;link_choose(plan,input,ib,info,choice);
+    if(choice.lane==0){var dep=choice.imported;lib=1;name=dep.name;target=dep.stub;}
+    else if(choice.lane==1){target=fin.text_addr+choice.rel;}else{target=fin.data_addr+choice.rel;}
+    if(kind==0){
+        if(which!=2 || size!=3 || pcrel!=0){link_die("invalid 64-bit data relocation");}
+        var add=link_u64(ib,site);
+        if(lib==1){if(strcmp(link_import(fin,fb,fsite,add),name)!=0){link_die("data import targets a different symbol");}}
+        else{link_local_pointer(fin,fb,fsite,target+add);}
+        return;
+    }
+    if(which!=1 || size!=2){link_die("expected 4-byte text relocation");}
+    var insn=link_u32(ib,site);var got=link_u32(fb,fsite);var want=0;
+    if(kind==2 && pcrel==1){
+        if((insn & 0x7c000000)!=0x14000000 || target==0){link_die("invalid AArch64 branch binding");}
+        var disp=target+link_sx(insn & 0x3ffffff,26)*4-pc;
+        if(disp%4!=0 || disp < -134217728 || disp>=134217728){link_die("unrepresentable branch in frozen link plan");}
+        want=(insn & 0xfc000000) | ((disp/4) & 0x3ffffff);
+    }else if(kind==3 && pcrel==1 && lib==0){
+        if((insn & 0x9f000000)!=0x90000000){link_die("PAGE21 is not an ADRP instruction");}
+        var imm=((insn>>5)&0x7ffff)*4+((insn>>29)&3);
+        var pages=target/4096+link_sx(imm,21)-pc/4096;
+        if(pages < -1048576 || pages>=1048576){link_die("PAGE21 exceeds frozen link range");}
+        want=(insn & 0x9f00001f) | ((pages & 3)<<29) | (((pages>>2)&0x7ffff)<<5);
+    }else if(kind==4 && pcrel==0 && lib==0){
+        var scale=link_page_scale(insn);var low=(target+((insn>>10)&4095)*scale)%4096;
+        if(low%scale!=0){link_die("misaligned PAGEOFF12 target");}
+        want=(insn & 0xffc003ff) | ((low/scale)<<10);
+    }else{link_die("unsupported hosted ARM64 relocation family");}
+    if(got!=want){link_die("materialized ARM64 relocation differs from ORE plan");}
+}
+fn link_bytes_lane(plan:LinkPlan,input:LinkImage,fin:LinkImage,ib:Slice<u8>,fb:Slice<u8>,which:int){
+    var q=input.tq;var start=input.tb;var out=fin.text_off;var va=fin.text_addr;var total=fin.text_size;
+    if(which==2){q=input.dq;start=input.db;out=fin.data_off;va=fin.data_addr;total=fin.data_size;}
+    if(q==0){return;}var n=link_u64(ib,q+40);var src=link_u32(ib,q+48);
+    var table=link_u32(ib,q+56);var nr=link_u32(ib,q+60);
+    link_guard(src,n,input.bytes);link_guard(table,nr*8,input.bytes);link_guard(start,n,total);link_guard(out+start,n,fin.bytes);
+    // One bit per source byte, rather than one heap allocation per fixup.
+    var bits=(n+31)/32+1;var changed=new Arr(bits);var ck=0;
+    while(ck<bits){var cleared=checked_write(changed,bits,ck,0);ck=ck+1;}var choice=LinkTarget(0,0,null);var k=0;
+    while(k<nr){
+        var off=link_u32(ib,table+k*8);var info=link_u32(ib,table+k*8+4);var size=1<<((info>>25)&3);
+        link_guard(off,size,n);if(which==1 && off%4!=0){link_die("unaligned text relocation");}
+        var j=0;while(j<size){var cell=(off+j)/32;var bit=1<<((off+j)%32);
+            var before=checked_read(changed,(n+31)/32+1,cell);
+            if((before&bit)!=0){link_die("overlapping input relocations");}
+            var wrote=checked_write(changed,(n+31)/32+1,cell,before|bit);j=j+1;}
+        link_reloc(plan,input,fin,ib,fb,info,src+off,out+start+off,va+start+off,which,choice);k=k+1;
+    }
+    var i=0;while(i<n){
+        if((checked_read(changed,(n+31)/32+1,i/32) & (1<<(i%32)))==0 && (ib[src+i] as int)!=(fb[out+start+i] as int)){
+            link_die("unrelocated bytes differ from the staged input");
+        }
+        i=i+1;
+    }
+}
+// Inter-object fill is not owned by either adjacent contribution. The admitted
+// profile allows only zero bytes in data and complete 32-bit NOP or zero
+// words in text. This authenticates fill membership, not code reachability.
+fn link_padding_ok(b:Slice<u8>,lo:int,hi:int,lane:int)->int {
+    if(lo<0 || hi<lo || hi>slice_len(b)){return 0;}
+    var i=lo;
+    if(lane==1){
+        if(i!=hi && (i%4!=0 || hi%4!=0)){return 0;}
+        while(i<hi){
+            var op=link_u32(b,i);
+            if(op!=0 && op!=0xd503201f){return 0;}
+            i=i+4;
+        }
+        return 1;
+    }
+    if(lane!=2){return 0;}
+    while(i<hi){if((b[i] as int)!=0){return 0;}i=i+1;}
+    return 1;
+}
+fn link_bind_image(plan:LinkPlan,fin:LinkImage,fb:Slice<u8>){
+    if(fin.text_size!=plan.tc || fin.data_size!=plan.dc){link_die("unplanned bytes in hosted text/data section");}
+    link_scan_chains(fin,fb);link_stubs(plan,fin,fb);
+    var text_end=0;var data_end=0;var q=plan.first;
+    while(q!=null){
+        var input=q.image;
+        if(input.text_size>0){
+            if(link_padding_ok(fb,fin.text_off+text_end,fin.text_off+input.tb,1)==0){link_die("invalid inter-object text padding");}
+            text_end=input.tb+input.text_size;
+        }
+        if(input.data_size>0){
+            if(link_padding_ok(fb,fin.data_off+data_end,fin.data_off+input.db,2)==0){link_die("invalid inter-object data padding");}
+            data_end=input.db+input.data_size;
+        }
+        var ib=slice_from_ptr(ptr<u8>(input.raw),input.bytes);
+        link_bytes_lane(plan,input,fin,ib,fb,1);link_bytes_lane(plan,input,fin,ib,fb,2);q=q.next;
+    }
+    if(fin.count!=fin.consumed){link_die("dyld fixup not accounted for by the planned data and import uses");}
+}
+
+fn link_read_size(plan: LinkPlan, img: LinkImage, h: Handle, n: int) {
+    if (n < 1 || n > 0xffffffff) {
+        var ignored = vfs_close(h);
+        link_die(cat("not a 64-bit Mach-O object: ",img.path));
+    } else {
+        var raw = new Arr((n+7)/8);
+        var buf = slice_from_ptr(ptr<u8>(raw), n);
+        var result = vfs_read_exact(&h,buf,n);
+        var closed = vfs_close(h);
+        match (result) {
+            Err(e) => { link_die(cat("short read: ",img.path)); }
+            Ok(k) => {}
+        }
+        match (closed) {
+            Err(e2) => { link_die(cat("close failed: ",img.path)); }
+            Ok(k2) => {}
+        }
+        img.raw=raw;img.bytes=n;
+        var sections = link_commands(img,buf);
+        link_place(plan,img);
+        link_symbols(plan,img,buf,sections);
+        if(img.final_image==1){link_bind_image(plan,img,buf);}
+    }
+}
+fn link_read_handle(plan: LinkPlan, img: LinkImage, h: Handle) {
+    var size = vfs_file_size(&h);
+    match (size) {
+        Ok(n) => { link_read_size(plan,img,h,n); }
+        Err(e) => {
+            var ignored = vfs_close(h);
+            link_die(cat("size failed: ",img.path));
+        }
+    }
+}
+fn link_read(plan: LinkPlan, path: str, shim: int, out: int) {
+    var img = LinkImage(path,shim,out,0,0,0,0,0,0,0,0,0,0,0,0,-1,0,0,0,0,0,0,0,null,0,null,0,0,null,0);
+    var file = vfs_open(path,cap_root(2));
+    match (file) {
+        Ok(h) => { link_read_handle(plan,img,h); }
+        Err(e) => { link_die(cat("cannot open: ",path)); }
+    }
+}
+
+// The plan and the verification pass use the same immutable input set.
+// --verify-final can inspect an artifact built without the pre-link check.
+fn link_policy(argc: int) -> int {
+    if (argc == 3) {if(strcmp(ore_arg(2),"version")==0){print("ORELINK-PLAN-2");return 0;}}
+    if (argc < 6) { link_die("incomplete link command"); }
+    var mode = ore_arg(2);
+    var entry = cat("_",ore_arg(3));
+    var verify = 0;
+    var full = 0;
+    if (strcmp(mode,"verify") == 0) { verify = 1; }
+    else if (strcmp(mode,"plan-v2")==0) {full=1;}
+    else if (strcmp(mode,"plan") != 0) { link_die("unknown link mode"); }
+    var plan = LinkPlan(entry,null,null,null,null,0,0);
+    var i = 5;
+    var shim = 0;
+    while (i < argc) {
+        var path = ore_arg(i);
+        if (strcmp(path,"--shims") == 0) { shim = 1; }
+        else { link_read(plan,path,shim,0); }
+        i = i + 1;
+    }
+    var target = link_intern(plan,entry);
+    if (len(target.owner) == 0) { link_die(cat("entry ",cat(entry," defined in 0 objects (want exactly 1)"))); }
+    if (verify == 1) { link_read(plan,ore_arg(4),0,1); }
+    var s = plan.symbols;
+    while (s != null) {
+        if (len(s.owner) != 0) {
+            if (verify == 1 && s.emitted == 0) { link_die(cat("final binary lost planned definition: ",s.name)); }
+            if (s.shim_import == 1 && s.shim_owner == 0) {
+                var desc = cat(s.name,cat(" defined in ORE object ",cat(s.owner,cat(", want libSystem (imported by shim ",cat(s.imported_by,")")))));
+                if (verify == 1) { link_die(cat("final bindings diverge from plan: ",desc)); }
+                link_die(cat("host-extern shadow: ",desc));
+            }
+        }
+        if(len(s.owner)==0 && len(s.imported_by)!=0){
+            if(link_runtime_import(s.name)==0){link_die(cat("import outside frozen libSystem ABI: ",s.name));}
+        }
+        s = s.next;
+    }
+    if (verify == 1) { print("ORELINK VERIFIED"); }
+    else if (full == 1) {
+        print("ORELINK-PLAN-2"); print(cat("ENTRY ",entry));
+        var q=plan.first;var sel=LinkTarget(0,0,null);
+        while(q!=null){
+            print(cat("OBJECT ",q.path));
+            print(cat("T ",cat(link_decimal(q.text),cat(" ",link_decimal(q.tsize)))));
+            print(cat("D ",cat(link_decimal(q.data),cat(" ",link_decimal(q.dsize)))));
+            var input=q.image;var bytes=slice_from_ptr(ptr<u8>(input.raw),input.bytes);
+            link_emit_refs(plan,input,bytes,1,sel);link_emit_refs(plan,input,bytes,2,sel);
+            q=q.next;
+        }
+        s=plan.symbols;
+        while(s!=null){
+            if(len(s.owner)!=0){print(cat("DEF ",cat(link_decimal(s.lane),cat(" ",cat(link_decimal(s.rel),cat(" ",s.name))))));}
+            else if(len(s.imported_by)!=0){print(cat("LIBSYSTEM ",s.name));}
+            s=s.next;
+        }
+        print("END ORELINK-PLAN-2");
+    } else { print(entry); }
+    return 0;
+}

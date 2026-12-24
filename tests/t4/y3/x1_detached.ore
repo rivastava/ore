@@ -1,0 +1,25 @@
+// Y3 detached-attempt (ablation C witness shape): spawning outside any
+// Scope is NoScope (1). No executor-owned detached task exists.
+#include "../../../stdlib/exec.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var r0 = task_spawn<St>(0, St(1));
+    match (r0) {
+        SyncOk(t) => { print(900); return 1; }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    var r99 = task_spawn<St>(99, St(2));
+    match (r99) {
+        SyncOk(t) => { print(901); return 1; }
+        SyncErr(e) => { print(task_err_code(e)); }
+    }
+    return 0;
+}

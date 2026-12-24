@@ -1,0 +1,15 @@
+// X3-0 N1: consuming closure called twice rejects (callee linearity:
+// the first call moves the callee).
+#include "../../../stdlib/vec.ore"
+fn sink(v: Vec<int>) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var f = fn() -> int captures[move v] { sink(v); return 7; };
+    var r1 = f();
+    var r2 = f();
+    print(r1 + r2);
+    return 0;
+}

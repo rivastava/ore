@@ -1,0 +1,85 @@
+// X3 M7/M8/M9/M10/M11: cancel-before-work (zero body runs), cancel
+// after completion (AlreadyTerminal, outcome stands), fail before
+// sibling starts (sibling observes cancel, never runs body), reverse
+// finish order, join-before-run (NotReady then ok).
+#include "../../../../stdlib/task.ore"
+struct StA {
+    runs: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_a(t: &mut Task<StA>) -> int {
+    t.state.runs = t.state.runs + 1;
+    if (task_should_cancel(t.id) == 1) {
+        var r = task_note_done(t.id, 2);
+        match (r) {
+            SyncOk(v) => { return 3; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    var r = task_note_done(t.id, 0);
+    match (r) {
+        SyncOk(v) => { return 1; }
+        SyncErr(e) => { return 4; }
+    }
+}
+fn drive(sid: int, id: int, t: &mut Task<StA>) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_a(t); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            // M7: cancel before first poll.
+            var r1 = task_spawn<StA>(sid, StA(0));
+            match (r1) {
+                SyncOk(t1) => {
+                    var id1 = t1.id;
+                    print(showi(task_cancel(id1)));
+                    print(drive(sid, id1, &mut t1));
+                    var j1 = task_join<StA>(&t1);
+                    match (j1) {
+                        SyncOk(v) => {
+                            print(v);
+                            print(t1.state.runs);
+                        }
+                        SyncErr(e) => { print(900); return 1; }
+                    }
+                    // M8: complete, then cancel (too late).
+                    var r2 = task_spawn<StA>(sid, StA(0));
+                    match (r2) {
+                        SyncOk(t2) => {
+                            var id2 = t2.id;
+                            print(drive(sid, id2, &mut t2));
+                            print(showi(task_cancel(id2)));
+                            var j2 = task_join<StA>(&t2);
+                            match (j2) {
+                                SyncOk(v) => {
+                                    print(v);
+                                    print(t2.state.runs);
+                                }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

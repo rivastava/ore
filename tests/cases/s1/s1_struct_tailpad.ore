@@ -1,0 +1,30 @@
+struct Padded { a: u8, b: u64 }
+struct A { a: u8, b: u64, c: u16 }
+struct B { x: u8, y: u32 }
+fn main() -> int {
+  print(sizeof("Padded"));
+  print(strideof("Padded"));
+  print(alignof("Padded"));
+  print(field_offset("Padded", "a"));
+  print(field_offset("Padded", "b"));
+  print(sizeof("A"));
+  print(strideof("A"));
+  print(alignof("A"));
+  print(field_offset("A", "a"));
+  print(field_offset("A", "b"));
+  print(field_offset("A", "c"));
+  print(sizeof("B"));
+  print(field_offset("B", "x"));
+  print(field_offset("B", "y"));
+  var p = Padded(10 as u8, 20 as u64);
+  print(p.a as int); print(p.b as int);
+  var a = A(1 as u8, 2 as u64, 3 as u16);
+  print(a.a as int); print(a.b as int); print(a.c as int);
+  var b = B(5 as u8, 6 as u32);
+  print(b.x as int); print(b.y as int);
+  // tail padding checks
+  if (sizeof("A") == 18) { print(1); } else { print(0); }
+  if (strideof("A") == 24) { print(1); } else { print(0); }
+  if (field_offset("A", "c") == 16) { print(1); } else { print(0); }
+  return 0;
+}

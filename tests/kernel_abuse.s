@@ -1,6 +1,8 @@
     .text
 .globl _ore_task
 // Syscall-abuse gate (FZ-SYS-001/002/003, FZ-FS-001) — boot A:
+// T0 R6: file probes use canonical SVC 16/20/21 (legacy 5/7/6/8 retired);
+// every rejection claim below re-exercises the real validators again.
 // an EL0 task hammers every previously-unvalidated syscall argument and
 // verifies the kernel rejects each one instead of corrupting itself:
 //   - read(fd, buf) where buf points into kernel block 0   -> -1
@@ -20,7 +22,7 @@ _ore_task:
     movz x1, #0x0001, lsl #16
     movk x1, #0x4001, lsl #16   // 0x40010000 = page tables (block 0)
     mov  x2, #16
-    mov  x8, #7              // read
+    mov  x8, #20              // read
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -31,7 +33,7 @@ _ore_task:
     movz x1, #0x0000
     movk x1, #0x4000, lsl #16   // 0x40000000 kernel code (block 0)
     mov  x2, #16
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -43,18 +45,19 @@ _ore_task:
     movz x1, #0xfff0
     movk x1, #0x401f, lsl #16
     mov  x2, #32
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
     b.ne fail
     bl   dot
-    // Probe 4: read(fd=0, buf=0xC0000000, len=16) -> -1 (beyond 3GB).
+    // Probe 4: read(fd=0, buf=0xF0000000, len=16) -> -1 (unmapped: past the
+    // identity window top 0x140000000, L1 entry zero).
     mov  x0, #0
     movz x1, #0x0000
-    movk x1, #0xc000, lsl #16
+    movk x1, #0xf000, lsl #16
     mov  x2, #16
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -65,7 +68,7 @@ _ore_task:
     movz x1, #0x1000
     movk x1, #0x4020, lsl #16
     mov  x2, #16
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -75,7 +78,7 @@ _ore_task:
     mov  x0, #5
     mov  x1, #0
     mov  x2, #0
-    mov  x8, #6              // lseek
+    mov  x8, #21              // lseek
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -83,7 +86,7 @@ _ore_task:
     bl   dot
     // Probe 7: close(fd=5) -> -1 (used to zero _heap_cursor).
     mov  x0, #5
-    mov  x8, #8              // close
+    mov  x8, #21              // close
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -143,7 +146,8 @@ _ore_task:
     // The gate blob is a SINGLE entry with name_len = -1; the walker must
     // reject the blob (return -1), not wildcard-match or wrap the cursor.
     adr  x0, abspath
-    mov  x8, #5              // open
+    mov  x1, xzr             // auto backing
+    mov  x8, #16             // open_auth (T0 R6: legacy SVC 5 retired)
     svc  #0
     mov  x9, #-1
     cmp  x0, x9

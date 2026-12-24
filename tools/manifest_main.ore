@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+extern fn free_raw(p: int);
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "stdlib/sha256.ore"
+#include "pkg_rules.ore"
+extern fn ore_argc()->int;
+extern fn ore_arg(i:int)->str;
+fn mf_fail(s:str)->int {var m=cat("ore_manifest: ",cat(s,"\n"));write_bytes(m,len(m));return 1;}
+fn mf_single(s:str,a:int,b:int)->int {if(a>=b){return 0;}var i=a;while(i<b){var c=code(s,i);if(c<32 || c==127){return 0;}i=i+1;}return 1;}
+fn mf_skip(s:str,a:int,b:int)->int {var i=b;while(i>a){if(code(s,i-1)==47){break;}i=i-1;}if(pg_span_eq(s,i,b,".oremanifest",0,12)==1 || pg_base_marker(s,a,b)==1){return 1;}return 0;}
+fn mf_digest(tab:PgTable,src:str,row:int)->str {
+    var n=pg_data_len(tab,row);var bytes=new Arr(n+1);var i=0;while(i<n){checked_write(bytes,n+1,i,pg_byte(tab,src,row,i));i=i+1;}
+    var d=sha256_of_arr(bytes,n);free_raw(bytes as int);return d;
+}
+struct MfCursor {pos:int,compare:int,}
+fn mf_line(c:MfCursor,line:str,expected:str)->int {
+    if(c.compare==0){print(line);return 1;}var n=len(expected);var p=c.pos;var z=len(line);
+    if(p<0 || z>=n-p){return 0;}if(pg_span_eq(expected,p,p+z,line,0,z)==0){return 0;}
+    if(code(expected,p+z)!=10){return 0;}c.pos=p+z+1;return 1;
+}
+fn mf_run(mode:str,src:str,root:str,fp:str,sdk:str,asv:str,ldv:str,expected:str)->int {
+    if(len(fp)!=64 || pg_hex_ok(fp,0,len(fp))==0 || mf_single(sdk,0,len(sdk))==0 || mf_single(asv,0,len(asv))==0 || mf_single(ldv,0,len(ldv))==0){return mf_fail("invalid toolchain fingerprint or versions");}
+    var num=pg_count(src);if(num<1){return mf_fail("invalid snapshot or unsupported project member");}var tab=pg_new(num);pg_load(tab,src);
+    if(tab.roots!=1 || checked_read(tab.tag,num,0)!=82){return mf_fail("expected one root");}
+    if(pg_span_eq(src,checked_read(tab.a,num,0),checked_read(tab.b,num,0),root,0,len(root))==0){return mf_fail("root mismatch");}
+    if(pg_sort(tab,src)==0){return mf_fail("duplicate project member");}
+    var compare=dev_equal(mode,"check");if(compare==0 && dev_equal(mode,"emit")==0){return mf_fail("invalid mode");}var c=MfCursor(0,compare);
+    var i=0;while(i<num){var r=checked_read(tab.order,num,i);i=i+1;if(checked_read(tab.tag,num,r)==82){continue;}
+        var a=checked_read(tab.a,num,r);var b=checked_read(tab.b,num,r);
+        if(mf_single(src,a,b)==0){return mf_fail("control character in manifest path");}if(mf_skip(src,a,b)==1){continue;}
+        var line=cat(mf_digest(tab,src,r),cat("  ./",slice(src,a,b)));
+        if(mf_line(c,line,expected)==0){return mf_fail(cat("DIVERGED at ",slice(src,a,b)));}
+    }
+    if(mf_line(c,cat("seed-fingerprint ",fp),expected)==0){return mf_fail("DIVERGED seed fingerprint");}
+    if(mf_line(c,cat("toolchain sdk=",cat(sdk,cat(" as=",cat(asv,cat(" ld=",ldv))))),expected)==0){return mf_fail("DIVERGED toolchain");}
+    if(compare==1 && c.pos!=len(expected)){return mf_fail("DIVERGED extra manifest bytes");}return 0;
+}
+fn main()->int {
+    var n=ore_argc();if(n!=8 && n!=9){return 2;}var mode=ore_arg(1);var expect="";
+    if(dev_equal(mode,"check")==1){if(n!=9){return 2;}expect=vfs_read_text_or_die(ore_arg(8),cap_root(2),"manifest");}
+    else if(n!=8 || dev_equal(mode,"emit")==0){return 2;}
+    var src=vfs_read_text_or_die(ore_arg(2),cap_root(2),"manifest snapshot");
+    return mf_run(mode,src,ore_arg(3),ore_arg(4),ore_arg(5),ore_arg(6),ore_arg(7),expect);
+}

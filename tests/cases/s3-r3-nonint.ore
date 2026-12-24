@@ -1,0 +1,12 @@
+struct Pair {
+    value: int,
+}
+
+fn main() -> int {
+    var p = Pair(7);
+    var read = fn() -> int captures[move p] {
+        return p.value;
+    };
+    print(read());
+    return 0;
+}

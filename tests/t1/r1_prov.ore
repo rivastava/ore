@@ -1,0 +1,193 @@
+// r1_prov.ore — T1 R1 provenance/OOM/census, FREESTANDING ONLY.
+//
+// Balance-exact under frozen T0 owns_heap semantics: copyable values
+// (Arr, Slice boxes, int-structs) are never auto-dropped, so this file
+// uses ONLY manual malloc/free_raw/realloc/memalign, int arithmetic, and
+// arch_mmio loads/stores. Every allocated byte is explicitly released;
+// the final balance check is therefore exact, not aspirational.
+// Hosted malloc_size on foreign pointers is undefined, so this file never
+// runs hosted (the gate boots it under the kernel only).
+extern fn malloc(n: int) -> int;
+extern fn free_raw(p: int);
+extern fn heap_realloc(p: int, n: int) -> int;
+extern fn heap_memalign(align: int, n: int) -> int;
+extern fn heap_usable_size(p: int) -> int;
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+extern fn heap_nfail() -> int;
+extern fn heap_live_bytes() -> int;
+extern fn heap_peak_bytes() -> int;
+extern fn heap_base_of() -> int;
+extern fn heap_end_of() -> int;
+extern fn heap_cursor_of() -> int;
+extern fn alloc_base_of(p: int) -> int;
+extern fn arch_mmio_read8(addr: int) -> int;
+extern fn arch_mmio_write8(addr: int, value: int);
+extern fn arch_mmio_read64(addr: int) -> int;
+extern fn arch_mmio_write64(addr: int, value: int);
+
+static res_ok: int = 0;
+static res_ptr: int = 0;
+
+// Fallible layer over RAW (D12): explicit null check, no silent success.
+fn try_alloc(n: int) {
+    var p = malloc(n);
+    if (p == 0) {
+        res_ok = 0;
+        res_ptr = 0;
+        return;
+    }
+    res_ok = 1;
+    res_ptr = p;
+}
+
+fn fill8(p: int, n: int) {
+    var i = 0;
+    while (i < n) {
+        arch_mmio_write8(p + i, (i * 3 + 1) & 255);
+        i = i + 1;
+    }
+}
+
+fn check8(p: int, n: int) -> int {
+    var i = 0;
+    while (i < n) {
+        if (arch_mmio_read8(p + i) != ((i * 3 + 1) & 255)) { return i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// OOM phase in its own scope: slots block freed before return, result via
+// statics. Exhaustion is explicit, recovery observable, nothing live after.
+fn oom_phase() -> int {
+    var slots = malloc(2400);
+    if (slots == 0) { print("FAIL oom-slots"); return 1; }
+    var nfill = 0;
+    while (nfill < 300) {
+        var blk = malloc(1048576);
+        if (blk == 0) { break; }
+        arch_mmio_write64(slots + nfill * 8, blk);
+        nfill = nfill + 1;
+    }
+    if (nfill == 0 || nfill >= 300) { print("FAIL oom-shape"); return 1; }
+    try_alloc(9223372036854775807);
+    if (res_ok != 0) { print("FAIL oom-result"); return 1; }
+    var i = 0;
+    while (i < nfill) {
+        free_raw(arch_mmio_read64(slots + i * 8));
+        i = i + 1;
+    }
+    free_raw(slots);
+    try_alloc(32);
+    if (res_ok != 1) { print("FAIL oom-recover"); return 1; }
+    if (heap_usable_size(res_ptr) < 32) { print("FAIL oom-recover-usable"); return 1; }
+    free_raw(res_ptr);
+    res_ptr = 0;
+    return 0;
+}
+
+fn main() -> int {
+    var pass = 0;
+    var a0 = heap_nalloc();
+    var f0 = heap_nfree();
+    var l0 = heap_live_bytes();
+    var base = heap_base_of();
+    var end = heap_end_of();
+    if (base == 0 || end == 0 || base >= end) { print("FAIL window"); return 1; }
+    pass = pass + 1;
+    // old pointer dies on realloc (ownership transfer, no ghost)
+    var p = malloc(64);
+    if (p == 0) { print("FAIL p"); return 1; }
+    if (p < base || p >= end) { print("FAIL p-window"); return 1; }
+    fill8(p, 64);
+    var q = heap_realloc(p, 200);
+    if (q == 0) { print("FAIL q"); return 1; }
+    if (check8(q, 64) != 0) { print("FAIL grow-content8"); return 1; }
+    if (heap_usable_size(p) != 0) { print("FAIL old-live"); return 1; }
+    if (alloc_base_of(p) != 0) { print("FAIL old-base"); return 1; }
+    pass = pass + 1;
+    // invalid-nonnull probes fail closed without touching the heap
+    var l1 = heap_live_bytes();
+    if (heap_usable_size(12345) != 0) { print("FAIL wild-usable"); return 1; }
+    if (alloc_base_of(12345) != 0) { print("FAIL wild-base"); return 1; }
+    if (alloc_base_of(0) != 0) { print("FAIL null-base"); return 1; }
+    if (heap_usable_size(base - 8) != 0) { print("FAIL below-usable"); return 1; }
+    // forged interior provenance fails closed: byte-perfect slots in
+    // ordinary payload never manufacture ownership without the
+    // allocator-owned header tag. Original stays live and intact.
+    var fb = malloc(256);
+    if (fb == 0) { print("FAIL forge-alloc"); return 1; }
+    fill8(fb + 128, 64);
+    var fp = fb + 64;
+    arch_mmio_write64(fp - 32, 0);
+    arch_mmio_write64(fp - 24, fb);
+    arch_mmio_write64(fp - 16, 8);
+    arch_mmio_write64(fp - 8, 8);
+    var fa0 = heap_nalloc();
+    var ff0 = heap_nfree();
+    if (alloc_base_of(fp) != 0) { print("FAIL forge-base"); return 1; }
+    if (heap_usable_size(fp) != 0) { print("FAIL forge-usable"); return 1; }
+    free_raw(fp);
+    if (heap_nalloc() != fa0 || heap_nfree() != ff0) { print("FAIL forge-census"); return 1; }
+    if (heap_usable_size(fb) < 256) { print("FAIL forge-live"); return 1; }
+    if (check8(fb + 128, 64) != 0) { print("FAIL forge-intact"); return 1; }
+    free_raw(fb);
+    if (heap_live_bytes() != l1) { print("FAIL probe-moved-live"); return 1; }
+    pass = pass + 1;
+    // double free is ignored exactly once (no double count, no live drift)
+    var d = malloc(32);
+    free_raw(d);
+    var ld = heap_live_bytes();
+    var fd = heap_nfree();
+    free_raw(d);
+    if (heap_nfree() != fd) { print("FAIL dbl-count"); return 1; }
+    if (heap_live_bytes() != ld) { print("FAIL dbl-live"); return 1; }
+    pass = pass + 1;
+    // aligned block: base resolves, realloc preserves alignment+content,
+    // one unified free ends it
+    var ap = heap_memalign(4096, 100);
+    if (ap == 0) { print("FAIL ap"); return 1; }
+    if ((ap & 4095) != 0) { print("FAIL ap-align"); return 1; }
+    var ab = alloc_base_of(ap);
+    if (ab == 0 || ab == ap) { print("FAIL ap-base"); return 1; }
+    if (ab < base || ab >= end) { print("FAIL ap-base-window"); return 1; }
+    fill8(ap, 100);
+    var aq = heap_realloc(ap, 9000);
+    if (aq == 0) { print("FAIL ap-grow"); return 1; }
+    if ((aq & 4095) != 0) { print("FAIL ap-grow-align"); return 1; }
+    if (check8(aq, 100) != 0) { print("FAIL ap-grow-content"); return 1; }
+    if (heap_usable_size(ap) != 0) { print("FAIL ap-old-live"); return 1; }
+    free_raw(aq);
+    if (heap_usable_size(aq) != 0) { print("FAIL ap-freed"); return 1; }
+    pass = pass + 1;
+    free_raw(q);
+    // large multi-bin allocations stay in-window
+    var big1 = malloc(1048576);
+    var big2 = malloc(4194304);
+    if (big1 == 0 || big2 == 0) { print("FAIL big"); return 1; }
+    if (big1 < base || big1 >= end || big2 < base || big2 >= end) { print("FAIL big-window"); return 1; }
+    if (heap_usable_size(big1) < 1048576) { print("FAIL big1-usable"); return 1; }
+    if (heap_usable_size(big2) < 4194304) { print("FAIL big2-usable"); return 1; }
+    if (heap_peak_bytes() < heap_live_bytes()) { print("FAIL peak"); return 1; }
+    pass = pass + 1;
+    free_raw(big1);
+    free_raw(big2);
+    // OOM Result layer (shape/result/recovery diagnosed inside)
+    if (oom_phase() != 0) { return 1; }
+    pass = pass + 1;
+    // cursor never retreats out of the window
+    var cur = heap_cursor_of();
+    if (cur < base || cur > end) { print("FAIL cursor"); return 1; }
+    pass = pass + 1;
+    // exact balance: every test allocation died exactly once
+    if (heap_live_bytes() != l0) { print("FAIL balance-live"); return 1; }
+    if (heap_nalloc() - a0 != heap_nfree() - f0) { print("FAIL balance-count"); return 1; }
+    pass = pass + 1;
+    // Current R1 manifest count: deleting a block without updating this
+    // constant and the gate's expectation trips RED (proof-chain custody).
+    if (pass != 9) { print("FAIL count"); return 1; }
+    print("R1-PROV-OK passes=");
+    print(pass);
+    return 0;
+}

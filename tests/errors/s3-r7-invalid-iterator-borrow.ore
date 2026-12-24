@@ -1,0 +1,10 @@
+fn main() -> int {
+    var raw = new Arr(1);
+    var values: Slice<int> = slice_from_ptr(raw, 1);
+    let borrowed = &values;
+    for (var i = 0; i < slice_len(values); i = i + 1) {
+        values[i] = i;
+    }
+    let after = borrowed;
+    return 0;
+}

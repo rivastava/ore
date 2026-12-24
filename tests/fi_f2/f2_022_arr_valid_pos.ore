@@ -1,0 +1,10 @@
+// FI-REQ-022 positive: valid in-bounds Arr access must PASS and run.
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    p[0] = 10;
+    p[1] = 20;
+    p[2] = 30;
+    let v = p[1];
+    print(v);
+    return 0;
+}

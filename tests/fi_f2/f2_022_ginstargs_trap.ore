@@ -1,0 +1,20 @@
+// FI-REQ-022 T1b negative (Slice-enforced specialization arg vector):
+// indexing a GInst arg vector out of bounds must trap at runtime via the
+// Slice bound, not read adjacent memory. In-bounds access (66) must keep
+// working. The invalid index is dynamic so only the runtime check can
+// catch it.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+#include "../../stdlib/backend_ir.ore"
+#include "../../stdlib/lower.ore"
+fn main() -> int {
+    var g = GInst("tprobe", 7, "tspec", 2, slice_from_ptr(new Arr(2), 2), "tconc", null, null);
+    g.args[0] = 55;
+    g.args[1] = 66;
+    print(g.args[1]);
+    var i = 5;
+    print(g.args[i]);
+    return 0;
+}

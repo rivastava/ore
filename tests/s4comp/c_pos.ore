@@ -1,0 +1,51 @@
+// C-POS: duplicate Ok/Err + Unavailable across independent enums, resolved
+// by type context (return, binding, argument). P1/P2/P3/P4/P5/P7.
+#include "../../stdlib/vec.ore"
+
+enum ResultA {
+    Ok(v: int),
+    Err(e: int)
+}
+enum ResultB {
+    Ok(v: int),
+    Err(e: int)
+}
+enum ClockError {
+    Unavailable,
+    Io
+}
+enum SyncError {
+    Unavailable,
+    Busy
+}
+fn make_a() -> ResultA {
+    return Ok(11);
+}
+fn use_a(r: ResultA) -> int {
+    match (r) {
+        Ok(v) => { return v; }
+        Err(e) => { return 0 - e; }
+    }
+    return 0;
+}
+fn main() -> int {
+    var a: ResultA = Ok(1);
+    print(use_a(a));
+    print(use_a(make_a()));
+    var b: ResultB = Err(2);
+    match (b) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+    var c: ClockError = Unavailable;
+    match (c) {
+        Unavailable => { print(301); }
+        Io => { print(302); }
+    }
+    var s: SyncError = Unavailable;
+    match (s) {
+        Unavailable => { print(401); }
+        Busy => { print(402); }
+    }
+    return 0;
+}

@@ -1,0 +1,17 @@
+// Valid: move + return inside a loop (moved path cannot reach later use).
+#include "_common.inc"
+fn drain() -> int {
+    var done = 0;
+    while (done == 0) {
+        var t = mk();
+        var e = eat(t);
+        return e;
+    }
+    return 0;
+}
+fn main() -> int {
+    var r = drain();
+    if (r != 5) { print("FAIL v1"); return 1; }
+    print("T3-ENTRY-V1-OK");
+    return 0;
+}

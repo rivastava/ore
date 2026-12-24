@@ -1,0 +1,28 @@
+// UART: n=2 fallthrough takes, 4 allocs, 4 frees (continue+break+2 takes).
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+fn scen() -> int {
+    var i = 0;
+    var n = 0;
+    while (i < 5) {
+        var o = mk();
+        i = i + 1;
+        if (i == 2) { continue; }
+        if (i == 4) { break; }
+        n = n + 1;
+        takes(o);
+    }
+    return n;
+}fn main() -> int {
+    print(scen());
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

@@ -1,0 +1,8 @@
+// negative: 16-byte store on an 8-byte allocation must trap.
+// Expected: RC!=0 (bounds_trap, 134).
+fn main() -> int {
+    var a = new Arr(1);
+    v128_store_u32(a, v128_splat_u32(7));
+    print(0);
+    return 0;
+}

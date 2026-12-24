@@ -1,0 +1,42 @@
+#include "stdlib/arch.ore"
+extern fn arch_svc_auth_derive(parent: int, holder: int, base: int, end: int, rights: int, canDelegate: int) -> int;
+extern fn arch_svc_auth_revoke(target: int) -> int;
+extern fn arch_svc_auth_destroy(target: int) -> int;
+
+fn test_derive() -> int {
+    // Try to derive from heap parent 5 (heap) with valid bounds
+    // heap is 0x42000000-0xc0000000, parent is 5, holder 1, base 0x42000000, end 0x42100000, rights RW (0), canDelegate 0
+    var r = arch_svc_auth_derive(5, 1, 0x42000000, 0x42100000, 0, 0);
+    if (r < 0) { return 1; } // should succeed
+    // Try to derive with wrong holder (should fail? No, holder is target, actor is 1, parent holder is 1, so holder can be 0 or 1, both valid)
+    // Try to derive with non-existent parent
+    var r2 = arch_svc_auth_derive(999, 1, 0x42000000, 0x42100000, 0, 0);
+    if (r2 != -1) { return 2; }
+    // Try to derive with bounds amplification
+    var r3 = arch_svc_auth_derive(5, 1, 0x41000000, 0x42100000, 0, 0);
+    if (r3 != -1) { return 3; }
+    // Try to derive with rights amplification (heap RW -> RX should fail)
+    var r4 = arch_svc_auth_derive(5, 1, 0x42000000, 0x42100000, 1, 0);
+    if (r4 != -1) { return 4; }
+    // Try to revoke the derived one
+    var rev = arch_svc_auth_revoke(r);
+    if (rev != 0) { return 5; }
+    // Try to use revoked id again (should fail as it's not parent for new derive, but we can try to derive from revoked id)
+    var r5 = arch_svc_auth_derive(r, 1, 0x42000000, 0x42010000, 0, 0);
+    if (r5 != -1) { return 6; }
+    return 0;
+}
+
+fn _ore_task() -> int {
+    var res = test_derive();
+    if (res == 0) {
+        // success: print 'P'
+        arch_svc_putchar(80);
+    } else {
+        // fail: print 'F' and code
+        arch_svc_putchar(70);
+        arch_svc_putchar(48 + res);
+    }
+    arch_svc_exit(0);
+    return 0;
+}

@@ -1,0 +1,17 @@
+// a1_syncfail: sync-failure injection must fail the commit loudly (no
+// ACK without fsync). Failed autocommit aborts its private txn, so the
+// next statement is not stranded Busy; the failed row is absent.
+#include "sql.ore"
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_syncfail.db", "build/t5/a1_syncfail.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    sto_set_syncfail(1);
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (7, 1, 2)"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 7"));
+    sto_set_syncfail(0);
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (7, 1, 2)"));
+    print(sql_exec(&mut db, &mut sess, "SELECT a b FROM kv WHERE id = 7"));
+    print(sql_exec(&mut db, &mut sess, "INTEGRITY"));
+    return 0;
+}

@@ -1,0 +1,7 @@
+// slice-empty: empty slice
+fn main() -> int {
+    let s: Slice<int> = slice_empty();
+    let l = slice_len(s);
+    print(l);
+    return 0;
+}

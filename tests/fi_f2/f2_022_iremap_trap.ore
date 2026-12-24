@@ -1,0 +1,21 @@
+// FI-REQ-022 T2a negative (Slice-enforced inline vreg map): indexing an
+// i_remap rmap out of bounds must trap at runtime via the Slice bound,
+// not read adjacent memory. The index is data (a vreg id from the callee
+// inst), so only the runtime check can catch it. In-bounds rename
+// (dst 1 -> 1) prints first.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+#include "../../stdlib/backend_ir.ore"
+#include "../../stdlib/opt.ore"
+fn main() -> int {
+    var m = fresh_int_slice(2);
+    m[0] = 0;
+    m[1] = 1;
+    var r = i_remap(IConst(1, 0, 42), m, 0);
+    match (r) { IConst(dd, _, _) => { print(dd); } _ => { print(-1); } }
+    var bad = i_remap(IConst(9, 0, 42), m, 0);
+    match (bad) { IConst(dd2, _, _) => { print(dd2); } _ => { print(-1); } }
+    return 0;
+}

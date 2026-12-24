@@ -1,0 +1,160 @@
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/front.ore"
+#include "../../stdlib/ir.ore"
+
+fn bad_indirect() -> int {
+    var params = fresh_int_slice(1);
+    var pelems = fresh_int_slice(1);
+    params[0] = 0;
+    pelems[0] = 0;
+    var fp = fnptr_intern(0, 0, params, pelems, 1);
+    var vty = fresh_int_slice(3);
+    var velem = fresh_int_slice(3);
+    var locs = fresh_int_slice(3);
+    var slty = fresh_int_slice(1);
+    vty[0] = fp;
+    vty[1] = 221;
+    vty[2] = 0;
+    velem[0] = 0;
+    velem[1] = 0;
+    velem[2] = 0;
+    locs[0] = -100;
+    locs[1] = -100;
+    locs[2] = -100;
+    slty[0] = 0;
+    var n2 = INode(IRet(-1), null);
+    var n1 = INode(ICallIndirect(2, 0, IArg(1, null)), n2);
+    var n0 = INode(IConst(1, 221, 0), n1);
+    n0 = INode(IConst(0, fp, 0), n0);
+    var b = IBlock(0, n0, null);
+    var f = IFn("bad_indirect", 200, 0, 0, 3, 0, locs, 0, vty, velem, slty, b, 1, null, 0);
+    return verify_prog(IProg(f, null, null, null, ""), null);
+}
+
+fn bad_closure() -> int {
+    var params = fresh_int_slice(1);
+    var pelems = fresh_int_slice(1);
+    params[0] = 0;
+    pelems[0] = 0;
+    var clos = closure_intern(0, 0, params, pelems, 1);
+    var vty = fresh_int_slice(3);
+    var velem = fresh_int_slice(3);
+    var locs = fresh_int_slice(3);
+    var slty = fresh_int_slice(1);
+    vty[0] = clos;
+    vty[1] = 221;
+    vty[2] = 0;
+    velem[0] = 0;
+    velem[1] = 0;
+    velem[2] = 0;
+    locs[0] = -100;
+    locs[1] = -100;
+    locs[2] = -100;
+    slty[0] = 0;
+    var n2 = INode(IRet(-1), null);
+    var n1 = INode(ClosureCall(2, 0, IArg(1, null), 0), n2);
+    var n0 = INode(IConst(1, 221, 0), n1);
+    n0 = INode(IConst(0, clos, 0), n0);
+    var b = IBlock(0, n0, null);
+    var f = IFn("bad_closure", 200, 0, 0, 3, 0, locs, 0, vty, velem, slty, b, 1, null, 0);
+    return verify_prog(IProg(f, null, null, null, ""), null);
+}
+
+fn bad_indirect_return() -> int {
+    var params = fresh_int_slice(1);
+    var pelems = fresh_int_slice(1);
+    params[0] = 0;
+    pelems[0] = 0;
+    var fp = fnptr_intern(0, 0, params, pelems, 0);
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var locs = fresh_int_slice(2);
+    var slty = fresh_int_slice(1);
+    vty[0] = fp;
+    vty[1] = 221;
+    velem[0] = 0;
+    velem[1] = 0;
+    locs[0] = -100;
+    locs[1] = -100;
+    slty[0] = 0;
+    var n2 = INode(IRet(-1), null);
+    var n1 = INode(ICallIndirect(1, 0, null), n2);
+    var n0 = INode(IConst(0, fp, 0), n1);
+    var b = IBlock(0, n0, null);
+    var f = IFn("bad_indirect_return", 200, 0, 0, 2, 0, locs, 0, vty, velem, slty, b, 1, null, 0);
+    return verify_prog(IProg(f, null, null, null, ""), null);
+}
+
+fn bad_closure_return() -> int {
+    var params = fresh_int_slice(1);
+    var pelems = fresh_int_slice(1);
+    params[0] = 0;
+    pelems[0] = 0;
+    var clos = closure_intern(0, 0, params, pelems, 0);
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var locs = fresh_int_slice(2);
+    var slty = fresh_int_slice(1);
+    vty[0] = clos;
+    vty[1] = 221;
+    velem[0] = 0;
+    velem[1] = 0;
+    locs[0] = -100;
+    locs[1] = -100;
+    slty[0] = 0;
+    var n2 = INode(IRet(-1), null);
+    var n1 = INode(ClosureCall(1, 0, null, 0), n2);
+    var n0 = INode(IConst(0, clos, 0), n1);
+    var b = IBlock(0, n0, null);
+    var f = IFn("bad_closure_return", 200, 0, 0, 2, 0, locs, 0, vty, velem, slty, b, 1, null, 0);
+    return verify_prog(IProg(f, null, null, null, ""), null);
+}
+
+fn bad_cross_mov() -> int {
+    var params = fresh_int_slice(1);
+    var pelems = fresh_int_slice(1);
+    var fp = fnptr_intern(0, 0, params, pelems, 0);
+    var clos = closure_intern(0, 0, params, pelems, 0);
+    var wit = witness_intern("Eq", 0, "eq_int");
+    var vty = fresh_int_slice(4);
+    var velem = fresh_int_slice(4);
+    var locs = fresh_int_slice(4);
+    var slty = fresh_int_slice(1);
+    vty[0] = 225;
+    vty[1] = clos;
+    vty[2] = wit;
+    vty[3] = fp;
+    velem[0] = 0;
+    velem[1] = 0;
+    velem[2] = 0;
+    velem[3] = 0;
+    locs[0] = -100;
+    locs[1] = -100;
+    locs[2] = -100;
+    locs[3] = -100;
+    slty[0] = 0;
+    var n4 = INode(IRet(-1), null);
+    var n3 = INode(IMov(3, 2), n4);
+    var n2 = INode(IMov(2, 1), n3);
+    var n1 = INode(IMov(1, 0), n2);
+    var n0 = INode(IConst(0, 225, 0), n1);
+    var b = IBlock(0, n0, null);
+    var f = IFn("bad_cross_mov", 200, 0, 0, 4, 0, locs, 0, vty, velem, slty, b, 1, null, 0);
+    return verify_prog(IProg(f, null, null, null, ""), null);
+}
+
+fn main() -> int {
+    var a = bad_indirect();
+    var b = bad_closure();
+    var d = bad_indirect_return();
+    var e = bad_closure_return();
+    var c = bad_cross_mov();
+    print(a);
+    print(b);
+    print(d);
+    print(e);
+    print(c);
+    if (a > 0 && b > 0 && c > 0 && d > 0 && e > 0) { return 0; }
+    return 1;
+}

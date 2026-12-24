@@ -1,0 +1,10 @@
+extern "C" fn ore_apply(cb: fn(int) -> int, value: int) -> int;
+
+fn wrong(value: bool) -> bool {
+    return value;
+}
+
+fn main() -> int {
+    var callback = wrong;
+    return ore_apply(callback, 1);
+}

@@ -1,0 +1,12 @@
+// cap-wrong: use wrong cap for address (child cap range mismatch)
+fn main() -> int {
+    let a: Cap = cap_create(3, 0x1000, 0x2000);
+    let b: Cap = cap_create(3, 0x3000, 0x4000);
+    unsafe(a) {
+        let v = volatile_load(b, 0x3000);
+        print(v);
+    }
+    destroy(a);
+    destroy(b);
+    return 0;
+}

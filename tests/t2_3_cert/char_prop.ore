@@ -1,0 +1,10 @@
+// T2.3 char-constprop regression: optimization must not break a program
+// that runs unoptimized. print((65 as char)) runs under --noopt; every
+// optimizing tier used to abort with "IConst invalid type: 220" because
+// const-propagation materialized a char-typed IConst outside the
+// verifier's IConst domain. Pre-fix status: abort under legacy/t0/t2.
+// Note: prints via the signed-64 carrier (65), matching --noopt.
+fn main() -> int {
+  print((65 as char));
+  return 0;
+}

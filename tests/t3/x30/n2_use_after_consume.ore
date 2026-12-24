@@ -1,0 +1,12 @@
+// X3-0 N2: capture used after the body consumed it rejects.
+#include "../../../stdlib/vec.ore"
+fn sink(v: Vec<int>) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var f = fn() -> int captures[move v] { sink(v); return vec_get_int(&v, 0); };
+    print(f());
+    return 0;
+}

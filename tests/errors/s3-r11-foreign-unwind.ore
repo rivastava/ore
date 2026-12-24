@@ -1,0 +1,5 @@
+extern "C unwind" fn ore_may_unwind(value: int) -> int;
+
+fn main() -> int {
+    return ore_may_unwind(1);
+}

@@ -1,0 +1,21 @@
+#include "../stdlib/front.ore"
+#include "../stdlib/array.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+fn main() -> int {
+    var b0 = IBlock(0, null, null);
+    var n1 = INode(IRet(-1), null);
+    var n0 = INode(IUn(99, 1, 0), n1);
+    b0.insts = n0;
+    var vty = fresh_int_slice(2);
+    var velem = fresh_int_slice(2);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(2);
+    vty[0]=0; vty[1]=0; velem[0]=0; velem[1]=0; locs[0]=-100; locs[1]=-100; slty[0]=0;
+    var f = IFn("bad_un", 200, 0, 0, 2, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+    var p = IProg(f, null, null, null, "");
+    var e = verify_prog(p, null);
+    if (e > 0) { print("VERIFY-FAIL un op correctly rejected\n"); return 0; }
+    print("FAIL: corrupt IUn not rejected\n");
+    return 1;
+}

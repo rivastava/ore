@@ -1,0 +1,64 @@
+module ns_a;
+
+pub struct Item {
+    pub value: int,
+}
+
+pub newtype Token {
+    pub value: int,
+}
+
+pub enum Flag {
+    On,
+    Off,
+}
+
+pub const VALUE: int = 11;
+pub static MUT: int = 12;
+pub type Alias = int;
+
+struct Hidden {
+    value: int,
+}
+
+const SECRET: int = 99;
+
+pub trait Marker<T> {
+    fn mark(value: T) -> bool;
+}
+
+pub fn mark(value: int) -> bool {
+    return true;
+}
+
+// Braces in both a string and a comment must not affect the next declaration's
+// top-level module identity.
+pub fn make_item(value: int) -> Item {
+    print("{"); // comment brace {
+    print("}"); // comment brace {
+    return Item(value);
+}
+
+pub fn make_token(value: int) -> Token {
+    return Token(value);
+}
+
+pub fn token_value(value: Token) -> int {
+    return value.value;
+}
+
+pub fn make_on() -> Flag {
+    return On;
+}
+
+pub fn flag_value(flag: Flag) -> int {
+    match (flag) {
+        On => { return 1; }
+        Off => { return 0; }
+    }
+    return -1;
+}
+
+pub fn alias_value(value: Alias) -> int {
+    return value;
+}

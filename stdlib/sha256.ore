@@ -1,0 +1,246 @@
+// sha256.ore — ORE-owned SHA-256.
+//
+// Pure software implementation (FIPS 180-4). Every digest decision is ORE
+// code; Python hashlib is a differential oracle only, never consulted in
+// production. Used for per-member archive hashes (tamper evidence) and
+// later package identity.
+//
+// API: sha256_hex(msg: str) -> 64-char lowercase hex digest of the message
+// bytes (ORE str code units 0..255). Byte-oriented: multibyte content must
+// be encoded by the caller.
+
+fn sha_M64() -> int { return 0 - 1; }
+
+// SHA-256 is a 32-bit algorithm: every word-producing operation reduces
+// mod 2^32. ORE ints are 64-bit, so each function masks its result.
+// (An earlier revision wrapped mod 2^64 and failed every vector.)
+fn sha_M32() -> int { return 4294967295; }
+
+// Logical shift right (ORE >> is arithmetic; the mask clears the
+// sign-extended top bits). n must be in 1..63 (all call sites obey).
+fn sha_shr(x: int, n: int) -> int {
+    return (x >> n) & ((1 << (64 - n)) - 1);
+}
+
+fn sha_rotr(x: int, n: int) -> int {
+    // 32-bit rotate (all call sites are 32-bit words). The shift count
+    // complement is 32-n, not 64-n: wrapping must stay inside the word.
+    var ux = x & sha_M32();
+    var r = (sha_shr(ux, n) | (ux << (32 - n))) & sha_M32();
+    return r;
+}
+
+fn sha_Ch(x: int, y: int, z: int) -> int {
+    return ((x & y) ^ ((~x) & z)) & sha_M32();
+}
+
+fn sha_Maj(x: int, y: int, z: int) -> int {
+    return ((x & y) ^ (x & z) ^ (y & z)) & sha_M32();
+}
+
+fn sha_S0(x: int) -> int {
+    return (sha_rotr(x, 2) ^ sha_rotr(x, 13) ^ sha_rotr(x, 22)) & sha_M32();
+}
+
+fn sha_S1(x: int) -> int {
+    return (sha_rotr(x, 6) ^ sha_rotr(x, 11) ^ sha_rotr(x, 25)) & sha_M32();
+}
+
+fn sha_s0(x: int) -> int {
+    return (sha_rotr(x, 7) ^ sha_rotr(x, 18) ^ sha_shr(x, 3)) & sha_M32();
+}
+
+fn sha_s1(x: int) -> int {
+    return (sha_rotr(x, 17) ^ sha_rotr(x, 19) ^ sha_shr(x, 10)) & sha_M32();
+}
+
+fn sha_K(i: int) -> int {
+    if (i == 0) { return 1116352408; }
+    if (i == 1) { return 1899447441; }
+    if (i == 2) { return 3049323471; }
+    if (i == 3) { return 3921009573; }
+    if (i == 4) { return 961987163; }
+    if (i == 5) { return 1508970993; }
+    if (i == 6) { return 2453635748; }
+    if (i == 7) { return 2870763221; }
+    if (i == 8) { return 3624381080; }
+    if (i == 9) { return 310598401; }
+    if (i == 10) { return 607225278; }
+    if (i == 11) { return 1426881987; }
+    if (i == 12) { return 1925078388; }
+    if (i == 13) { return 2162078206; }
+    if (i == 14) { return 2614888103; }
+    if (i == 15) { return 3248222580; }
+    if (i == 16) { return 3835390401; }
+    if (i == 17) { return 4022224774; }
+    if (i == 18) { return 264347078; }
+    if (i == 19) { return 604807628; }
+    if (i == 20) { return 770255983; }
+    if (i == 21) { return 1249150122; }
+    if (i == 22) { return 1555081692; }
+    if (i == 23) { return 1996064986; }
+    if (i == 24) { return 2554220882; }
+    if (i == 25) { return 2821834349; }
+    if (i == 26) { return 2952996808; }
+    if (i == 27) { return 3210313671; }
+    if (i == 28) { return 3336571891; }
+    if (i == 29) { return 3584528711; }
+    if (i == 30) { return 113926993; }
+    if (i == 31) { return 338241895; }
+    if (i == 32) { return 666307205; }
+    if (i == 33) { return 773529912; }
+    if (i == 34) { return 1294757372; }
+    if (i == 35) { return 1396182291; }
+    if (i == 36) { return 1695183700; }
+    if (i == 37) { return 1986661051; }
+    if (i == 38) { return 2177026350; }
+    if (i == 39) { return 2456956037; }
+    if (i == 40) { return 2730485921; }
+    if (i == 41) { return 2820302411; }
+    if (i == 42) { return 3259730800; }
+    if (i == 43) { return 3345764771; }
+    if (i == 44) { return 3516065817; }
+    if (i == 45) { return 3600352804; }
+    if (i == 46) { return 4094571909; }
+    if (i == 47) { return 275423344; }
+    if (i == 48) { return 430227734; }
+    if (i == 49) { return 506948616; }
+    if (i == 50) { return 659060556; }
+    if (i == 51) { return 883997877; }
+    if (i == 52) { return 958139571; }
+    if (i == 53) { return 1322822218; }
+    if (i == 54) { return 1537002063; }
+    if (i == 55) { return 1747873779; }
+    if (i == 56) { return 1955562222; }
+    if (i == 57) { return 2024104815; }
+    if (i == 58) { return 2227730452; }
+    if (i == 59) { return 2361852424; }
+    if (i == 60) { return 2428436474; }
+    if (i == 61) { return 2756734187; }
+    if (i == 62) { return 3204031479; }
+    if (i == 63) { return 3329325298; }
+    return 0;
+}
+
+// (dedupe: sha_M64 is defined once near the top of this file)
+
+// Compress one 64-byte block (bytes from data at bo) into state st.
+fn sha_compress(st: ptr, data: ptr, n: int, bo: int) {
+    var w = new Arr(64);
+    var i = 0;
+    while (i < 16) {
+        var b0 = checked_read(data, n, bo + i * 4);
+        var b1 = checked_read(data, n, bo + i * 4 + 1);
+        var b2 = checked_read(data, n, bo + i * 4 + 2);
+        var b3 = checked_read(data, n, bo + i * 4 + 3);
+        w[i] = (((((b0 * 256) + b1) * 256) + b2) * 256) + b3;
+        i = i + 1;
+    }
+    while (i < 64) {
+        var v = (checked_read(w, 64, i - 16) + sha_s0(checked_read(w, 64, i - 15)) + checked_read(w, 64, i - 7) + sha_s1(checked_read(w, 64, i - 2))) & sha_M32();
+        checked_write(w, 64, i, v);
+        i = i + 1;
+    }
+    var a = checked_read(st, 8, 0);
+    var b = checked_read(st, 8, 1);
+    var c = checked_read(st, 8, 2);
+    var d = checked_read(st, 8, 3);
+    var e = checked_read(st, 8, 4);
+    var f = checked_read(st, 8, 5);
+    var g = checked_read(st, 8, 6);
+    var h = checked_read(st, 8, 7);
+    i = 0;
+    while (i < 64) {
+        var t1 = (h + sha_S1(e) + sha_Ch(e, f, g) + sha_K(i) + checked_read(w, 64, i)) & sha_M32();
+        var t2 = (sha_S0(a) + sha_Maj(a, b, c)) & sha_M32();
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & sha_M32();
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & sha_M32();
+        i = i + 1;
+    }
+    checked_write(st, 8, 0, (checked_read(st, 8, 0) + a) & sha_M32());
+    checked_write(st, 8, 1, (checked_read(st, 8, 1) + b) & sha_M32());
+    checked_write(st, 8, 2, (checked_read(st, 8, 2) + c) & sha_M32());
+    checked_write(st, 8, 3, (checked_read(st, 8, 3) + d) & sha_M32());
+    checked_write(st, 8, 4, (checked_read(st, 8, 4) + e) & sha_M32());
+    checked_write(st, 8, 5, (checked_read(st, 8, 5) + f) & sha_M32());
+    checked_write(st, 8, 6, (checked_read(st, 8, 6) + g) & sha_M32());
+    checked_write(st, 8, 7, (checked_read(st, 8, 7) + h) & sha_M32());
+}
+
+fn sha_hexdig(d: int) -> str {
+    return slice("0123456789abcdef", d, d + 1);
+}
+
+// SHA-256 over explicit bytes. data holds n bytes (values 0..255).
+// Returns the 64-char lowercase hex digest.
+fn sha256_of_arr(data: ptr, n: int) -> str {
+    var st = new Arr(8);
+    checked_write(st, 8, 0, 1779033703);
+    checked_write(st, 8, 1, 3144134277);
+    checked_write(st, 8, 2, 1013904242);
+    checked_write(st, 8, 3, 2773480762);
+    checked_write(st, 8, 4, 1359893119);
+    checked_write(st, 8, 5, 2600822924);
+    checked_write(st, 8, 6, 528734635);
+    checked_write(st, 8, 7, 1541459225);
+    // Padded length: msg || 0x80 || zeros || 64-bit bit-length.
+    var bitlen = n * 8;
+    var total = n + 1;
+    var rem = total - (total / 64) * 64;
+    if (rem > 56) { total = total + (64 - rem) + 64; } else { total = total + (56 - rem) + 8; }
+    var nb = new Arr(total);
+    var i = 0;
+    while (i < total) {
+        var bv = 0;
+        if (i < n) {
+            bv = checked_read(data, n, i);
+        } else {
+            if (i == n) { bv = 128; } else {
+                if (i >= total - 8) {
+                    var sh = (total - 1 - i) * 8;
+                    bv = (bitlen >> sh) & 0xFF;
+                }
+            }
+        }
+        checked_write(nb, total, i, bv);
+        i = i + 1;
+    }
+    var bo = 0;
+    while (bo < total) {
+        sha_compress(st, nb, total, bo);
+        bo = bo + 64;
+    }
+    var out = "";
+    i = 0;
+    while (i < 8) {
+        var wv = checked_read(st, 8, i);
+        var k = 0;
+        while (k < 8) {
+            var sh2 = (7 - k) * 4;
+            var hv = (wv >> sh2) & 0xF;
+            if (hv < 0) { hv = hv + 16; }
+            out = cat(out, slice("0123456789abcdef", hv, hv + 1));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// SHA-256 hex digest of the message's code units (bytes for ASCII text).
+fn sha256_hex(msg: str) -> str {
+    var n = len(msg);
+    var data = new Arr(n + 1);
+    var i = 0;
+    while (i < n) {
+        checked_write(data, n + 1, i, code(msg, i));
+        i = i + 1;
+    }
+    return sha256_of_arr(data, n);
+}

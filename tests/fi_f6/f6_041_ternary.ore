@@ -1,0 +1,23 @@
+// ternary `c ? t : e`; only the selected branch executes.
+// Eager && / || are unchanged (nested ifs, not ternary).
+fn pick(c: bool, x: int, y: int) -> int {
+    return c ? x : y;
+}
+fn side(which: int) -> int {
+    print(100 + which);
+    return which;
+}
+fn main() -> int {
+    var x = 3;
+    print(x > 2 ? 10 : 20);
+    print(x < 2 ? 10 : 20);
+    print(pick(true, 1, 2));
+    print(pick(false, 1, 2));
+    print(true ? 1 : 1 / 0);
+    print(false ? 1 / 0 : 7);
+    print(side(1) > 0 ? side(2) : side(3));
+    var s = x == 3 ? "three" : "other";
+    print(s);
+    print(x > 2 ? x < 5 ? 100 : 200 : 300);
+    return 0;
+}

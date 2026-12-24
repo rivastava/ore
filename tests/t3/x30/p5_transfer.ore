@@ -1,0 +1,27 @@
+// X3-0 P5: closure transferred (moved) then called exactly once.
+#include "../../../stdlib/vec.ore"
+static DROPS: int = 0;
+struct Counted {
+    v: Vec<int>
+}
+fn counted_drop(x: &mut Counted) -> int {
+    DROPS = DROPS + 1;
+    return 0;
+}
+impl Drop for Counted {
+    drop: counted_drop
+}
+fn sink(c: Counted) -> int {
+    return 0;
+}
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 65);
+    var c = Counted(v);
+    var d0 = DROPS;
+    var f = fn(x: int) -> int captures[move c] { sink(c); return x + 1; };
+    var g = f;
+    print(g(6));
+    print(DROPS - d0);
+    return 0;
+}

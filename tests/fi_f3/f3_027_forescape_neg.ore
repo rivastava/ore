@@ -1,0 +1,14 @@
+// FI-REQ-027 negative: returning a for-body-local loan must FAIL even when
+// the function holds no other borrow. Guards lane activation: the borrow
+// lane must traverse SFor parts, not skip loop-only-borrow functions.
+fn f(c: int, y: &int) -> &int {
+    var i = 0;
+    for (i = 0; i < 3; i = i + 1) { var x = i; let q = &x; return q; }
+    return y;
+}
+fn main() -> int {
+    var v = 7;
+    let r = &v;
+    print(*f(0, r));
+    return 0;
+}

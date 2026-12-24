@@ -1,0 +1,1044 @@
+// string.ore -- ordinary-library validated String, text spans, tiny-core
+// format/parse, and endian/cursor checked decode (T1 R4).
+//
+// Bytes and text are distinct machine facts:
+//   Slice<u8> = borrowed arbitrary bytes (may split UTF-8 mid-scalar)
+//   ByteBuf   = owned arbitrary bytes (0x00, 0xFF, malformed UTF-8 valid;
+//               no validation, no NUL termination; closed in R3, unchanged)
+//   String    = owned VALIDATED UTF-8 over exactly one ByteBuf
+//   char      = Unicode scalar value type (4B; distinct from u8)
+//   str       = existing thin NUL-terminated literal (task-lifetime,
+//               copyable; preserved as-is, ingestion edge only)
+//
+// String invariant: every live String contains valid UTF-8. The backing
+// is one ByteBuf (no second owned byte representation): the struct holds
+// a ByteBuf value, growth reuses ByteBuf's doubling discipline, and
+// final-owner destruction flows through the R3 structural walk, which
+// recurses into the ByteBuf field (whose witness releases the buffer)
+// and frees both shells. No String witness is needed or present: the
+// walk sees nominal-typed fields, while raw-ptr buffers (Vec's, ByteBuf's
+// own) are exactly what witnesses are for. Nested composition crossing
+// by value is sound (pinned by the r4_nested family).
+//
+// Spelling constraint (language, not taste): borrows form only over whole
+// variables, never over fields. A String op holding &mut String therefore
+// cannot delegate by calling bytebuf_push(&mut s.buf, ...). All String
+// ops spell storage inline on s.buf.* fields (direct field read/write
+// through a borrow is ordinary). The same holds for Frame fields. Where
+// a whole local is available, delegation is used (bytebuf_push on locals,
+// pass-through of shared borrows). Storage, token, growth arithmetic,
+// and Drop stay shared in mechanism; only the call spelling is inline.
+//
+// Validation authority: utf8_validate_raw(p, n) is the single gate every
+// construction path funnels through (from_str, from_bytebuf, push_str
+// span check, frame names). Concatenation needs no revalidation: valid +
+// valid on a scalar boundary is valid, and every append path preserves
+// the boundary. push_str validates its span in a temp ByteBuf before the
+// target length moves, so failure leaves the previous valid value intact.
+//
+// Error codes (int payloads, documented, pinned by tests). Nominal
+// payloads use dedicated enums (StringResult SOk/SErr, ScalarResult
+// ScOk/ScErr, FrameResult FOk/FErr); int lanes use generic Result Ok/Err:
+//   builders/puts : 0 ok, -2 growth overflow (old value intact), -3 bad
+//                   value (range), -1 invalid text (target unchanged)
+//   from/slice    : SErr(1) invalid UTF-8, SErr(2) mid-scalar boundary
+//   format        : -4 unknown spec (fmt-unknown-spec falsifier)
+//   parse         : Err(4) malformed, Err(5) overflow
+//   cursor        : Err(6) truncated (position NOT advanced)
+// Out-of-range indices trap loud (null-store idiom), never Err: the
+// governing code-bounds rule (i >= len -> trap) is preserved, and the
+// historical NUL-as-bound behavior stays retired.
+//
+// Growth: doubling from 4 (same shape as ByteBuf), overflow checked,
+// OOM fatal inside new Arr (R1 shape: loud death, nothing continues).
+// Failure preserves the previous valid value (truncate-back discipline).
+//
+// Ablation points (each one small, each load-bearing):
+//   A: utf8_validate_raw forced valid -> invalid text accepted
+//   B: string_is_boundary forced true -> mid-scalar slice accepted
+//   C: string_grow_for exact-size (no doubling) -> shape/proof RED
+//   D: string_format_int else-branch as 'd' -> unknown spec accepted
+//   E: cursor bounds check removed -> truncated decode accepted
+#include "vec.ore"
+#include "result.ore"
+
+// ---- String: owned validated UTF-8 ----
+
+struct String {
+    buf: ByteBuf
+}
+
+struct Scalar {
+    value: int,
+    width: int
+}
+
+// Concrete results for nominal payloads. Generic-variant construction
+// whose argument is a nominal value does not infer cleanly (the
+// fallback still codegens, but noisily), so owned-payload results use
+// dedicated enums; generic Result stays on the int lanes (parse, cursor
+// reads), where construction is inference-clean. Match sites keep the
+// same shape under different variant names.
+enum StringResult {
+    SOk(v: String),
+    SErr(e: int)
+}
+
+enum ScalarResult {
+    ScOk(v: Scalar),
+    ScErr(e: int)
+}
+
+// Byte classifier: continuation 128..191.
+fn utf8_is_cont(b: int) -> int {
+    if (b >= 128 && b <= 191) { return 1; }
+    return 0;
+}
+
+// Starter width: 1..4, or 0 for a byte that can never start a sequence
+// (continuations 128..191, overlong C0/C1, impossible F5..FF).
+fn utf8_seq_len(first: int) -> int {
+    if (first < 128) { return 1; }
+    if (first >= 194 && first <= 223) { return 2; }
+    if (first >= 224 && first <= 239) { return 3; }
+    if (first >= 240 && first <= 244) { return 4; }
+    return 0;
+}
+
+// Single validation authority: 0 = all n bytes at p are valid UTF-8,
+// 1 = invalid. Covers truncated tails, isolated continuations, overlong
+// forms (C0/C1 starters, E0+A0-floor, F0+90-floor), surrogates
+// (ED+A0..BF), and scalars above U+10FFFF (F4+90-ceiling, F5..FF).
+// Reads packed lanes exactly like bytebuf_get; empty input is valid.
+fn utf8_validate_raw(p: ptr, n: int) -> int {
+    var i = 0;
+    while (i < n) {
+        var b0 = (bytebuf_word_read(p, n, i >> 3) >> ((i & 7) << 3)) & 255;
+        if (b0 < 128) {
+            i = i + 1;
+        } else {
+            var want = 0;
+            if (b0 >= 194 && b0 <= 223) { want = 1; }
+            else {
+                if (b0 >= 224 && b0 <= 239) { want = 2; }
+                else {
+                    if (b0 >= 240 && b0 <= 244) { want = 3; }
+                    else { return 1; }
+                }
+            }
+            if (i + want >= n) { return 1; }
+            var b1 = (bytebuf_word_read(p, n, (i + 1) >> 3) >> (((i + 1) & 7) << 3)) & 255;
+            if (b0 == 224 && b1 < 160) { return 1; }
+            if (b0 == 237 && b1 > 159) { return 1; }
+            if (b0 == 240 && b1 < 144) { return 1; }
+            if (b0 == 244 && b1 > 143) { return 1; }
+            var k = 1;
+            var bad = 0;
+            while (k <= want) {
+                var bk = (bytebuf_word_read(p, n, (i + k) >> 3) >> (((i + k) & 7) << 3)) & 255;
+                if (utf8_is_cont(bk) == 0) { bad = 1; }
+                k = k + 1;
+            }
+            if (bad == 1) { return 1; }
+            i = i + want + 1;
+        }
+    }
+    return 0;
+}
+
+// Single String growth authority: ensure cap - len >= extra by doubling
+// from 4. 0 ok; -2 overflow (length and buffer untouched); -3 bad arg.
+// OOM is fatal inside new Arr. Live words are copied before the old
+// buffer releases, so every failure preserves the previous value.
+fn string_grow_for(s: &mut String, extra: int) -> int {
+    if (extra < 0) { return -3; }
+    if (extra == 0) { return 0; }
+    if (extra > 9223372036854775807 - s.buf.len) { return -2; }
+    var need = s.buf.len + extra;
+    while (s.buf.cap < need) {
+        var newcap = s.buf.cap * 2;
+        if (s.buf.cap == 0) { newcap = 4; }
+        if (newcap <= s.buf.cap) { return -2; }
+        if (newcap > 9223372036854775807) { return -2; }
+        var nwords = (newcap + 7) / 8;
+        var nb = new Arr(nwords);
+        vec_copy_words(nb, s.buf.buf, (s.buf.len + 7) / 8);
+        if (s.buf.cap > 0) { free_raw(s.buf.buf as int); }
+        s.buf.buf = nb;
+        s.buf.cap = newcap;
+    }
+    return 0;
+}
+
+// Unchecked low-level lane append. Internal primitive (growth + packed
+// lane write); NOT validity-preserving on its own. Every public builder
+// establishes validity around it (valid spans, scalar encoding,
+// digit emission). Named loudly so no caller mistakes it for a checked
+// text operation.
+fn string_push_byte_unchecked(s: &mut String, x: int) -> int {
+    if (string_grow_for(&mut *s, 1) != 0) { return -2; }
+    var word = s.buf.len >> 3;
+    var sh = (s.buf.len & 7) << 3;
+    var w = bytebuf_word_read_cap(s.buf.buf, s.buf.cap, word);
+    var cleared = w - (((w >> sh) & 255) << sh);
+    bytebuf_word_write(s.buf.buf, s.buf.cap, word, cleared + ((x & 255) << sh));
+    s.buf.len = s.buf.len + 1;
+    return 0;
+}
+
+fn string_new() -> String {
+    return String(bytebuf_new());
+}
+
+fn string_len(s: &String) -> int {
+    return s.buf.len;
+}
+
+fn string_cap(s: &String) -> int {
+    return s.buf.cap;
+}
+
+fn string_is_empty(s: &String) -> int {
+    if (s.buf.len == 0) { return 1; }
+    return 0;
+}
+
+// Byte at i; out-of-range traps loud (governing code-bounds rule).
+fn string_get(s: &String, i: int) -> int {
+    if (i < 0 || i >= s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var w = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+    return (w >> ((i & 7) << 3)) & 255;
+}
+
+// Construct from a str span: copy bytes to a temp, validate through the
+// single authority, wrap without a second copy. Invalid -> Err(1) with
+// nothing owned. (The push-failure arm is an impossible-path trap: str
+// bytes are 0..255 and str length cannot approach INT64_MAX.)
+fn string_from_str(s: str) -> StringResult {
+    var nb = bytebuf_new();
+    var i = 0;
+    var n = len(s);
+    while (i < n) {
+        if (bytebuf_push(&mut nb, code(s, i)) != 0) {
+            checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+        }
+        i = i + 1;
+    }
+    if (utf8_validate_raw(nb.buf, nb.len) != 0) {
+        return SErr(1);
+    }
+    var st = String(nb);
+    return SOk(st);
+}
+
+// Construct from arbitrary bytes: validate first (no allocation on
+// invalid), then copy. Invalid -> Err(1). ByteBuf itself is unchanged
+// and stays a valid arbitrary-bytes value.
+fn string_from_bytebuf(b: &ByteBuf) -> StringResult {
+    if (utf8_validate_raw(b.buf, b.len) != 0) { return SErr(1); }
+    var nb = bytebuf_new();
+    var i = 0;
+    while (i < b.len) {
+        var w = bytebuf_word_read(b.buf, b.len, i >> 3);
+        var by = (w >> ((i & 7) << 3)) & 255;
+        if (bytebuf_push(&mut nb, by) != 0) {
+            checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+        }
+        i = i + 1;
+    }
+    var st = String(nb);
+    return SOk(st);
+}
+
+// Downgrade to arbitrary bytes: fresh ByteBuf copy, always valid.
+// Text -> bytes is total; bytes -> text validates.
+fn string_bytes(s: &String) -> ByteBuf {
+    var nb = bytebuf_new();
+    var i = 0;
+    while (i < s.buf.len) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+        var by = (w >> ((i & 7) << 3)) & 255;
+        if (bytebuf_push(&mut nb, by) != 0) {
+            checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+        }
+        i = i + 1;
+    }
+    return nb;
+}
+
+// 1 = pos is a scalar boundary (start of a sequence, or end of text).
+// Out-of-range traps loud; mid-scalar positions return 0.
+fn string_is_boundary(s: &String, pos: int) -> int {
+    if (pos < 0 || pos > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    if (pos == s.buf.len) { return 1; }
+    var w = bytebuf_word_read(s.buf.buf, s.buf.len, pos >> 3);
+    var by = (w >> ((pos & 7) << 3)) & 255;
+    if (utf8_is_cont(by) == 1) { return 0; }
+    return 1;
+}
+
+// Validated text slice: range traps loud, mid-scalar endpoints reject
+// with Err(2). The copy needs no revalidation: valid source plus
+// boundary-aligned endpoints is valid by construction.
+fn string_slice(s: &String, a: int, b: int) -> StringResult {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    if (string_is_boundary(& *s, a) == 0) { return SErr(2); }
+    if (string_is_boundary(& *s, b) == 0) { return SErr(2); }
+    var nb = bytebuf_new();
+    var i = a;
+    while (i < b) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+        var by = (w >> ((i & 7) << 3)) & 255;
+        if (bytebuf_push(&mut nb, by) != 0) {
+            checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+        }
+        i = i + 1;
+    }
+    var st = String(nb);
+    return SOk(st);
+}
+
+// Decode one scalar at pos: trap on out-of-range, Err(1) on malformed
+// (truncated tail, bad continuation, overlong, surrogate, above-max).
+// Executes the real 2/3/4-byte paths the String contract rests on.
+fn string_decode_at(s: &String, pos: int) -> ScalarResult {
+    if (pos < 0 || pos >= s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var w0 = bytebuf_word_read(s.buf.buf, s.buf.len, pos >> 3);
+    var b0 = (w0 >> ((pos & 7) << 3)) & 255;
+    if (b0 < 128) {
+        var sc = Scalar(b0, 1);
+        return ScOk(sc);
+    }
+    var total = utf8_seq_len(b0);
+    if (total <= 1) { return ScErr(1); }
+    var want = total - 1;
+    if (pos + want >= s.buf.len) { return ScErr(1); }
+    var w1 = bytebuf_word_read(s.buf.buf, s.buf.len, (pos + 1) >> 3);
+    var b1 = (w1 >> (((pos + 1) & 7) << 3)) & 255;
+    if (b0 == 224 && b1 < 160) { return ScErr(1); }
+    if (b0 == 237 && b1 > 159) { return ScErr(1); }
+    if (b0 == 240 && b1 < 144) { return ScErr(1); }
+    if (b0 == 244 && b1 > 143) { return ScErr(1); }
+    var cp = 0;
+    if (want == 1) { cp = (b0 & 31) << 6; }
+    else {
+        if (want == 2) { cp = (b0 & 15) << 12; }
+        else { cp = (b0 & 7) << 18; }
+    }
+    var k = 1;
+    while (k <= want) {
+        var wk = bytebuf_word_read(s.buf.buf, s.buf.len, (pos + k) >> 3);
+        var bk = (wk >> (((pos + k) & 7) << 3)) & 255;
+        if (utf8_is_cont(bk) == 0) { return ScErr(1); }
+        var sh = (want - k) * 6;
+        var bit = 0;
+        var b = 0;
+        while (b < 6) {
+            if (((bk >> b) & 1) == 1) { bit = bit + (1 << sh); }
+            b = b + 1;
+            sh = sh + 1;
+        }
+        cp = cp + bit;
+        k = k + 1;
+    }
+    var sc2 = Scalar(cp, want + 1);
+    return ScOk(sc2);
+}
+
+// Scalar count: every live String is valid, so widths always advance.
+fn string_scalar_count(s: &String) -> int {
+    var n = 0;
+    var i = 0;
+    while (i < s.buf.len) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+        var b0 = (w >> ((i & 7) << 3)) & 255;
+        var st = utf8_seq_len(b0);
+        if (st == 0) { st = 1; }
+        i = i + st;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Byte equality (determinism checks, consumer comparisons).
+fn string_equal(a: &String, b: &String) -> int {
+    if (a.buf.len != b.buf.len) { return 0; }
+    var i = 0;
+    while (i < a.buf.len) {
+        var wa = bytebuf_word_read(a.buf.buf, a.buf.len, i >> 3);
+        var ba = (wa >> ((i & 7) << 3)) & 255;
+        var wb = bytebuf_word_read(b.buf.buf, b.buf.len, i >> 3);
+        var bb = (wb >> ((i & 7) << 3)) & 255;
+        if (ba != bb) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Append one scalar encoded to 1..4 bytes. Rejects negatives,
+// surrogates D800..DFFF, and values above U+10FFFF with -3; -2 on
+// growth overflow (target intact: single-scalar appends grow once up
+// front, so a -2 leaves the length unmoved).
+fn string_push_char(s: &mut String, cp: int) -> int {
+    if (cp < 0) { return -3; }
+    if (cp >= 55296 && cp <= 57343) { return -3; }
+    if (cp > 1114111) { return -3; }
+    var nb = 1;
+    if (cp >= 128) {
+        nb = 2;
+        if (cp >= 2048) {
+            nb = 3;
+            if (cp >= 65536) { nb = 4; }
+        }
+    }
+    if (string_grow_for(&mut *s, nb) != 0) { return -2; }
+    if (nb == 1) {
+        string_push_byte_unchecked(&mut *s, cp);
+    } else {
+        if (nb == 2) {
+            string_push_byte_unchecked(&mut *s, 192 + (cp >> 6));
+            string_push_byte_unchecked(&mut *s, 128 + (cp & 63));
+        } else {
+            if (nb == 3) {
+                string_push_byte_unchecked(&mut *s, 224 + (cp >> 12));
+                string_push_byte_unchecked(&mut *s, 128 + ((cp >> 6) & 63));
+                string_push_byte_unchecked(&mut *s, 128 + (cp & 63));
+            } else {
+                string_push_byte_unchecked(&mut *s, 240 + (cp >> 18));
+                string_push_byte_unchecked(&mut *s, 128 + ((cp >> 12) & 63));
+                string_push_byte_unchecked(&mut *s, 128 + ((cp >> 6) & 63));
+                string_push_byte_unchecked(&mut *s, 128 + (cp & 63));
+            }
+        }
+    }
+    return 0;
+}
+
+// Append a str span: stage into a temp, validate the span through the
+// single authority, then extend atomically. Invalid -> -1 with the
+// target provably unchanged; -2 on growth overflow (also unchanged:
+// the length moves only after growth succeeds... growth happens inside
+// the extend loop below, so truncate back to old on -2).
+fn string_push_str(s: &mut String, t: str) -> int {
+    var tmp = bytebuf_new();
+    var i = 0;
+    var n = len(t);
+    while (i < n) {
+        if (bytebuf_push(&mut tmp, code(t, i)) != 0) {
+            checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+        }
+        i = i + 1;
+    }
+    if (utf8_validate_raw(tmp.buf, tmp.len) != 0) {
+        return -1;
+    }
+    var old = s.buf.len;
+    var j = 0;
+    while (j < tmp.len) {
+        var w = bytebuf_word_read(tmp.buf, tmp.len, j >> 3);
+        var by = (w >> ((j & 7) << 3)) & 255;
+        if (string_push_byte_unchecked(&mut *s, by) != 0) {
+            s.buf.len = old;
+            return -2;
+        }
+        j = j + 1;
+    }
+    bytebuf_destroy(tmp);
+    return 0;
+}
+
+// Append another String: both sides valid and boundary-aligned, so the
+// result is valid without revalidation. -2 on overflow (truncated back
+// to old length).
+fn string_extend(s: &mut String, o: &String) -> int {
+    var old = s.buf.len;
+    var j = 0;
+    while (j < o.buf.len) {
+        var w = bytebuf_word_read(o.buf.buf, o.buf.len, j >> 3);
+        var by = (w >> ((j & 7) << 3)) & 255;
+        if (string_push_byte_unchecked(&mut *s, by) != 0) {
+            s.buf.len = old;
+            return -2;
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the callee-exit
+// structural drop walks the ByteBuf field (whose witness releases the
+// buffer) and frees both shells. Double destroy is rejected statically
+// by the move lattice.
+fn string_destroy(s: String) -> int {
+    return 0;
+}
+
+// ---- Tiny-core decimal/hex emission (F1) ----
+
+fn string_push_dec_pos(s: &mut String, v: int) -> int {
+    if (v >= 10) {
+        var rc = string_push_dec_pos(&mut *s, v / 10);
+        if (rc != 0) { return rc; }
+    }
+    return string_push_byte_unchecked(&mut *s, 48 + (v % 10));
+}
+
+// Negative magnitudes without negating the whole value (INT64_MIN has
+// no positive image): recurse on truncation toward zero, emit 0-(v%10).
+fn string_push_dec_neg(s: &mut String, v: int) -> int {
+    if (v <= 0 - 10) {
+        var rc = string_push_dec_neg(&mut *s, v / 10);
+        if (rc != 0) { return rc; }
+    }
+    return string_push_byte_unchecked(&mut *s, 48 + (0 - (v % 10)));
+}
+
+// Full-range decimal, INT64_MIN-safe. Digits are ASCII by construction.
+fn string_push_dec(s: &mut String, v: int) -> int {
+    if (v < 0) {
+        if (string_push_byte_unchecked(&mut *s, 45) != 0) { return -2; }
+        return string_push_dec_neg(s, v);
+    }
+    return string_push_dec_pos(s, v);
+}
+
+// Minimal lowercase hex. Unsigned-only: negatives reject with -3
+// (no silent two's-complement surprise at this layer).
+fn string_push_hex(s: &mut String, v: int) -> int {
+    if (v < 0) { return -3; }
+    if (v == 0) { return string_push_byte_unchecked(&mut *s, 48); }
+    var top = 60;
+    while (top > 0) {
+        if (((v >> top) & 15) != 0) { break; }
+        top = top - 4;
+    }
+    var sh = top;
+    while (1 == 1) {
+        var d = (v >> sh) & 15;
+        var rc = 0;
+        if (d < 10) { rc = string_push_byte_unchecked(&mut *s, 48 + d); }
+        else { rc = string_push_byte_unchecked(&mut *s, 87 + d); }
+        if (rc != 0) { return rc; }
+        if (sh == 0) { break; }
+        sh = sh - 4;
+    }
+    return 0;
+}
+
+// Format dispatcher: 'd' (100) decimal, 'x' (120) hex. Anything else is
+// Err(-4): unknown specs fail loudly, never silently alias (F1
+// fmt-unknown-spec falsifier lives here -- ablation D).
+fn string_format_int(s: &mut String, spec: int, v: int) -> int {
+    if (spec == 100) { return string_push_dec(&mut *s, v); }
+    if (spec == 120) { return string_push_hex(&mut *s, v); }
+    return -4;
+}
+
+// ---- Span parsing over String (F1) ----
+
+// Decimal: optional '-', then 1..19 digits. Err(4) malformed
+// (empty/sign-only/non-digit), Err(5) overflow (digit cap plus sign-wrap
+// check: positive accumulation must stay >= 0, negative <= 0). Range
+// violations trap loud. INT64_MIN round-trips exactly.
+fn string_parse_dec(s: &String, a: int, b: int) -> Result<int, int> {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var i = a;
+    var neg = 0;
+    if (i < b) {
+        var w0 = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+        var c0 = (w0 >> ((i & 7) << 3)) & 255;
+        if (c0 == 45) {
+            neg = 1;
+            i = i + 1;
+        }
+    }
+    if (i >= b) { return Err(4); }
+    if (b - i > 19) { return Err(5); }
+    var v = 0;
+    if (neg == 0) {
+        while (i < b) {
+            var w = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+            var dd = ((w >> ((i & 7) << 3)) & 255) - 48;
+            if (dd < 0 || dd > 9) { return Err(4); }
+            v = v * 10 + dd;
+            if (v < 0) { return Err(5); }
+            i = i + 1;
+        }
+    } else {
+        while (i < b) {
+            var w2 = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+            var dd2 = ((w2 >> ((i & 7) << 3)) & 255) - 48;
+            if (dd2 < 0 || dd2 > 9) { return Err(4); }
+            v = v * 10 - dd2;
+            if (v > 0) { return Err(5); }
+            i = i + 1;
+        }
+    }
+    return Ok(v);
+}
+
+// Hex: 1..16 hex digits, no sign, no prefix. Err(4)/Err(5) as above;
+// values with the top bit set reject (v < 0 wrap check).
+fn string_parse_hex(s: &String, a: int, b: int) -> Result<int, int> {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    if (a >= b) { return Err(4); }
+    if (b - a > 16) { return Err(5); }
+    var v = 0;
+    var i = a;
+    while (i < b) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, i >> 3);
+        var c = (w >> ((i & 7) << 3)) & 255;
+        var d = 0 - 1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        else {
+            if (c >= 65 && c <= 70) { d = c - 55; }
+            else {
+                if (c >= 97 && c <= 102) { d = c - 87; }
+                else { return Err(4); }
+            }
+        }
+        v = v * 16 + d;
+        if (v < 0) { return Err(5); }
+        i = i + 1;
+    }
+    return Ok(v);
+}
+
+// Auto: 0x/0X prefix selects hex, otherwise decimal. A bare "0x"
+// rejects malformed ("x" is no decimal digit); "-0x.." rejects malformed
+// through the decimal path (negative hex is not in this core).
+fn string_parse_int(s: &String, a: int, b: int) -> Result<int, int> {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    if (b - a >= 3) {
+        var w0 = bytebuf_word_read(s.buf.buf, s.buf.len, a >> 3);
+        var c0 = (w0 >> ((a & 7) << 3)) & 255;
+        var w1 = bytebuf_word_read(s.buf.buf, s.buf.len, (a + 1) >> 3);
+        var c1 = (w1 >> (((a + 1) & 7) << 3)) & 255;
+        if (c0 == 48 && (c1 == 120 || c1 == 88)) {
+            return string_parse_hex(& *s, a + 2, b);
+        }
+    }
+    return string_parse_dec(& *s, a, b);
+}
+
+// ---- Line/key-value text cursor (tokenizer-spike core, ordinary lib) ----
+
+struct TLine {
+    a: int,
+    b: int,
+    nxt: int
+}
+
+struct TSpan {
+    a: int,
+    b: int
+}
+
+struct TKeyVal {
+    found: int,
+    ka: int,
+    kb: int,
+    va: int,
+    vb: int
+}
+
+// One \n-terminated line at pos (without the \n). pos == len is EOF
+// (empty span, nxt == len); pos > len traps loud.
+fn text_line(s: &String, pos: int) -> TLine {
+    if (pos < 0 || pos > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var e = pos;
+    while (e < s.buf.len) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, e >> 3);
+        var by = (w >> ((e & 7) << 3)) & 255;
+        if (by == 10) { break; }
+        e = e + 1;
+    }
+    var nx = e;
+    if (nx < s.buf.len) { nx = nx + 1; }
+    return TLine(pos, e, nx);
+}
+
+// Trim SP/TAB/CR on both ends. Range traps loud.
+fn text_trim(s: &String, a: int, b: int) -> TSpan {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    while (a < b) {
+        var wa = bytebuf_word_read(s.buf.buf, s.buf.len, a >> 3);
+        var ca = (wa >> ((a & 7) << 3)) & 255;
+        if (ca == 32 || ca == 9 || ca == 13) { a = a + 1; }
+        else { break; }
+    }
+    while (b > a) {
+        var wb = bytebuf_word_read(s.buf.buf, s.buf.len, (b - 1) >> 3);
+        var cb = (wb >> (((b - 1) & 7) << 3)) & 255;
+        if (cb == 32 || cb == 9 || cb == 13) { b = b - 1; }
+        else { break; }
+    }
+    return TSpan(a, b);
+}
+
+// Split [a,b) on the first '='; both sides trimmed. found == 0 when no
+// '=' is present (caller decides: skip, reject, or default).
+fn text_split_kv(s: &String, a: int, b: int) -> TKeyVal {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var e = a;
+    while (e < b) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, e >> 3);
+        var by = (w >> ((e & 7) << 3)) & 255;
+        if (by == 61) { break; }
+        e = e + 1;
+    }
+    if (e >= b) { return TKeyVal(0, a, a, a, a); }
+    var kl = text_trim(& *s, a, e);
+    var vr = text_trim(& *s, e + 1, b);
+    return TKeyVal(1, kl.a, kl.b, vr.a, vr.b);
+}
+
+// 1 = span bytes equal the str key bytes exactly.
+fn text_eq(s: &String, a: int, b: int, key: str) -> int {
+    if (a < 0 || b < a || b > s.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    if (b - a != len(key)) { return 0; }
+    var i = 0;
+    while (i < len(key)) {
+        var w = bytebuf_word_read(s.buf.buf, s.buf.len, (a + i) >> 3);
+        var by = (w >> (((a + i) & 7) << 3)) & 255;
+        if (by != code(key, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ---- Binary puts + endian cursor (O1, in-memory only) ----
+
+struct Cursor {
+    pos: int
+}
+
+fn cursor_new() -> Cursor {
+    return Cursor(0);
+}
+
+fn cursor_pos(c: &Cursor) -> int {
+    return c.pos;
+}
+
+fn cursor_rem(b: &ByteBuf, c: &Cursor) -> int {
+    return b.len - c.pos;
+}
+
+// Width puts: unsigned-only range checks (negatives and over-wide
+// values reject with -3, never truncate), then delegation to the R3
+// bytebuf_push growth path. Multi-byte puts record the start length
+// and truncate back on growth overflow, so -2 preserves the old value.
+fn bytebuf_put_u8(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0 || v > 255) { return -3; }
+    return bytebuf_push(&mut *b, v);
+}
+
+fn bytebuf_put_le16(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0 || v > 65535) { return -3; }
+    var old = b.len;
+    if (bytebuf_push(&mut *b, v & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 8) & 255) != 0) { b.len = old; return -2; }
+    return 0;
+}
+
+fn bytebuf_put_be16(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0 || v > 65535) { return -3; }
+    var old = b.len;
+    if (bytebuf_push(&mut *b, (v >> 8) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, v & 255) != 0) { b.len = old; return -2; }
+    return 0;
+}
+
+fn bytebuf_put_le32(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0 || v > 4294967295) { return -3; }
+    var old = b.len;
+    if (bytebuf_push(&mut *b, v & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 8) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 16) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 24) & 255) != 0) { b.len = old; return -2; }
+    return 0;
+}
+
+fn bytebuf_put_be32(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0 || v > 4294967295) { return -3; }
+    var old = b.len;
+    if (bytebuf_push(&mut *b, (v >> 24) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 16) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 8) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, v & 255) != 0) { b.len = old; return -2; }
+    return 0;
+}
+
+fn bytebuf_put_le64(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0) { return -3; }
+    var old = b.len;
+    if (bytebuf_push(&mut *b, v & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 8) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 16) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 24) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 32) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 40) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 48) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 56) & 255) != 0) { b.len = old; return -2; }
+    return 0;
+}
+
+fn bytebuf_put_be64(b: &mut ByteBuf, v: int) -> int {
+    if (v < 0) { return -3; }
+    var old = b.len;
+    if (bytebuf_push(&mut *b, (v >> 56) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 48) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 40) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 32) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 24) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 16) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, (v >> 8) & 255) != 0) { b.len = old; return -2; }
+    if (bytebuf_push(&mut *b, v & 255) != 0) { b.len = old; return -2; }
+    return 0;
+}
+
+// Raw byte lane read shared by the checked readers (bounds established
+// by each caller before use). Copy args only (no borrows): call sites
+// pass field reads, which keeps generic-variant inference clean.
+fn cursor_lane_raw(p: ptr, cap: int, at: int) -> int {
+    var w = checked_read(p, (cap + 7) / 8, at >> 3);
+    return (w >> ((at & 7) << 3)) & 255;
+}
+
+// Checked readers: explicit width, explicit endianness, pure byte-lane
+// assembly (no host-endian assumption, no load64). Truncated reads
+// return Err(6) WITHOUT advancing the cursor (ablation E removes the
+// bound). u64 values are bit-exact mod 2^64 in the int lane.
+fn cursor_read_u8(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 1 > b.len) { return Err(6); }
+    var v = cursor_lane_raw(b.buf, b.cap, c.pos);
+    c.pos = c.pos + 1;
+    return Ok(v);
+}
+
+fn cursor_read_le16(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 2 > b.len) { return Err(6); }
+    var v = cursor_lane_raw(b.buf, b.cap, c.pos) + (cursor_lane_raw(b.buf, b.cap, c.pos + 1) << 8);
+    c.pos = c.pos + 2;
+    return Ok(v);
+}
+
+fn cursor_read_be16(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 2 > b.len) { return Err(6); }
+    var v = (cursor_lane_raw(b.buf, b.cap, c.pos) << 8) + cursor_lane_raw(b.buf, b.cap, c.pos + 1);
+    c.pos = c.pos + 2;
+    return Ok(v);
+}
+
+fn cursor_read_le32(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 4 > b.len) { return Err(6); }
+    var v = cursor_lane_raw(b.buf, b.cap, c.pos) + (cursor_lane_raw(b.buf, b.cap, c.pos + 1) << 8) + (cursor_lane_raw(b.buf, b.cap, c.pos + 2) << 16) + (cursor_lane_raw(b.buf, b.cap, c.pos + 3) << 24);
+    c.pos = c.pos + 4;
+    return Ok(v);
+}
+
+fn cursor_read_be32(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 4 > b.len) { return Err(6); }
+    var v = (cursor_lane_raw(b.buf, b.cap, c.pos) << 24) + (cursor_lane_raw(b.buf, b.cap, c.pos + 1) << 16) + (cursor_lane_raw(b.buf, b.cap, c.pos + 2) << 8) + cursor_lane_raw(b.buf, b.cap, c.pos + 3);
+    c.pos = c.pos + 4;
+    return Ok(v);
+}
+
+fn cursor_read_le64(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 8 > b.len) { return Err(6); }
+    var v = cursor_lane_raw(b.buf, b.cap, c.pos) + (cursor_lane_raw(b.buf, b.cap, c.pos + 1) << 8) + (cursor_lane_raw(b.buf, b.cap, c.pos + 2) << 16) + (cursor_lane_raw(b.buf, b.cap, c.pos + 3) << 24) + (cursor_lane_raw(b.buf, b.cap, c.pos + 4) << 32) + (cursor_lane_raw(b.buf, b.cap, c.pos + 5) << 40) + (cursor_lane_raw(b.buf, b.cap, c.pos + 6) << 48) + (cursor_lane_raw(b.buf, b.cap, c.pos + 7) << 56);
+    c.pos = c.pos + 8;
+    return Ok(v);
+}
+
+fn cursor_read_be64(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    if (c.pos < 0 || c.pos + 8 > b.len) { return Err(6); }
+    var v = (cursor_lane_raw(b.buf, b.cap, c.pos) << 56) + (cursor_lane_raw(b.buf, b.cap, c.pos + 1) << 48) + (cursor_lane_raw(b.buf, b.cap, c.pos + 2) << 40) + (cursor_lane_raw(b.buf, b.cap, c.pos + 3) << 32) + (cursor_lane_raw(b.buf, b.cap, c.pos + 4) << 24) + (cursor_lane_raw(b.buf, b.cap, c.pos + 5) << 16) + (cursor_lane_raw(b.buf, b.cap, c.pos + 6) << 8) + cursor_lane_raw(b.buf, b.cap, c.pos + 7);
+    c.pos = c.pos + 8;
+    return Ok(v);
+}
+
+// ---- Frame records: text name + byte payload (bounded fixture) ----
+
+// Frame records pair a text name with a byte payload. The name is a
+// validated String (text by type, not just by proof): frame_get
+// validates name bytes through the single UTF-8 authority before
+// wrapping, and frame_put only accepts names from validated Strings.
+// Nested composition crossing by value is sound (pinned by the
+// r4_nested family: Solo/VWrap across scope, pass, return, move, and
+// reassignment balance exactly); Frame therefore keeps its natural
+// shape with an ordinary by-value destroy.
+struct Frame {
+    name: String,
+    data: ByteBuf
+}
+
+enum FrameResult {
+    FOk(v: Frame),
+    FErr(e: int)
+}
+
+// One record: u64-LE name length, name bytes, u64-LE data length, data
+// bytes. Truncates back to the entry length on growth overflow (-2),
+// so failure preserves the previous buffer value.
+fn frame_put(b: &mut ByteBuf, name: &String, data: &ByteBuf) -> int {
+    var old = b.len;
+    if (bytebuf_put_le64(&mut *b, name.buf.len) != 0) { b.len = old; return -2; }
+    var i = 0;
+    while (i < name.buf.len) {
+        var w = bytebuf_word_read(name.buf.buf, name.buf.len, i >> 3);
+        var by = (w >> ((i & 7) << 3)) & 255;
+        if (bytebuf_push(&mut *b, by) != 0) { b.len = old; return -2; }
+        i = i + 1;
+    }
+    if (bytebuf_put_le64(&mut *b, data.len) != 0) { b.len = old; return -2; }
+    var j = 0;
+    while (j < data.len) {
+        var w2 = bytebuf_word_read(data.buf, data.len, j >> 3);
+        var by2 = (w2 >> ((j & 7) << 3)) & 255;
+        if (bytebuf_push(&mut *b, by2) != 0) { b.len = old; return -2; }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn frame_put_count(b: &mut ByteBuf, n: int) -> int {
+    return bytebuf_put_le64(&mut *b, n);
+}
+
+fn frame_get_count(b: &ByteBuf, c: &mut Cursor) -> Result<int, int> {
+    return cursor_read_le64(b, c);
+}
+
+// Parse one record: bounds failures (Err 6) leave the cursor where the
+// failing read started; a bad name (Err 1) reports after its bytes were
+// consumed. A wrapped (negative) length is corrupt, not a huge alloc.
+fn frame_get(b: &ByteBuf, c: &mut Cursor) -> FrameResult {
+    var nl = cursor_read_le64(& *b, &mut *c);
+    var nlen = 0 - 1;
+    match (nl) {
+        Ok(v) => { nlen = v; }
+        Err(e) => { return FErr(e); }
+    }
+    if (nlen < 0) { return FErr(6); }
+    var nb = bytebuf_new();
+    var bad = 0;
+    var i = 0;
+    while (i < nlen && bad == 0) {
+        var rb = cursor_read_u8(& *b, &mut *c);
+        match (rb) {
+            Ok(v) => {
+                if (bytebuf_push(&mut nb, v) != 0) { bad = 6; }
+            }
+            Err(e) => { bad = e; }
+        }
+        i = i + 1;
+    }
+    if (bad != 0) {
+        return FErr(bad);
+    }
+    if (utf8_validate_raw(nb.buf, nb.len) != 0) {
+        return FErr(1);
+    }
+    var dl = cursor_read_le64(& *b, &mut *c);
+    var dlen = 0 - 1;
+    match (dl) {
+        Ok(v) => { dlen = v; }
+        Err(e) => {
+            return FErr(e);
+        }
+    }
+    if (dlen < 0) {
+        return FErr(6);
+    }
+    var db = bytebuf_new();
+    var bad2 = 0;
+    var j = 0;
+    while (j < dlen && bad2 == 0) {
+        var rb2 = cursor_read_u8(& *b, &mut *c);
+        match (rb2) {
+            Ok(v) => {
+                if (bytebuf_push(&mut db, v) != 0) { bad2 = 6; }
+            }
+            Err(e) => { bad2 = e; }
+        }
+        j = j + 1;
+    }
+    if (bad2 != 0) {
+        return FErr(bad2);
+    }
+    var ns = String(nb);
+    var f = Frame(ns, db);
+    return FOk(f);
+}
+
+// Ordinary by-value destroy: moves ownership into this callee; the
+// callee-exit drop runs the field witnesses plus the structural walk.
+// Nested crossing is sound (r4_nested family); no manual release is
+// needed beyond the fields' own witnesses.
+fn frame_destroy(f: Frame) -> int {
+    return 0;
+}
+
+
+// Frame field accessors: borrows form only over whole variables, so a
+// test holding a Frame local cannot write &f.name. These read through
+// the composition without moving anything.
+fn frame_name_len(f: &Frame) -> int {
+    return f.name.buf.len;
+}
+
+fn frame_name_byte(f: &Frame, i: int) -> int {
+    if (i < 0 || i >= f.name.buf.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var w = bytebuf_word_read(f.name.buf.buf, f.name.buf.len, i >> 3);
+    return (w >> ((i & 7) << 3)) & 255;
+}
+
+fn frame_name_eq(f: &Frame, key: str) -> int {
+    if (f.name.buf.len != len(key)) { return 0; }
+    var i = 0;
+    while (i < len(key)) {
+        var w = bytebuf_word_read(f.name.buf.buf, f.name.buf.len, i >> 3);
+        var by = (w >> ((i & 7) << 3)) & 255;
+        if (by != code(key, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn frame_data_len(f: &Frame) -> int {
+    return f.data.len;
+}
+
+fn frame_data_byte(f: &Frame, i: int) -> int {
+    if (i < 0 || i >= f.data.len) {
+        checked_write(null, 0, 0, 0); // deliberate bounds trap (022-B: no raw null store)
+    }
+    var w = bytebuf_word_read(f.data.buf, f.data.len, i >> 3);
+    return (w >> ((i & 7) << 3)) & 255;
+}

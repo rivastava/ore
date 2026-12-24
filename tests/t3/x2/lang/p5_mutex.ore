@@ -1,0 +1,58 @@
+// X2 P5: hosted mutual exclusion with an explicit overlap detector.
+// Single-threaded pairing proof: at most one task in the section, observed
+// directly (the machine L5 proves it under real parallelism).
+#include "../../../../stdlib/sync.ore"
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var count = 0;
+            var inside = 0;
+            var viol = 0;
+            var i = 0;
+            while (i < 20) {
+                var me = t1;
+                if (i % 2 == 1) { me = t2; }
+                var rg = lock_acquire(&l, me);
+                match (rg) {
+                    SyncOk(g) => {
+                        if (inside != 0) { viol = 1; }
+                        inside = 1;
+                        count = count + 1;
+                        inside = 0;
+                        match (lock_release(&l, g, me)) {
+                            SyncOk(v) => {}
+                            SyncErr(e) => { return 1; }
+                        }
+                    }
+                    SyncErr(e) => { return 1; }
+                }
+                i = i + 1;
+            }
+            print(count);
+            print(viol);
+            match (lock_destroy(l)) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

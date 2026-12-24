@@ -1,0 +1,880 @@
+// map.ore — ordinary-library open-addressing HashMaps (T1 R5 / C3).
+//
+// Two real hashed maps as ordinary ORE code over the R1 allocator
+// (new Arr / free_raw / census), mirroring the R3 Vec division of labor:
+// shared word-level mechanics plus representation-specialized concrete
+// functions per instantiation. No compiler-recognized Map, no host
+// container doing the work, no workload-specific semantics.
+//
+// Design (frozen):
+//   - Open addressing with linear probing and tombstones. Keys live in
+//     one word buffer, states (0 empty / 1 live / 2 tomb) in another,
+//     values in a third (IntMap) or as (offset,len) words into one
+//     flat packed-lane data buffer (IntStrMap, detailed below).
+//   - Hash is FNV-1a-shaped 64-bit (xor each key byte, multiply by the
+//     FNV prime, wrapping lanes) over the key's 8 little-endian bytes,
+//     closed by a shift-multiply-shift avalanche finalizer. Fixed
+//     parameters, no seed, no address input: identical sources plus
+//     identical op sequences give identical observable behavior
+//     (determinism discipline, pinned by replay tests). The hash choice
+//     and the 3/4 load threshold are candidate parameters, not
+//     constitution; the invariant is correctness plus non-pathological
+//     hashed lookup (pinned by probe-count bounds, not wall-clock).
+//   - Allocator policy reuses the closed R1-R3 token VecOwn (one policy
+//     token, no second region system): Heap tables come from new Arr and
+//     release with free_raw at final-owner drop; Own(a) tables come from
+//     the general alloc_words bridge, are fixed-capacity (arena blocks
+//     are immobile), reject over-capacity puts with Err(-2) leaving
+//     storage intact, and release nothing at drop (region exit reclaims
+//     whole). Arena IntStrMap tables and data buffer are uniformly
+//     region-owned (no mixed policy).
+//   - IntStrMap stores value BYTES in one flat packed-lane data buffer
+//     (plain ptr field: all reads are ordinary word indexing, no
+//     pointer round-trip through word slots, which the language does
+//     not provide). Slots hold (state,key,offset,len) words. Inserts
+//     copy validated bytes in (the by-value param then dies through
+//     the ordinary walk); fitting replaces overwrite in place; other
+//     replaces/removes orphan the old span and the span is reclaimed
+//     by repack. Every table growth repacks live bytes compactly; data
+//     growth also repacks. Single owner at all times, exactly-once
+//     destruction through the table drop; values cross the boundary by
+//     copy, never by aliasing.
+//   - Ownership doctrine (structural, enforced by the existing T0 move
+//     lattice): the VecOwn token makes every map structurally move-only.
+//     exit, reassignment, explicit destroy all run the witness before
+//     the shell frees); witnesses tolerate inert values (cap 0: release
+//     nothing).
+//   - Failure doctrine: capacity-doubling arithmetic is overflow-checked
+//     (vec_grow_raw shape: newcap <= cap, words > MAX/stride all give
+//     -2 with the old table intact). OOM is fatal inside new Arr (loud
+//     death, nothing continues). A failed fallible put preserves the
+//     prior valid state: lookups still find every live entry.
+//   - Error codes: put returns 0 inserted / 1 replaced / -2 full or
+//     overflow (state preserved). Scalar remove returns 0 removed /
+//     7 absent (plain ints: churn removes cost no shell). Lookups and
+//     counted probes return Result with Err(7) absent (7 is the
+//     map-absent code, documented here). Exhausted takes trap loud.
+//   - Key equality is the per-instantiation concrete contract (int ==,
+//     the hash_span/eq_span precedent): no implicit bound dispatch is
+//     assumed, because no generic body calling its bound is evidenced
+//     in-tree. Generality is proven by two independent instantiated
+//     shapes (scalar IntMap, owning IntStrMap), not by one table with
+//     two tests.
+//   - Iteration is positional (MapIter holds an index only, the R4
+//     cursor doctrine: no held borrows, no interior addresses): slot
+//     order, live entries only. Structural mutation during an active
+//     traversal is fenced by contract, not by a held borrow: indices
+//     hold no interior pointers so rehash can never dangle, but the
+//     visit set under concurrent structural mutation is unspecified.
+//     Deterministic consumers must treat visit order as unspecified;
+//     replay tests pin lookup behavior plus visit MULTISETS, never
+//     visit order.
+//   - new Arr blocks are explicitly zeroed at table birth (the
+//     allocator's zeroing is a representation detail this library does
+//     not depend on): every slot starts empty by construction.
+//
+// Methodological note (census honesty): live values are not leaks.
+// Every balance claim in the R5 family is a post-destroy delta with
+// matches in callees and FAIL-only prints, per the R4-repair census
+// discipline. Owning balance is pinned per-block; value correctness
+// lives in the functional family (hosted+QEMU differential).
+// Lookup Results (Ok/Err) are copyable task-lifetime shells (T0
+// doctrine, like R4 read-Results): each get costs one shell reclaimed
+// at task death, so census scopes never construct a generic Result
+// and hot churn uses int-coded scalar removal. map_probes exposes the
+// last operation's probe count as honest structural evidence
+// (diagnostic API, not workload semantics).
+
+#include "string.ore"
+
+extern fn free_raw(p: int);
+
+// FNV-1a-shaped 64-bit hash over one int key (8 LE bytes, wrapping
+// lanes) with a shift-multiply-shift avalanche finalizer. Fixed,
+// unseeded, address-free: the determinism root. The finalizer is
+// load-bearing, not garnish: raw FNV-1a's low bits (which
+// power-of-two tables index) barely avalanche sequential-pattern
+// keys, clustering one stride pattern mod 512 while others spread
+// (measured: max 36 at load 0.59 for x37+11 vs max 3 for sequential).
+// The finalizer keeps every measured pattern in single digits with
+// averages near 1.5. Hash choice stays a candidate parameter; the
+// invariant is correctness plus non-pathological hashed lookup.
+fn map_hash_int(k: int) -> int {
+    var h = 1469598103934665603;
+    var i = 0;
+    while (i < 8) {
+        var b = (k >> (i * 8)) & 255;
+        h = h ^ b;
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    h = h ^ (h >> 29);
+    h = h * 1099511628211;
+    h = h ^ (h >> 32);
+    return h;
+}
+
+// ---- IntMap: int keys, int values (scalar shape) ----
+
+struct IntMap {
+    states: ptr,
+    keys: ptr,
+    vals: ptr,
+    cap: int,
+    len: int,
+    tomb: int,
+    probes: int,
+    tok: VecOwn
+}
+
+fn intmap_new() -> IntMap {
+    return IntMap(null, null, null, 0, 0, 0, 0, Heap);
+}
+
+// Arena policy: fixed-capacity table backed by a region. Ownership of
+// `a` transfers into the token once (caller name dies); table words
+// come from the general alloc_words bridge. Growth never reallocates:
+// puts past capacity return -2 with storage intact. Drop releases
+// nothing; the region exit reclaims every block once. Negative cap
+// traps loud; null bridge result traps loud (vec_new_int_in shape).
+fn intmap_new_in(a: Arena, cap: int) -> IntMap {
+    if (cap < 0) {
+        var neg: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    if (cap == 0) { return IntMap(null, null, null, 0, 0, 0, 0, Own(a)); }
+    var ns = a.alloc_words(cap);
+    var nk = a.alloc_words(cap);
+    var nv = a.alloc_words(cap);
+    if (ns as int == 0 || nk as int == 0 || nv as int == 0) {
+        var oom: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var i = 0;
+    while (i < cap) {
+        checked_write(ns, cap, i, 0);
+        checked_write(nk, cap, i, 0);
+        checked_write(nv, cap, i, 0);
+        i = i + 1;
+    }
+    return IntMap(ns, nk, nv, cap, 0, 0, 0, Own(a));
+}
+
+// Heap growth: allocate three fresh zeroed tables, rehash every live
+// entry, then release the old tables. Tombstones are dropped (tomb
+// resets to 0): growth always compacts. Old table intact until the
+// swap; overflow anywhere gives -2 before any mutation.
+fn intmap_grow(m: &mut IntMap) -> int {
+    var newcap = m.cap * 2;
+    if (m.cap == 0) { newcap = 8; }
+    if (newcap <= m.cap) { return -2; }
+    if (newcap > 9223372036854775807 / 8) { return -2; }
+    var ns = new Arr(newcap);
+    var nk = new Arr(newcap);
+    var nv = new Arr(newcap);
+    var i = 0;
+    while (i < newcap) {
+        ns[i] = 0;
+        nk[i] = 0;
+        nv[i] = 0;
+        i = i + 1;
+    }
+    // Rehash: newcap is at least double the old cap and tombs are
+    // dropped, so every live entry fits without further growth. The
+    // inner scan is structurally bounded (newcap probes max).
+    i = 0;
+    while (i < m.cap) {
+        if (checked_read(m.states, m.cap, i) == 1) {
+            var k = checked_read(m.keys, m.cap, i);
+            var v = checked_read(m.vals, m.cap, i);
+            var idx = map_hash_int(k) % newcap;
+            if (idx < 0) { idx = idx + newcap; }
+            var g = 0;
+            while (g < newcap) {
+                if (ns[idx] == 0) {
+                    ns[idx] = 1;
+                    nk[idx] = k;
+                    nv[idx] = v;
+                    break;
+                }
+                idx = idx + 1;
+                if (idx >= newcap) { idx = 0; }
+                g = g + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (m.cap > 0) {
+        free_raw(m.states as int);
+        free_raw(m.keys as int);
+        free_raw(m.vals as int);
+    }
+    m.states = ns;
+    m.keys = nk;
+    m.vals = nv;
+    m.cap = newcap;
+    m.tomb = 0;
+    return 0;
+}
+
+// Insert or replace. 0 inserted, 1 replaced, -2 full/overflow with the
+// prior table intact (arena-fixed or doubling overflow). The scan is
+// bounded by cap: a full fixed table falls out with -2 instead of
+// spinning. First tomb is reused; empty terminates. Heap tables grow
+// through the 3/4 gate; arena tables use their whole capacity and fail
+// closed only when no empty slot remains.
+fn intmap_put(m: &mut IntMap, k: int, v: int) -> int {
+    match (m.tok) {
+        Heap => {
+            if ((m.len + m.tomb + 1) * 4 >= (m.cap + 1) * 3) {
+                var gst = intmap_grow(&mut *m);
+                if (gst != 0) { return gst; }
+            }
+        }
+        // Arena tables never grow (fixed capacity). A zero-capacity
+        // arena table takes nothing: Err(-2), never a modulo-by-zero
+        // (the Heap gate always grows a cap-0 table first, so the scan
+        // below only runs with cap > 0 on Heap).
+        _ => {
+            if (m.cap == 0) { return -2; }
+        }
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var first_tomb = -1;
+    m.probes = 0;
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        m.probes = m.probes + 1;
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            checked_write(m.vals, m.cap, idx, v);
+            return 1;
+        }
+        if (st == 0) {
+            if (first_tomb >= 0) {
+                checked_write(m.states, m.cap, first_tomb, 1);
+                checked_write(m.keys, m.cap, first_tomb, k);
+                checked_write(m.vals, m.cap, first_tomb, v);
+                m.tomb = m.tomb - 1;
+            } else {
+                checked_write(m.states, m.cap, idx, 1);
+                checked_write(m.keys, m.cap, idx, k);
+                checked_write(m.vals, m.cap, idx, v);
+            }
+            m.len = m.len + 1;
+            return 0;
+        }
+        if (st == 2 && first_tomb < 0) { first_tomb = idx; }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    // Fixed-capacity table with no empty slot (arena-full shape).
+    // Heap tables always grow above, so reaching here on Heap means
+    // the growth gate misfired: fail closed, state intact.
+    return -2;
+}
+
+fn intmap_get(m: &IntMap, k: int) -> Result<int, int> {
+    if (m.cap == 0) {
+        return Err(7);
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        if (st == 0) {
+            return Err(7);
+        }
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            return Ok(checked_read(m.vals, m.cap, idx));
+        }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    return Err(7);
+}
+
+// Counted presence lookup: same semantics as get, but the probe count
+// is recorded into m.probes for structural evidence (read via
+// intmap_probes). Takes &mut only for the diagnostic counter; the
+// table itself is never mutated. Ok(value) hit / Err(7) absent.
+fn intmap_get_counted(m: &mut IntMap, k: int) -> Result<int, int> {
+    m.probes = 0;
+    if (m.cap == 0) {
+        return Err(7);
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        m.probes = m.probes + 1;
+        if (st == 0) {
+            return Err(7);
+        }
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            return Ok(checked_read(m.vals, m.cap, idx));
+        }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    return Err(7);
+}
+
+// Remove present: tombstone the slot. Returns 0; the displaced scalar
+// needs no transfer (ints are Copy: callers read it beforehand with
+// get). Remove absent: 7, table untouched. Plain-int codes (not
+// Result): churn removes must not cost a task-lifetime shell per call
+// (T0 doctrine), so scalar removal carries no enum.
+fn intmap_remove(m: &mut IntMap, k: int) -> int {
+    if (m.cap == 0) {
+        return 7;
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        if (st == 0) {
+            return 7;
+        }
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            checked_write(m.states, m.cap, idx, 2);
+            checked_write(m.keys, m.cap, idx, 0);
+            checked_write(m.vals, m.cap, idx, 0);
+            m.len = m.len - 1;
+            m.tomb = m.tomb + 1;
+            return 0;
+        }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    return 7;
+}
+
+fn intmap_len(m: &IntMap) -> int {
+    return m.len;
+}
+
+fn intmap_cap(m: &IntMap) -> int {
+    return m.cap;
+}
+
+// Structural evidence: probe count of the last instrumented operation
+// (put or counted get). Diagnostic API for the M12 non-linear-table
+// proof, not workload semantics: tests pin bounds on this, never
+// wall-clock.
+fn intmap_probes(m: &IntMap) -> int {
+    return m.probes;
+}
+
+fn intmap_drop(m: &mut IntMap) -> int {
+    // Allocator policy: heap tables release here; arena tables are
+    // region-reclaimed whole and never free_raw'd (vec_drop_int
+    // shape). Payload-free token match: no move.
+    // F-451 idempotence: explicit drop + implicit scope-end Drop must not
+    // double-free. Clearing cap (the re-drop guard below) and the buffer
+    // pointers makes a second drop a no-op and any later use fault loudly
+    // on null instead of reading reclaimed storage silently.
+    match (m.tok) {
+        Heap => {
+            if (m.cap > 0) {
+                free_raw(m.states as int);
+                free_raw(m.keys as int);
+                free_raw(m.vals as int);
+                m.states = null;
+                m.keys = null;
+                m.vals = null;
+                m.cap = 0;
+                m.len = 0;
+            }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+// Explicit destroy: moves ownership into this callee; the callee-exit
+// Drop of the owned param runs the witness above. Double destroy is
+// rejected statically by the move lattice.
+fn intmap_destroy(m: IntMap) -> int {
+    return 0;
+}
+
+impl Drop for IntMap {
+    drop: intmap_drop
+}
+
+// ---- IntStrMap: int keys, owned String values (owning shape) ----
+//
+// Value bytes live in ONE flat packed-lane data buffer (a plain ptr
+// field, so every read is ordinary word indexing). Slots hold
+// (state,key,offset,len) words. Insert copies validated bytes in (the
+// by-value param then dies through the ordinary walk: no steal, no
+// neutralize, no second owner ever). A fitting replace overwrites in
+// place; other replaces and all removes orphan the old span. Every
+// growth (table or data) repacks live bytes compactly, so orphans are
+// always reclaimed by the next growth; the drop frees each buffer
+// exactly once. Values cross the boundary by copy, never by aliasing:
+// single owner at all times.
+
+struct IntStrMap {
+    states: ptr,
+    keys: ptr,
+    offs: ptr,
+    vlens: ptr,
+    data: ptr,
+    cap: int,
+    len: int,
+    tomb: int,
+    dlen: int,
+    dlive: int,
+    dcap: int,
+    probes: int,
+    tok: VecOwn
+}
+
+fn strmap_new() -> IntStrMap {
+    return IntStrMap(null, null, null, null, null, 0, 0, 0, 0, 0, 0, 0, Heap);
+}
+
+// Arena policy: fixed-capacity tables plus a fixed-size data buffer,
+// all from the region through alloc_words. Ownership of `a` moves into
+// the token once. Puts past slot or byte capacity return -2 with
+// storage intact. Drop releases nothing; the region exit reclaims
+// whole. Negative cap/data traps loud; null bridge traps loud. A zero
+// data capacity keeps a null data buffer (writes only happen when a
+// span fits, so null is never touched; zero-length values still work).
+fn strmap_new_in(a: Arena, cap: int, dcap: int) -> IntStrMap {
+    if (cap < 0 || dcap < 0) {
+        var neg: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    if (cap == 0) { return IntStrMap(null, null, null, null, null, 0, 0, 0, 0, 0, 0, 0, Own(a)); }
+    if (dcap > 9223372036854775807 / 8) {
+        var big: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var ns = a.alloc_words(cap);
+    var nk = a.alloc_words(cap);
+    var no = a.alloc_words(cap);
+    var nl = a.alloc_words(cap);
+    if (ns as int == 0 || nk as int == 0 || no as int == 0 || nl as int == 0) {
+        var oom: ptr = null;
+        checked_write(null, 0, 0, 0);
+    }
+    var ndw = (dcap + 7) / 8;
+    var nd: ptr = null;
+    if (ndw > 0) {
+        nd = a.alloc_words(ndw);
+        if (nd as int == 0) {
+            var oom2: ptr = null;
+            checked_write(null, 0, 0, 0);
+        }
+    }
+    var i = 0;
+    while (i < cap) {
+        checked_write(ns, cap, i, 0);
+        checked_write(nk, cap, i, 0);
+        checked_write(no, cap, i, 0);
+        checked_write(nl, cap, i, 0);
+        i = i + 1;
+    }
+    return IntStrMap(ns, nk, no, nl, nd, cap, 0, 0, 0, 0, dcap, 0, Own(a));
+}
+
+// Growth with repack: fresh zeroed tables plus a fresh data buffer
+// sized for all live bytes plus the incoming span; every live entry
+// is rehashed and its bytes copied compactly. Tombs and orphans drop.
+// Old buffers freed after the swap (Heap only; arena maps never grow).
+// Overflow anywhere gives -2 before any mutation.
+fn strmap_grow(m: &mut IntStrMap, need: int) -> int {
+    var newcap = m.cap * 2;
+    if (m.cap == 0) { newcap = 8; }
+    if (newcap <= m.cap) { return -2; }
+    if (newcap > 9223372036854775807 / 8) { return -2; }
+    // New data capacity: double, but always enough for live bytes
+    // plus the incoming span (checked: dlive and need are live-memory
+    // bounded, and the sum is overflow-guarded here).
+    if (need < 0) { return -2; }
+    if (m.dlive > 9223372036854775807 - need) { return -2; }
+    var want = m.dlive + need;
+    var newd = m.dcap * 2;
+    if (m.dcap == 0) { newd = 32; }
+    if (newd <= m.dcap && m.dcap > 0) { return -2; }
+    while (newd < want) {
+        if (newd > 9223372036854775807 / 2) { return -2; }
+        newd = newd * 2;
+    }
+    if (newd > 9223372036854775807 / 8) { return -2; }
+    var ns = new Arr(newcap);
+    var nk = new Arr(newcap);
+    var no = new Arr(newcap);
+    var nl = new Arr(newcap);
+    var ndw2 = (newd + 7) / 8;
+    var nd = new Arr(ndw2);
+    var i = 0;
+    while (i < newcap) {
+        ns[i] = 0;
+        nk[i] = 0;
+        no[i] = 0;
+        nl[i] = 0;
+        i = i + 1;
+    }
+    // The data buffer is read-modify-write packed: zero every word so
+    // no unwritten lane can ever surface allocator residue.
+    var ndw = (newd + 7) / 8;
+    var zi = 0;
+    while (zi < ndw) {
+        nd[zi] = 0;
+        zi = zi + 1;
+    }
+    var cursor = 0;
+    i = 0;
+    while (i < m.cap) {
+        if (checked_read(m.states, m.cap, i) == 1) {
+            var k = checked_read(m.keys, m.cap, i);
+            var l = checked_read(m.vlens, m.cap, i);
+            var src = checked_read(m.offs, m.cap, i);
+            var idx = map_hash_int(k) % newcap;
+            if (idx < 0) { idx = idx + newcap; }
+            var g = 0;
+            while (g < newcap) {
+                if (ns[idx] == 0) {
+                    ns[idx] = 1;
+                    nk[idx] = k;
+                    no[idx] = cursor;
+                    nl[idx] = l;
+                    var b = 0;
+                    while (b < l) {
+                        var rw = checked_read(m.data, (m.dcap + 7) / 8, (src + b) >> 3);
+                        var by = (rw >> (((src + b) & 7) << 3)) & 255;
+                        var word = (cursor + b) >> 3;
+                        var sh = ((cursor + b) & 7) << 3;
+                        var ow = nd[word];
+                        var cl = ow - (((ow >> sh) & 255) << sh);
+                        nd[word] = cl + ((by & 255) << sh);
+                        b = b + 1;
+                    }
+                    cursor = cursor + l;
+                    break;
+                }
+                idx = idx + 1;
+                if (idx >= newcap) { idx = 0; }
+                g = g + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (m.cap > 0) {
+        free_raw(m.states as int);
+        free_raw(m.keys as int);
+        free_raw(m.offs as int);
+        free_raw(m.vlens as int);
+        free_raw(m.data as int);
+    }
+    m.states = ns;
+    m.keys = nk;
+    m.offs = no;
+    m.vlens = nl;
+    m.data = nd;
+    m.cap = newcap;
+    m.tomb = 0;
+    m.dlen = cursor;
+    m.dlive = cursor;
+    m.dcap = newd;
+    return 0;
+}
+
+// Insert or copy-in a validated String value. The bytes are copied
+// (the by-value param then dies through the ordinary walk, so there
+// is never a second owner). A fitting replace overwrites in place and
+// returns 1; other replaces/removes orphan the old span for the next
+// repack. 0 inserted, 1 replaced, -2 full/overflow with the prior
+// table and data intact.
+fn strmap_put(m: &mut IntStrMap, k: int, v: String) -> int {
+    var vlen = v.buf.len;
+    match (m.tok) {
+        Heap => {
+            if ((m.len + m.tomb + 1) * 4 >= (m.cap + 1) * 3 || m.dlen + vlen > m.dcap) {
+                var gst = strmap_grow(&mut *m, vlen);
+                if (gst != 0) { return gst; }
+            }
+        }
+        // Arena tables never grow (fixed capacity, fixed data). A
+        // zero-capacity arena table takes nothing: Err(-2), never a
+        // modulo-by-zero (same shape as intmap_put).
+        _ => {
+            if (m.cap == 0) { return -2; }
+        }
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var first_tomb = -1;
+    m.probes = 0;
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        m.probes = m.probes + 1;
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            var old_off = checked_read(m.offs, m.cap, idx);
+            var old_len = checked_read(m.vlens, m.cap, idx);
+            if (vlen <= old_len) {
+                // Fitting replace: overwrite in place, shrink the
+                // span. Leftover tail bytes are unread (spans are
+                // length-delimited) and repacked away at growth.
+                var b = 0;
+                while (b < vlen) {
+                    var rw = bytebuf_word_read(v.buf.buf, v.buf.len, b >> 3);
+                    var by = (rw >> ((b & 7) << 3)) & 255;
+                    var word = (old_off + b) >> 3;
+                    var sh = ((old_off + b) & 7) << 3;
+                    var ow = checked_read(m.data, (m.dcap + 7) / 8, word);
+                    var cl = ow - (((ow >> sh) & 255) << sh);
+                    checked_write(m.data, (m.dcap + 7) / 8, word, cl + ((by & 255) << sh));
+                    b = b + 1;
+                }
+                checked_write(m.vlens, m.cap, idx, vlen);
+                m.dlive = m.dlive - (old_len - vlen);
+                return 1;
+            }
+            // Non-fitting replace: append fresh, orphan the old span.
+            if (m.dlen + vlen > m.dcap) { return -2; }
+            var nb2 = 0;
+            while (nb2 < vlen) {
+                var rw2 = bytebuf_word_read(v.buf.buf, v.buf.len, nb2 >> 3);
+                var by2 = (rw2 >> ((nb2 & 7) << 3)) & 255;
+                var word2 = (m.dlen + nb2) >> 3;
+                var sh2 = ((m.dlen + nb2) & 7) << 3;
+                var ow2 = checked_read(m.data, (m.dcap + 7) / 8, word2);
+                var cl2 = ow2 - (((ow2 >> sh2) & 255) << sh2);
+                checked_write(m.data, (m.dcap + 7) / 8, word2, cl2 + ((by2 & 255) << sh2));
+                nb2 = nb2 + 1;
+            }
+            checked_write(m.offs, m.cap, idx, m.dlen);
+            checked_write(m.vlens, m.cap, idx, vlen);
+            m.dlen = m.dlen + vlen;
+            m.dlive = m.dlive + vlen - old_len;
+            return 1;
+        }
+        if (st == 0) {
+            if (m.dlen + vlen > m.dcap) { return -2; }
+            var slot = idx;
+            if (first_tomb >= 0) {
+                slot = first_tomb;
+                m.tomb = m.tomb - 1;
+            }
+            var nb3 = 0;
+            while (nb3 < vlen) {
+                var rw3 = bytebuf_word_read(v.buf.buf, v.buf.len, nb3 >> 3);
+                var by3 = (rw3 >> ((nb3 & 7) << 3)) & 255;
+                var word3 = (m.dlen + nb3) >> 3;
+                var sh3 = ((m.dlen + nb3) & 7) << 3;
+                var ow3 = checked_read(m.data, (m.dcap + 7) / 8, word3);
+                var cl3 = ow3 - (((ow3 >> sh3) & 255) << sh3);
+                checked_write(m.data, (m.dcap + 7) / 8, word3, cl3 + ((by3 & 255) << sh3));
+                nb3 = nb3 + 1;
+            }
+            checked_write(m.states, m.cap, slot, 1);
+            checked_write(m.keys, m.cap, slot, k);
+            checked_write(m.offs, m.cap, slot, m.dlen);
+            checked_write(m.vlens, m.cap, slot, vlen);
+            m.dlen = m.dlen + vlen;
+            m.dlive = m.dlive + vlen;
+            m.len = m.len + 1;
+            return 0;
+        }
+        if (st == 2 && first_tomb < 0) { first_tomb = idx; }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    return -2;
+}
+
+// Shared slot search: live-slot index or -1 (read-only).
+fn strmap_find_slot(m: &IntStrMap, k: int) -> int {
+    if (m.cap == 0) {
+        return -1;
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        if (st == 0) {
+            return -1;
+        }
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            return idx;
+        }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    return -1;
+}
+
+// Copy-out get: the caller receives a fresh owned String and the table
+// keeps its bytes. No aliasing, no borrow, no lifetime question. The
+// copy travels through string_push_byte_unchecked (the honest lane for
+// already-valid bytes); the destination is pre-grown exactly, so the
+// only failure is arithmetic overflow (SErr(5)). SOk(copy),
+// SErr(7) absent, SErr(5) copy-overflow.
+fn strmap_get(m: &IntStrMap, k: int) -> StringResult {
+    var slot = strmap_find_slot(m, k);
+    if (slot < 0) {
+        return SErr(7);
+    }
+    var out = string_new();
+    var l = checked_read(m.vlens, m.cap, slot);
+    if (string_grow_for(&mut out, l) != 0) {
+        string_destroy(out);
+        return SErr(5);
+    }
+    var src = checked_read(m.offs, m.cap, slot);
+    var i = 0;
+    while (i < l) {
+        var rw = checked_read(m.data, (m.dcap + 7) / 8, (src + i) >> 3);
+        var by = (rw >> (((src + i) & 7) << 3)) & 255;
+        if (string_push_byte_unchecked(&mut out, by) != 0) {
+            string_destroy(out);
+            return SErr(5);
+        }
+        i = i + 1;
+    }
+    return SOk(out);
+}
+
+// Counted presence lookup: Ok(1) hit / Err(7) absent with the probe
+// count recorded into m.probes (read via strmap_probes). Takes &mut
+// only for the diagnostic counter; the table is never mutated.
+fn strmap_has_counted(m: &mut IntStrMap, k: int) -> Result<int, int> {
+    m.probes = 0;
+    if (m.cap == 0) {
+        return Err(7);
+    }
+    var idx = map_hash_int(k) % m.cap;
+    if (idx < 0) { idx = idx + m.cap; }
+    var g = 0;
+    while (g < m.cap) {
+        var st = checked_read(m.states, m.cap, idx);
+        m.probes = m.probes + 1;
+        if (st == 0) {
+            return Err(7);
+        }
+        if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+            return Ok(1);
+        }
+        idx = idx + 1;
+        if (idx >= m.cap) { idx = 0; }
+        g = g + 1;
+    }
+    return Err(7);
+}
+
+// Remove present: copy-out of the owned value (same loop as get) with
+// the slot tombstoned. The orphaned span is reclaimed by the next
+// repack. SOk(value) or SErr(7) absent with the table untouched.
+fn strmap_remove(m: &mut IntStrMap, k: int) -> StringResult {
+    var slot = -1;
+    if (m.cap > 0) {
+        var idx = map_hash_int(k) % m.cap;
+        if (idx < 0) { idx = idx + m.cap; }
+        var g = 0;
+        while (g < m.cap) {
+            var st = checked_read(m.states, m.cap, idx);
+            if (st == 0) {
+                break;
+            }
+            if (st == 1 && checked_read(m.keys, m.cap, idx) == k) {
+                slot = idx;
+                break;
+            }
+            idx = idx + 1;
+            if (idx >= m.cap) { idx = 0; }
+            g = g + 1;
+        }
+    }
+    if (slot < 0) {
+        return SErr(7);
+    }
+    var out = string_new();
+    var l = checked_read(m.vlens, m.cap, slot);
+    if (string_grow_for(&mut out, l) != 0) {
+        string_destroy(out);
+        return SErr(5);
+    }
+    var src = checked_read(m.offs, m.cap, slot);
+    var i = 0;
+    while (i < l) {
+        var rw = checked_read(m.data, (m.dcap + 7) / 8, (src + i) >> 3);
+        var by = (rw >> (((src + i) & 7) << 3)) & 255;
+        if (string_push_byte_unchecked(&mut out, by) != 0) {
+            string_destroy(out);
+            return SErr(5);
+        }
+        i = i + 1;
+    }
+    checked_write(m.states, m.cap, slot, 2);
+    checked_write(m.keys, m.cap, slot, 0);
+    checked_write(m.offs, m.cap, slot, 0);
+    checked_write(m.vlens, m.cap, slot, 0);
+    m.len = m.len - 1;
+    m.tomb = m.tomb + 1;
+    m.dlive = m.dlive - l;
+    return SOk(out);
+}
+
+fn strmap_len(m: &IntStrMap) -> int {
+    return m.len;
+}
+
+fn strmap_cap(m: &IntStrMap) -> int {
+    return m.cap;
+}
+
+fn strmap_probes(m: &IntStrMap) -> int {
+    return m.probes;
+}
+
+fn strmap_drop(m: &mut IntStrMap) -> int {
+    // One flat data buffer plus four tables, all under one policy:
+    // Heap releases all five here; arena tables and data are
+    // region-reclaimed whole and never free_raw'd (vec_drop_int
+    // shape). Payload-free token match: no move.
+    match (m.tok) {
+        Heap => {
+            if (m.cap > 0) {
+                free_raw(m.states as int);
+                free_raw(m.keys as int);
+                free_raw(m.offs as int);
+                free_raw(m.vlens as int);
+                free_raw(m.data as int);
+                m.states = null;
+                m.keys = null;
+                m.offs = null;
+                m.vlens = null;
+                m.data = null;
+                m.cap = 0;
+                m.len = 0;
+            }
+        }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+fn strmap_destroy(m: IntStrMap) -> int {
+    return 0;
+}
+
+impl Drop for IntStrMap {
+    drop: strmap_drop
+}

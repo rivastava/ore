@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "stdlib/array.ore"
+#include "stdlib/textio.ore"
+#include "fmt_rules.ore"
+extern fn ore_argc() -> int;
+extern fn ore_arg(i:int) -> str;
+fn fmt_error(s:str)->int {var text=cat(s,"\n");write_bytes(text,len(text));return 1;}
+fn fmt_source(path:str,s:str,mode:int)->int {
+    var v=dev_validate(s);
+    if(v.reason!=0){return fmt_error(cat(path,cat(":",cat(dev_number(v.line),cat(": ",dev_reason(v.reason))))));}
+    var r=fmt_layout(s,s,mode);if(r==2){print(cat("fmt-dirty: ",path));}
+    if(r==1){return fmt_error(cat(path,": formatting failed"));}return r;
+}
+fn fmt_file(path:str,mode:int)->int {
+    var rd=vfs_read_text(path,cap_root(2));
+    match(rd) {
+        Ok(s) => {return fmt_source(path,s,mode);}
+        Err(e) => {return fmt_error(cat(path,": cannot read text"));}
+    }
+    return 1;
+}
+fn main()->int {
+    var n=ore_argc();var mode=0;var count=0;var i=1;
+    while(i<n) {
+        var a=ore_arg(i);
+        if(dev_equal(a,"--check")==1){mode=1;}
+        else {
+            if(len(a)==0){return fmt_error("ore_fmt: empty path");}
+            if(code(a,0)==45){return fmt_error(cat("ore_fmt: unknown option: ",a));}
+            count=count+1;
+        }i=i+1;
+    }
+    if(count==0){return fmt_error("usage: ore_fmt.sh [--check] <file.ore>...");}
+    var rc=0;i=1;while(i<n) {
+        var a=ore_arg(i);if(dev_equal(a,"--check")==0){
+            var r=fmt_file(a,mode);if(r==1){return 1;}if(r==2){rc=2;}
+        }i=i+1;
+    }
+    return rc;
+}

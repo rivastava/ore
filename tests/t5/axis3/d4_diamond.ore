@@ -1,0 +1,154 @@
+// d4_diamond: A -> {B, C} -> D over four bound-1 channels. A fans out
+// (cha, chb); B/C forward (chc, chd); D fans in via the T4 select step
+// (positional A-priority, exact-one each round). D is admitted only
+// after both predecessors are done-ok.
+#include "dag.ore"
+struct Nd {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var g = dag_new();
+    print(dag_add(&mut g, 0));
+    print(dag_add(&mut g, 1));
+    print(dag_add(&mut g, 1));
+    print(dag_add(&mut g, 6));
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rca = chan_new(sid, 1);
+            match (rca) {
+                SyncOk(cha) => {
+                    var rcb = chan_new(sid, 1);
+                    match (rcb) {
+                        SyncOk(chb) => {
+                            var rcc = chan_new(sid, 1);
+                            match (rcc) {
+                                SyncOk(chc) => {
+                                    var rcd = chan_new(sid, 1);
+                                    match (rcd) {
+                                        SyncOk(chd) => {
+                                            if (run_a(sid, &cha, &chb, &mut g) != 0) { return 1; }
+                                            if (run_b(sid, &cha, &chc, &mut g) != 0) { return 1; }
+                                            if (run_c(sid, &chb, &chd, &mut g) != 0) { return 1; }
+                                            if (run_d(sid, &chc, &chd, &mut g) != 0) { return 1; }
+                                            print(dag_take(&mut g, 3));
+                                            print(dag_terminal(&g));
+                                            var rf = scope_finish(&s);
+                                            match (rf) {
+                                                SyncOk(v) => { print(v); }
+                                                SyncErr(e) => { print(900); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(902); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(903); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(904); return 1; }
+            }
+        }
+        SyncErr(e) => { print(905); return 1; }
+    }
+    return 0;
+}
+fn run_a(sid: int, cha: &Chan, chb: &Chan, g: &mut Dag) -> int {
+    var ra = task_spawn<Nd>(sid, Nd(0));
+    match (ra) {
+        SyncOk(ta) => {
+            var ida = ta.id;
+            print(showi(exec_poll(sid, ida)));
+            print(dag_enter(&mut *g, 0));
+            print(showi(async_chan_send(ida, &*cha, 61)));
+            print(showi(async_chan_send(ida, &*chb, 62)));
+            print(dag_complete(&mut *g, 0, 60));
+            print(showi(task_note_done(ida, 0)));
+            var ja = task_join<Nd>(&ta);
+            match (ja) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(910); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(911); return 1; }
+    }
+    return 1;
+}
+fn run_b(sid: int, cha: &Chan, chc: &Chan, g: &mut Dag) -> int {
+    var rb = task_spawn<Nd>(sid, Nd(1));
+    match (rb) {
+        SyncOk(tb) => {
+            var idb = tb.id;
+            print(showi(exec_poll(sid, idb)));
+            print(dag_enter(&mut *g, 1));
+            print(showi(async_chan_recv(idb, &*cha)));
+            print(showi(async_chan_send(idb, &*chc, 61)));
+            print(dag_complete(&mut *g, 1, 61));
+            print(showi(task_note_done(idb, 0)));
+            var jb = task_join<Nd>(&tb);
+            match (jb) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(912); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(913); return 1; }
+    }
+    return 1;
+}
+fn run_c(sid: int, chb: &Chan, chd: &Chan, g: &mut Dag) -> int {
+    var rc = task_spawn<Nd>(sid, Nd(2));
+    match (rc) {
+        SyncOk(tc) => {
+            var idc = tc.id;
+            print(showi(exec_poll(sid, idc)));
+            print(dag_enter(&mut *g, 2));
+            print(showi(async_chan_recv(idc, &*chb)));
+            print(showi(async_chan_send(idc, &*chd, 62)));
+            print(dag_complete(&mut *g, 2, 62));
+            print(showi(task_note_done(idc, 0)));
+            var jc = task_join<Nd>(&tc);
+            match (jc) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(914); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(915); return 1; }
+    }
+    return 1;
+}
+fn run_d(sid: int, chc: &Chan, chd: &Chan, g: &mut Dag) -> int {
+    var rd = task_spawn<Nd>(sid, Nd(3));
+    match (rd) {
+        SyncOk(td) => {
+            var idd = td.id;
+            print(showi(exec_poll(sid, idd)));
+            print(showi(async_select2(idd, 3, chc.id, 3, chd.id)));
+            print(showi(exec_poll(sid, idd)));
+            print(dag_enter(&mut *g, 3));
+            print(showi(async_select_try(&*chc, &*chd, idd)));
+            print(showi(async_select_try(&*chc, &*chd, idd)));
+            print(dag_complete(&mut *g, 3, 63));
+            print(showi(task_note_done(idd, 0)));
+            var jd = task_join<Nd>(&td);
+            match (jd) {
+                SyncOk(v) => { print(v); }
+                SyncErr(e) => { print(916); return 1; }
+            }
+            return 0;
+        }
+        SyncErr(e) => { print(917); return 1; }
+    }
+    return 1;
+}

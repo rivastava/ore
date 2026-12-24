@@ -1,0 +1,39 @@
+// C1 (P10): string.ore + vfs.ore + store.ore in ONE program — the RB1
+// forbidden triple. Validated String, a file write, a storage op, and
+// matches over THREE result families (SOk/SErr, Ok/Err, StOk/StErr).
+#include "../../stdlib/string.ore"
+#include "../../stdlib/vfs.ore"
+#include "../../stdlib/store.ore"
+fn main() -> int {
+    var sr = string_from_str("abc");
+    match (sr) {
+        SOk(s) => { print(string_len(&s)); }
+        SErr(e) => { print(e); return 1; }
+    }
+    var bb = bytebuf_zeroed(3);
+    bytebuf_push(&mut bb, 65);
+    bytebuf_push(&mut bb, 66);
+    var c = vfs_create("build/s4comp_c1.bin", cap_root(2));
+    match (c) {
+        Ok(h) => {
+            var w = vfs_write(&h, bytebuf_as_slice(&bb), 2);
+            match (w) {
+                Ok(k) => { print(k); }
+                Err(e2) => { print(901); return 1; }
+            }
+            var cf = vfs_close(h);
+            match (cf) {
+                Ok(x) => { print(0); }
+                Err(e3) => { print(902); return 1; }
+            }
+        }
+        Err(e) => { print(903); return 1; }
+    }
+    var db = sto_db_ram(16, 65536);
+    var o = sto_open_ram(&mut db);
+    match (o) {
+        StOk(a) => { print(0); }
+        StErr(e4) => { print(904); return 1; }
+    }
+    return 0;
+}

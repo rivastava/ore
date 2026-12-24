@@ -1,0 +1,28 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4e-D: conditional consume+break. Taken path discharges via
+// takes; untaken/never-taken paths discharge in the cond-false exit
+// block; break path carries dead and skips. Exact on both outcomes.
+fn scen(c: int, n: int) -> int {
+    var o = mk();
+    var i = 0;
+    while (i < n) {
+        i = i + 1;
+        if (i == c) { takes(o); break; }
+    }
+    return 7;
+}
+fn main() -> int {
+    print(scen(1, 3));
+    print(scen(9, 3));
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

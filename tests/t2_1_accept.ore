@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_1_accept.ore — T2.1 acceptance-mechanism fixture (mechanism grade).
+//
+// Proves the checker shape: independent re-derivation -> accept/reject ->
+// logged reason. Full per-family validators belong to T2.2; this fixture
+// exercises opt_check_fold_witness (opt.ore) over explicit scalars.
+// Shape follows tools/s0_ablate_opt.sh (include array/front/ir/opt).
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+fn main() -> int {
+    var fails = 0;
+    // 1. good witness: 2+3=5 full-width, same signedness -> accept
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 5, "acc", 1) != 1) {
+        print("FAIL good-witness rejected\n");
+        fails = 1;
+    }
+    // 2. forged result: 2+3=6 -> reject
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 6, "acc", 2) != 0) {
+        print("FAIL forged-witness accepted\n");
+        fails = 1;
+    }
+    // 3. malformed op -> reject
+    if (opt_check_fold_witness(99, 2, 3, 8, 0, 0, 5, "acc", 3) != 0) {
+        print("FAIL malformed-op accepted\n");
+        fails = 1;
+    }
+    // 4. narrow width restricted even when arithmetically right
+    if (opt_check_fold_witness(0, 100, 100, 1, 1, 1, 200, "acc", 4) != 0) {
+        print("FAIL narrow-witness accepted\n");
+        fails = 1;
+    }
+    // 5. mixed signedness restricted
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 1, 5, "acc", 5) != 0) {
+        print("FAIL mixed-sign accepted\n");
+        fails = 1;
+    }
+    // 6. cost interface: version pinned, everything provisional
+    if (target_cost_version() != 1) {
+        print("FAIL cost version\n");
+        fails = 1;
+    }
+    if (target_cost_is_provisional(3) != 1) {
+        print("FAIL cost provisional status\n");
+        fails = 1;
+    }
+    if (fails == 0) {
+        print("T2-ACCEPT-FIXTURE PASS\n");
+        return 0;
+    }
+    print("T2-ACCEPT-FIXTURE FAIL\n");
+    return 1;
+}

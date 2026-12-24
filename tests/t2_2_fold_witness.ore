@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+// t2_2_fold_witness.ore — OPT-02 fold-witness validator unit proof.
+//
+// Calls opt_check_fold_witness directly: full-width same-sign add/sub/mul
+// with the correct result must ACCEPT; wrong result, narrow width,
+// mixed signedness, and out-of-allowlist ops must REJECT (fail-closed +
+// logged); the bypass flag makes a forged witness accept (ablation shows
+// the checker is load-bearing) and is reset before exit. (No &&/||: ORE
+// eager.)
+
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+
+fn main() -> int {
+    var bad = 0;
+    // accept: full-width same-sign add/sub/mul, exact result
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 5, "wittest", 1) != 1) { bad = bad + 1; }
+    if (opt_check_fold_witness(1, 10, 4, 8, 0, 0, 6, "wittest", 2) != 1) { bad = bad + 1; }
+    if (opt_check_fold_witness(2, 7, 6, 8, 1, 1, 42, "wittest", 3) != 1) { bad = bad + 1; }
+    // reject: wrong result
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 6, "wittest", 4) != 0) { bad = bad + 1; }
+    // reject: narrow width (Q4 restriction)
+    if (opt_check_fold_witness(0, 2, 3, 4, 0, 0, 5, "wittest", 5) != 0) { bad = bad + 1; }
+    // reject: mixed signedness (Q4 restriction)
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 1, 5, "wittest", 6) != 0) { bad = bad + 1; }
+    // reject: op outside allowlist (div)
+    if (opt_check_fold_witness(3, 6, 2, 8, 0, 0, 3, "wittest", 7) != 0) { bad = bad + 1; }
+    // bypass ablation: forged witness accepts only with bypass set
+    opt_accept_set_bypass(1);
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 999, "wittest", 8) != 1) { bad = bad + 1; }
+    opt_accept_set_bypass(0);
+    if (opt_check_fold_witness(0, 2, 3, 8, 0, 0, 999, "wittest", 9) != 0) { bad = bad + 1; }
+    if (bad != 0) {
+        print("T2-FOLD-WITNESS FAIL bad=");
+        print(bad);
+        print("\n");
+        return 1;
+    }
+    print("T2-FOLD-WITNESS PASS\n");
+    return 0;
+}

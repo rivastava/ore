@@ -1,0 +1,43 @@
+// S3-D trait witness minimal — explicit witness not chalk/SLG
+trait Eq<T> {
+    fn eq(a: T, b: T) -> bool;
+}
+impl Eq for int {
+    eq: eq_int
+}
+fn eq_int(a: int, b: int) -> bool {
+    return a == b;
+}
+struct WitnessEq {
+    eq: fn(int,int)->bool
+}
+fn sort(a: ptr<int>, w: WitnessEq) -> int {
+    var f = w.eq;
+    var x = a[0];
+    var y = a[1];
+    var r = f(x, y);
+    if (r) { return 1; }
+    return 0;
+}
+// dyn via ptr+witness 16B {data,witness} kept as struct not full dyn object — Dyn uses ptr+Witness (16B struct)
+struct DynEq {
+    data: ptr<int>,
+    witness: WitnessEq
+}
+fn useDyn(d: DynEq) -> bool {
+    var v = *d.data;
+    var f = d.witness.eq;
+    return f(v, v);
+}
+fn main() -> int {
+    var arr = new Arr(2);
+    arr[0] = 2;
+    arr[1] = 1;
+    var w = WitnessEq(eq_int);
+    var s = sort(arr, w);
+    var x = 5;
+    var d = DynEq(&x, w);
+    var r = useDyn(d);
+    if (r) { return s; }
+    return 0;
+}

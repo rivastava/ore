@@ -1,0 +1,3 @@
+fn inc_one(y: int) -> int {
+    return y + 1;
+}

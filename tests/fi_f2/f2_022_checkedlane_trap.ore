@@ -1,0 +1,15 @@
+// FI-REQ-022 T3 negative (runtime-trap via fi_f2_trap.sh): the checked-access
+// lane traps out-of-bounds exactly like a Slice OOB (RC=134, index out of
+// range). The index is dynamic so only the runtime check can catch it.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+fn main() -> int {
+    var a = new Arr(4);
+    a[0] = 10;
+    print(checked_read(a, 4, 0));
+    var i = 9;
+    print(checked_read(a, 4, i));
+    return 0;
+}

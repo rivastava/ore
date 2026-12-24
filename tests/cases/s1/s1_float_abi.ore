@@ -1,0 +1,15 @@
+fn add_f64(a: f64, b: f64) -> f64 { return a + b; }
+fn add_f32(a: f32, b: f32) -> f32 { return a + b; }
+fn mul_f64(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) -> f64 {
+  return a + b + c + d + e + f + g + h;
+}
+fn echo_f64(x: f64) -> f64 { return x; }
+fn main() -> int {
+  print(add_f64(1.5, 2.5));
+  print(add_f32(1.5 as f32, 2.5 as f32));
+  print(mul_f64(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0));
+  print(echo_f64(42.0));
+  var r = add_f64(10.0, 20.0);
+  print(r);
+  return 0;
+}

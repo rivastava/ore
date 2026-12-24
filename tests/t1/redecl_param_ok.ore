@@ -1,0 +1,11 @@
+// redecl_param_ok.ore — redeclare positive: a body let may shadow a
+// parameter (params are not redesigned by the ruling; the fn-body floor is
+// pushed after params are added). Must compile, run, print exactly 3.
+fn f(x: int) -> int {
+    let x = 2;
+    return x + 1;
+}
+fn main() -> int {
+    print(f(1));
+    return 0;
+}

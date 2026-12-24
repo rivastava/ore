@@ -1,0 +1,12 @@
+// Invalid: move inside a nested loop, then outer post-loop use.
+#include "_common.inc"
+fn main() -> int {
+    var t = mk();
+    var done = 1;
+    while (done == 1) {
+        for (var i = 0; i < 2; i = i + 1) { var e = eat(t); }
+        done = 0;
+    }
+    var u = eat(t);
+    return u;
+}

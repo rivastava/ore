@@ -1,0 +1,29 @@
+// Y2 N17 (compile REJECT): use after the payload committed into the slot.
+// The slot move transfers ownership; reading p.v afterwards must not compile.
+#include "../../../stdlib/async.ore"
+struct Pay {
+    seal: SyncSeal,
+    v: int
+}
+struct St {
+    n: int
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 1);
+            match (rc) {
+                SyncOk(ch) => {
+                    var p = Pay(SyncSeal(atomic_new(0)), 5);
+                    var slot = p;
+                    print(slot.v + p.v);
+                }
+                SyncErr(e) => { print(901); }
+            }
+        }
+        SyncErr(e) => { print(902); }
+    }
+    return 0;
+}

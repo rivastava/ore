@@ -1,0 +1,35 @@
+module main;
+import "modules/ns-a.ore" as first;
+import "modules/ns-b.ore" as second;
+
+fn read_first(value: first::Item) -> int {
+    return value.value;
+}
+
+fn read_second(value: second::Item) -> int {
+    return value.value;
+}
+
+fn read_flag(value: first::Flag) -> int {
+    return first::flag_value(value);
+}
+
+fn read_token(value: first::Token) -> int {
+    return first::token_value(value);
+}
+
+fn read_alias(value: first::Alias) -> int {
+    return first::alias_value(value);
+}
+
+fn main() -> int {
+    print(read_first(first::make_item(3)));
+    print(read_second(second::make_item(4)));
+    print(first::VALUE);
+    print(first::MUT);
+    print(read_flag(first::make_on()));
+    print(read_alias(7));
+    print(read_token(first::make_token(8)));
+    print(read_first(first::make_item(5)));
+    return 0;
+}

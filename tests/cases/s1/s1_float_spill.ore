@@ -1,0 +1,14 @@
+fn main() -> int {
+  var a0 = 1.0; var a1 = 2.0; var a2 = 3.0; var a3 = 4.0;
+  var a4 = 5.0; var a5 = 6.0; var a6 = 7.0; var a7 = 8.0;
+  var a8 = 9.0; var a9 = 10.0; var a10 = 11.0; var a11 = 12.0;
+  var a12 = 13.0; var a13 = 14.0; var a14 = 15.0; var a15 = 16.0;
+  var sum = 0.0;
+  sum = sum + a0; sum = sum + a1; sum = sum + a2; sum = sum + a3;
+  sum = sum + a4; sum = sum + a5; sum = sum + a6; sum = sum + a7;
+  sum = sum + a8; sum = sum + a9; sum = sum + a10; sum = sum + a11;
+  sum = sum + a12; sum = sum + a13; sum = sum + a14; sum = sum + a15;
+  print(sum);
+  if (sum == 136.0) { print(1); } else { print(0); }
+  return 0;
+}

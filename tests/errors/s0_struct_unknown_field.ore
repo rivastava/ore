@@ -1,0 +1,2 @@
+struct S { a: int }
+fn main() -> int { var s = S(1); print(s.b); return 0; }

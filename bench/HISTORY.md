@@ -1,12 +1,10 @@
 # ORE benchmark history
 
-Best-of-3 wall seconds on ARM64 macOS (M-series), `clang -O0/-O2` compiled
-from identical source. Run via `./bench/bench.sh` (self-hosted seed — no Rust,
-no cargo). Numbers are environment-dependent (load, clocks); treat them as
-relative trends, not absolutes. The compiler currently does not perform
-GVN/CSE; the measurements below reflect the passes described in the README
-(folding, inlining, LICM, induction-variable strength reduction, CFG
-simplification).
+Archived wall times in seconds on Apple Silicon. The original measurements
+used the best of three runs and compared ORE with C builds at two Clang
+optimization levels. Results depend on machine load and tool versions.
+Use these tables only as historical observations. Run `./bench/bench.sh`
+to collect local measurements.
 
 ## 2026-08-15
 

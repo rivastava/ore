@@ -1,0 +1,21 @@
+fn main() -> int {
+  print(float(7) / 2.0);
+  print(int(2.99));
+  print(int(0.1 + 0.2));
+  var x = 42;
+  var y: f64 = float(x);
+  print(y);
+  print(y + 0.5);
+  var a = 3.7;
+  var b: int = int(a);
+  print(b);
+  var c: f32 = 1.5f32;
+  var d: f64 = c as f64;
+  print(d);
+  var e: f64 = 2.5;
+  var f: f32 = e as f32;
+  print(f);
+  print(float(2) + float(3));
+  print(int(1.5f32));
+  return 0;
+}

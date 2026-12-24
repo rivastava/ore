@@ -1,0 +1,22 @@
+struct Inner { x: int, y: int }
+struct Outer { a: Inner, b: int, c: Inner }
+fn main() -> int {
+  print(sizeof("Inner"));
+  print(sizeof("Outer"));
+  print(alignof("Outer"));
+  print(strideof("Outer"));
+  print(field_offset("Outer", "a"));
+  print(field_offset("Outer", "b"));
+  print(field_offset("Outer", "c"));
+  var o = Outer(Inner(1, 2), 3, Inner(4, 5));
+  print(o.a.x);
+  print(o.a.y);
+  print(o.b);
+  print(o.c.x);
+  print(o.c.y);
+  o.b = 99;
+  print(o.b);
+  o.a.y = 42;
+  print(o.a.y);
+  return 0;
+}

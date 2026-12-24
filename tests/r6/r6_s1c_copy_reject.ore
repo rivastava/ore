@@ -1,0 +1,14 @@
+// r6_s1c_copy_reject — Handles cannot be copied (move-only by name).
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var r = vfs_open("tests/r6/empty.txt", cap_root(2));
+    match (r) {
+        Ok(h) => {
+            var h2 = h;
+            var h3 = h;
+            print(9402);
+        }
+        Err(e) => { print(0); }
+    }
+    return 0;
+}

@@ -1,0 +1,9 @@
+// fi_f1_dup_idem_pos.ore — F-441 positive: the same file included twice
+// is expanded once (driver idempotent inclusion, F1-O3), so this
+// compiles and runs. Expected output: 1.
+#include "fi_f1_dup_a.ore"
+#include "fi_f1_dup_a.ore"
+fn main() -> int {
+    print(dup());
+    return 0;
+}

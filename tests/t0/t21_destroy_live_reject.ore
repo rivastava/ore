@@ -1,0 +1,21 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+enum R {
+    Ok(v: Own),
+    Err(e: int),
+}
+fn main() -> int {
+    var r = Ok(mk());
+    match (r) {
+        Ok(v) => { destroy(r); print(1); }
+        _ => { print(2); }
+    }
+    return 0;
+}

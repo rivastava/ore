@@ -1,0 +1,14 @@
+// f4_031_identity_neg — FI-REQ-031 negative: specialization identity is
+// exact. A Box<S0> value does not flow into a Box<S1> binding even
+// though the payloads are structurally identical. Must fail to compile.
+struct Box<T> {
+    value: T,
+}
+struct S0 { v: int }
+struct S1 { v: int }
+fn main() -> int {
+    var a = Box<S0>(S0(1));
+    var b: Box<S1> = a;
+    print(b.value.v);
+    return 0;
+}

@@ -1,0 +1,5 @@
+fn main() -> int {
+    print([10, 20][1]);
+    print([10, 20][2]);
+    return 0;
+}

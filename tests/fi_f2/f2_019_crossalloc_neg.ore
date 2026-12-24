@@ -1,0 +1,8 @@
+// FI-REQ-019 negative: cross-alloc ptr subtraction must FAIL.
+fn main() -> int {
+    let p: ptr<int, Heap> = new Arr(3);
+    let q: ptr<int, Heap> = new Arr(3);
+    let d = p - q;
+    print(d);
+    return 0;
+}

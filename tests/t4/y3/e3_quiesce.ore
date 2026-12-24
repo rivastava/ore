@@ -1,0 +1,133 @@
+// Y3 e3 (§40 progress + N12): quiescence adjudication in four shapes.
+// S1 all-terminal -> done (2). S2 timer-only waiter -> PARKED (1, one
+// pass — the pump returns instead of spinning). S3 lock cycle -> Deadlock
+// (21). S4 wait-with-no-peer -> Starved (22). Never a timeout.
+#include "../../../stdlib/exec.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var r1 = scope_try_new();
+    match (r1) {
+        SyncOk(s1) => {
+            var r2 = scope_try_new();
+            match (r2) {
+                SyncOk(s2) => {
+                    var r3 = scope_try_new();
+                    match (r3) {
+                        SyncOk(s3) => {
+                            var r4 = scope_try_new();
+                            match (r4) {
+                                SyncOk(s4) => {
+                                    var sid1 = s1.id;
+                                    var sid2 = s2.id;
+                                    var sid3 = s3.id;
+                                    var sid4 = s4.id;
+                                    var ra = task_spawn<St>(sid1, St(1));
+                                    match (ra) {
+                                        SyncOk(ta) => {
+                                            print(showi(exec_poll(sid1, ta.id)));
+                                            print(showi(task_note_done(ta.id, 0)));
+                                            print(showi(exec_quiesce(sid1)));
+                                        }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                    var rb = task_spawn<St>(sid2, St(2));
+                                    match (rb) {
+                                        SyncOk(tb) => {
+                                            print(showi(exec_poll(sid2, tb.id)));
+                                            print(showi(async_sleep_register(tb.id, 5000, 1)));
+                                            var p0 = exec_passes();
+                                            print(showi(exec_quiesce(sid2)));
+                                            print(exec_passes() - p0);
+                                        }
+                                        SyncErr(e) => { print(901); return 1; }
+                                    }
+                                    var rl1 = lock_new();
+                                    var rl2 = lock_new();
+                                    match (rl1) {
+                                        SyncOk(l1) => {
+                                            match (rl2) {
+                                                SyncOk(l2) => {
+                                                    var s1a = lock_slot(&l1);
+                                                    var s2a = lock_slot(&l2);
+                                                    var rc = task_spawn<St>(sid3, St(3));
+                                                    var rd = task_spawn<St>(sid3, St(4));
+                                                    match (rc) {
+                                                        SyncOk(tc) => {
+                                                            match (rd) {
+                                                                SyncOk(td) => {
+                                                                    var idc = tc.id;
+                                                                    var idd = td.id;
+                                                                    print(showi(exec_poll(sid3, idc)));
+                                                                    print(showi(exec_poll(sid3, idd)));
+                                                                    var la = Lock(s1a, SyncSeal(atomic_new(0)));
+                                                                    var lb = Lock(s2a, SyncSeal(atomic_new(0)));
+                                                                    match (lock_try_acquire(&la, RuntimeTaskId(idc))) {
+                                                                        SyncOk(g) => { print(300); }
+                                                                        SyncErr(e) => { print(902); return 1; }
+                                                                    }
+                                                                    match (lock_try_acquire(&lb, RuntimeTaskId(idd))) {
+                                                                        SyncOk(g) => { print(301); }
+                                                                        SyncErr(e) => { print(903); return 1; }
+                                                                    }
+                                                                    var t1 = lock_try_acquire(&lb, RuntimeTaskId(idc));
+                                                                    match (t1) {
+                                                                        SyncOk(gx) => { print(904); return 1; }
+                                                                        SyncErr(e) => { print(sync_err_code(e)); }
+                                                                    }
+                                                                    print(showi(task_note_yield(idc, 1, s2a)));
+                                                                    var t2 = lock_try_acquire(&la, RuntimeTaskId(idd));
+                                                                    match (t2) {
+                                                                        SyncOk(gx) => { print(905); return 1; }
+                                                                        SyncErr(e) => { print(sync_err_code(e)); }
+                                                                    }
+                                                                    print(showi(task_note_yield(idd, 1, s1a)));
+                                                                    print(showi(exec_quiesce(sid3)));
+                                                                }
+                                                                SyncErr(e) => { print(906); return 1; }
+                                                            }
+                                                        }
+                                                        SyncErr(e) => { print(907); return 1; }
+                                                    }
+                                                }
+                                                SyncErr(e) => { print(908); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(909); return 1; }
+                                    }
+                                    var rch = chan_new(sid4, 1);
+                                    match (rch) {
+                                        SyncOk(ch) => {
+                                            var re = task_spawn<St>(sid4, St(5));
+                                            match (re) {
+                                                SyncOk(te) => {
+                                                    print(showi(exec_poll(sid4, te.id)));
+                                                    print(showi(async_chan_recv(te.id, &ch)));
+                                                    print(showi(exec_quiesce(sid4)));
+                                                }
+                                                SyncErr(e) => { print(910); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(911); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(912); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(913); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(914); return 1; }
+            }
+        }
+        SyncErr(e) => { print(915); return 1; }
+    }
+    return 0;
+}

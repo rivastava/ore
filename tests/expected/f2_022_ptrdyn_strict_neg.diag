@@ -1,0 +1,1 @@
+LOWER-FAIL: FI-REQ-022-B: unchecked thin-pointer index of 'p' (dynamic index on untracked base; bind the length with let/new Arr or use a Slice)

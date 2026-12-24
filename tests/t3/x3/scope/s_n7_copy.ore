@@ -1,0 +1,14 @@
+// X3 N7: copying a Scope rejects (would duplicate child ownership).
+#include "../../../../stdlib/task.ore"
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var s2 = s;
+            print(s2.id);
+            print(s.id);
+        }
+        SyncErr(e) => { print(1); }
+    }
+    return 0;
+}

@@ -1,0 +1,15 @@
+// N1: two enums contain Ok; construction has no contextual type.
+// Must REJECT AMBIGUOUS (never first-declaration, never include order).
+enum ResultA {
+    Ok(v: int),
+    Err(e: int)
+}
+enum ResultB {
+    Ok(v: int),
+    Err(e: int)
+}
+fn main() -> int {
+    var r = Ok(5);
+    print(0);
+    return 0;
+}

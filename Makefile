@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-ORE=target/release/ore
+.PHONY: build test bench reference clean
 
 build:
-	cargo build --release
+	mkdir -p build
+	./tools/ore.sh --exe tests/cases/fib.ore build/fib
 
-test: build
+test:
 	./test.sh
 
-bench: build
+bench:
 	./bench/bench.sh
 
-clean:
-	cargo clean
+reference:
+	cargo build --release
 
-.PHONY: build test bench clean
+clean:
+	rm -f build/fib
+	if [ -d target ]; then cargo clean; fi

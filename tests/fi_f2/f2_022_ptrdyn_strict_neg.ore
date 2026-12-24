@@ -1,0 +1,17 @@
+// FI-REQ-022-B negative: dynamic index into an untracked raw pointer
+// parameter must FAIL at compile time (was: compiled RC=0 and read garbage
+// at runtime — the quarantined violator, now closed by the 022-B rule).
+// Destructive proof: with --allow-022-unsafe the same file compiles RC=0.
+// Judged with default builds (022-B deny-by-default) and explicitly
+// with --deny-unchecked-index (see tools/fi_f2_trap.sh, which verifies
+// both polarities: strict reject RC=1, --allow-022-unsafe ablation RC=0).
+fn take(p: ptr<int>) -> int {
+    var i = 9;
+    return p[i];
+}
+fn main() -> int {
+    var a = new Arr(4);
+    a[0] = 42;
+    print(take(a));
+    return 0;
+}

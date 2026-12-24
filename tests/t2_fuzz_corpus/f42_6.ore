@@ -1,0 +1,10 @@
+fn main() -> int {
+    var i = 0;
+    var sum = 0;
+    while (i < 19) {
+        sum = sum + i * 6;
+        i = i + 1;
+    }
+    print(sum);
+    return 0;
+}

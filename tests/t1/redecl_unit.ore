@@ -1,0 +1,33 @@
+// redecl_unit.ore — T1 DEV-11 helper unit test. Includes the production
+// front.ore directly and pins the scope-floor helper semantics the
+// same-block redeclare rule is built on:
+//   floor = head-list length at block entry; only entries added since the
+//   floor count as the current block's declarations.
+// Expected output: 0 (all pins hold).
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/front.ore"
+fn main() -> int {
+    var fails = 0;
+    var e = EnvRef(null, null, 0, null, null, null, null, null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // empty env: length 0, nothing redeclared
+    if (env_head_len(e) != 0) { print(101); fails = 1; }
+    if (env_redeclared_since(e, 0, "x") != 0) { print(102); fails = 1; }
+    // one declaration in the block: same name redeclares, others do not
+    var f0 = env_head_len(e);
+    env_add(e, "x", 0);
+    if (env_head_len(e) != 1) { print(103); fails = 1; }
+    if (env_redeclared_since(e, f0, "x") != 1) { print(104); fails = 1; }
+    if (env_redeclared_since(e, f0, "y") != 0) { print(105); fails = 1; }
+    // a nested scope pushes its floor after the outer declaration: the
+    // nested block's own double-declare is caught against the nested
+    // floor, while the enclosing declaration is invisible to it
+    var f1 = env_head_len(e);
+    env_add(e, "y", 0);
+    if (env_redeclared_since(e, f1, "y") != 1) { print(106); fails = 1; }
+    if (env_redeclared_since(e, f1, "x") != 0) { print(107); fails = 1; }
+    // floor above the length is degenerate but must not misfire
+    if (env_redeclared_since(e, 99, "x") != 0) { print(108); fails = 1; }
+    if (fails == 0) { print(0); }
+    return fails;
+}

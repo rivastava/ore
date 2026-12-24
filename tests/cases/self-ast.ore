@@ -1,6 +1,20 @@
 // ore's AST: parsed programs as enum trees, written in ore.
 // self-ast.ore lexes, parses, serializes and type-checks a sample program.
 
+// Local checked-lane helpers (same bodies as stdlib/array.ore). Kept local so the
+// historical Rust oracle can still compile this fixture (it does not handle the
+// array.ore include's static assignments); FI-REQ-022-B requires raw thin
+// indexing to go through checked_read/checked_write.
+fn checked_read(a: ptr, n: int, i: int) -> int {
+    var s = slice_from_ptr(a, n);
+    return s[i];
+}
+fn checked_write(a: ptr, n: int, i: int, v: int) -> int {
+    var s = slice_from_ptr(a, n);
+    s[i] = v;
+    return 0;
+}
+
 enum Expr {
     EInt(v: int),
     EFloat(v: float),
@@ -62,17 +76,17 @@ fn lex_all(src: str, kinds: ptr, starts: ptr, ends: ptr, n: int) -> int {
         var start = i;
         if (is_alpha(c)) {
             while (i < ns && is_alpha(code(src, i))) { i = i + 1; }
-            kinds[count] = ident_kind(src, start, i);
-            starts[count] = start;
-            ends[count] = i;
+            checked_write(kinds, n, count, ident_kind(src, start, i));
+            checked_write(starts, n, count, start);
+            checked_write(ends, n, count, i);
             count = count + 1;
             continue;
         }
         if (is_digit(c)) {
             while (i < ns && is_digit(code(src, i))) { i = i + 1; }
-            kinds[count] = 1;
-            starts[count] = start;
-            ends[count] = i;
+            checked_write(kinds, n, count, 1);
+            checked_write(starts, n, count, start);
+            checked_write(ends, n, count, i);
             count = count + 1;
             continue;
         }
@@ -89,9 +103,9 @@ fn lex_all(src: str, kinds: ptr, starts: ptr, ends: ptr, n: int) -> int {
             if (c1 == 124 && c2 == 124) { k2 = 4; i = i + 2; }
         }
         if (k2 >= 0) {
-            kinds[count] = k2;
-            starts[count] = start;
-            ends[count] = i;
+            checked_write(kinds, n, count, k2);
+            checked_write(starts, n, count, start);
+            checked_write(ends, n, count, i);
             count = count + 1;
             continue;
         }
@@ -105,18 +119,18 @@ fn lex_all(src: str, kinds: ptr, starts: ptr, ends: ptr, n: int) -> int {
             if (c == 58) { k = 18; }
             if (c == 44) { k = 19; }
             if (c == 61) { k = 20; }
-            kinds[count] = k;
-            starts[count] = start;
-            ends[count] = i + 1;
+            checked_write(kinds, n, count, k);
+            checked_write(starts, n, count, start);
+            checked_write(ends, n, count, i + 1);
             count = count + 1;
             i = i + 1;
             continue;
         }
         i = i + 1;
     }
-    kinds[count] = 21;
-    starts[count] = ns;
-    ends[count] = ns;
+    checked_write(kinds, n, count, 21);
+    checked_write(starts, n, count, ns);
+    checked_write(ends, n, count, ns);
     return count + 1;
 }
 
@@ -141,10 +155,10 @@ struct SRes {
     s: Stmt,
 }
 
-fn tok_is(p: Parser, k: int) -> bool { return p.kinds[p.pos] == k; }
-fn tok_kind(p: Parser) -> int { return p.kinds[p.pos]; }
+fn tok_is(p: Parser, k: int) -> bool { return checked_read(p.kinds, p.n, p.pos) == k; }
+fn tok_kind(p: Parser) -> int { return checked_read(p.kinds, p.n, p.pos); }
 fn tok_text(p: Parser) -> str {
-    return slice(p.src, p.starts[p.pos], p.ends[p.pos]);
+    return slice(p.src, checked_read(p.starts, p.n, p.pos), checked_read(p.ends, p.n, p.pos));
 }
 
 fn bump(p: Parser) -> Parser {
@@ -158,7 +172,7 @@ fn expect(p: Parser, k: int) -> Parser {
         q.pos = p.pos + 1;
     } else {
         print("PARSE ERROR at token ");
-        print(p.kinds[p.pos]);
+        print(checked_read(p.kinds, p.n, p.pos));
         print("\n");
     }
     return q;
@@ -330,7 +344,7 @@ fn parse_stmt(p: Parser) -> SRes {
         return SRes(q, SLet(n, e.e));
     }
     // assignment or expr stmt
-    if (k == 0 && p.kinds[p.pos + 1] == 20) {
+    if (k == 0 && checked_read(p.kinds, p.n, p.pos + 1) == 20) {
         var n = tok_text(p);
         q = bump(p);
         q = expect(q, 20);

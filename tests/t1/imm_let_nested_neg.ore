@@ -1,0 +1,10 @@
+// imm_let_nested_neg.ore — assigning the outer let from a nested block
+// (no shadowing declared) must fail.
+fn main() -> int {
+    let x = 1;
+    if (true) {
+        x = 2;
+    }
+    print(x);
+    return 0;
+}

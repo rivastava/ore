@@ -1,0 +1,8 @@
+// space-inttoptr: int→ptr in safe code
+fn main() -> int {
+    let i: int = 0x1000;
+    let p: ptr<int, Heap> = i as ptr<int, Heap>;
+    let v = *p;
+    print(v);
+    return 0;
+}

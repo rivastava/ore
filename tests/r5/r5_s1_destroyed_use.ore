@@ -1,0 +1,9 @@
+// R5: use after explicit destroy is a compile-time error (linearity).
+fn main() -> int {
+    var c: Cap = cap_create(1, 0x1000, 0x2000);
+    destroy(c);
+    unsafe(c) {
+        print(1);
+    }
+    return 0;
+}

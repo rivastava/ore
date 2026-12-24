@@ -1,0 +1,151 @@
+// Y2 CONSUMER §33: true-suspension producer/consumer. Producer parks when
+// full, consumer parks when empty; W runs other work mid-window; peer ops
+// wake; complete drain with move-only Seal payloads riding compiler-checked
+// slot moves; a select round closes the flow. No spin: every wait is a
+// registered edge (pend flags pinned).
+#include "../../../stdlib/async.ore"
+struct Pay {
+    seal: SyncSeal,
+    v: int
+}
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc1 = chan_new(sid, 1);
+            match (rc1) {
+                SyncOk(ch1) => {
+                    var rc2 = chan_new(sid, 1);
+                    match (rc2) {
+                        SyncOk(ch2) => {
+                            var rp = task_spawn<St>(sid, St(1));
+                            var rc = task_spawn<St>(sid, St(2));
+                            var rw = task_spawn<St>(sid, St(3));
+                            match (rp) {
+                                SyncOk(tp) => {
+                                    match (rc) {
+                                        SyncOk(tc) => {
+                                            match (rw) {
+                                                SyncOk(tw) => {
+                                                    var idp = tp.id;
+                                                    var idc = tc.id;
+                                                    var idw = tw.id;
+                                                    var stw = tw.state;
+                                                    var p1 = Pay(SyncSeal(atomic_new(0)), 111);
+                                                    var p2 = Pay(SyncSeal(atomic_new(0)), 112);
+                                                    var p3 = Pay(SyncSeal(atomic_new(0)), 113);
+                                                    var p4 = Pay(SyncSeal(atomic_new(0)), 114);
+                                                    var slot = Pay(SyncSeal(atomic_new(0)), 0);
+                                                    var sum = 0;
+                                                    var pend_p = 0;
+                                                    var pend_c = 0;
+                                                    print(showi(sched_poll(sid, idp)));
+                                                    print(showi(async_chan_send(idp, &ch1, 1)));
+                                                    slot = p1;
+                                                    print(showi(async_chan_send(idp, &ch1, 2)));
+                                                    pend_p = async_chan_pending(idp);
+                                                    print(pend_p);
+                                                    print(showi(sched_poll(sid, idw)));
+                                                    stw.n = stw.n + 10;
+                                                    print(showi(task_note_yield(idw, 0, 0)));
+                                                    print(showi(sched_poll(sid, idc)));
+                                                    print(showi(async_chan_recv(idc, &ch1)));
+                                                    var g1 = slot;
+                                                    sum = sum + g1.v;
+                                                    print(showi(sched_poll(sid, idp)));
+                                                    print(showi(async_chan_send(idp, &ch1, 2)));
+                                                    slot = p2;
+                                                    print(showi(sched_poll(sid, idw)));
+                                                    stw.n = stw.n + 10;
+                                                    print(showi(task_note_yield(idw, 0, 0)));
+                                                    print(showi(async_chan_recv(idc, &ch1)));
+                                                    var g2 = slot;
+                                                    sum = sum + g2.v;
+                                                    print(showi(async_chan_send(idp, &ch1, 3)));
+                                                    slot = p3;
+                                                    print(showi(async_chan_send(idp, &ch1, 4)));
+                                                    pend_p = pend_p + async_chan_pending(idp);
+                                                    print(showi(async_chan_recv(idc, &ch1)));
+                                                    var g3 = slot;
+                                                    sum = sum + g3.v;
+                                                    print(showi(sched_poll(sid, idp)));
+                                                    print(showi(async_chan_send(idp, &ch1, 4)));
+                                                    slot = p4;
+                                                    print(showi(task_note_done(idp, 0)));
+                                                    print(showi(async_chan_recv(idc, &ch1)));
+                                                    var g4 = slot;
+                                                    sum = sum + g4.v;
+                                                    print(showi(async_chan_recv(idc, &ch1)));
+                                                    pend_c = async_chan_pending(idc);
+                                                    print(showi(sched_poll(sid, idw)));
+                                                    stw.n = stw.n + 10;
+                                                    print(showi(task_note_done(idw, 0)));
+                                                    print(showi(async_chan_send(idc, &ch1, 5)));
+                                                    print(showi(sched_poll(sid, idc)));
+                                                    print(showi(async_chan_recv(idc, &ch1)));
+                                                    print(showi(task_note_done(idc, 0)));
+                                                    print(sum);
+                                                    print(pend_p);
+                                                    print(pend_c);
+                                                    print(stw.n);
+                                                    var rs2 = task_spawn<St>(sid, St(4));
+                                                    match (rs2) {
+                                                        SyncOk(ts) => {
+                                                            var ids = ts.id;
+                                                            print(showi(sched_poll(sid, ids)));
+                                                            print(showi(async_chan_send(ids, &ch2, 21)));
+                                                            print(showi(async_select_try(&ch1, &ch2, ids)));
+                                                            print(showi(task_note_done(ids, 0)));
+                                                            var js = task_join<St>(&ts);
+                                                            match (js) {
+                                                                SyncOk(v) => { print(v); }
+                                                                SyncErr(e) => { print(900); return 1; }
+                                                            }
+                                                        }
+                                                        SyncErr(e) => { print(901); return 1; }
+                                                    }
+                                                    var jp = task_join<St>(&tp);
+                                                    match (jp) {
+                                                        SyncOk(v) => { print(v); }
+                                                        SyncErr(e) => { print(902); return 1; }
+                                                    }
+                                                    var jc = task_join<St>(&tc);
+                                                    match (jc) {
+                                                        SyncOk(v) => { print(v); }
+                                                        SyncErr(e) => { print(903); return 1; }
+                                                    }
+                                                    var jw = task_join<St>(&tw);
+                                                    match (jw) {
+                                                        SyncOk(v) => { print(v); }
+                                                        SyncErr(e) => { print(904); return 1; }
+                                                    }
+                                                }
+                                                SyncErr(e) => { print(905); return 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(906); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(907); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(908); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(909); return 1; }
+            }
+        }
+        SyncErr(e) => { print(910); return 1; }
+    }
+    return 0;
+}

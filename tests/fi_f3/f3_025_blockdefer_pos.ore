@@ -1,0 +1,12 @@
+// FI-REQ-025/U5 positive: a defer pushed inside a bare block discharges
+// at block exit (lexical scope exit), innermost-first, exactly once —
+// not at function exit. Expected output: 0 2 1 3.
+fn main() -> int {
+    print(0);
+    {
+        defer { print(1); }
+        print(2);
+    }
+    print(3);
+    return 0;
+}

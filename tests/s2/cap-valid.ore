@@ -1,0 +1,12 @@
+// cap-valid: valid cap derive narrower and volatile inside unsafe
+fn main() -> int {
+    let root: Cap = cap_create(3, 0x1000, 0x2000);
+    let child: Cap = cap_derive(root, 1, 0x1000, 0x1800);
+    unsafe(child) {
+        let v = volatile_load(child, 0x1000);
+        print(v);
+    }
+    destroy(child);
+    destroy(root);
+    return 0;
+}

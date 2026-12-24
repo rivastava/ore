@@ -1,0 +1,2 @@
+fn id<T>(x: T) -> T { return x; }
+fn main() -> int { print(id<int>(42)); return 0; }

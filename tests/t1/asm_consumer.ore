@@ -1,0 +1,103 @@
+struct Narrow {
+    a: u8,
+    b: u16,
+    c: u32,
+}
+
+struct Signed {
+    a: u8,
+    b: i16,
+    c: u32,
+}
+
+fn apply(f: closure(int) -> int, v: int) -> int {
+    return f(v);
+}
+
+fn addk(k: int) -> closure(int) -> int {
+    return fn(x: int) -> int captures[k] { return x + k; };
+}
+
+fn fma2(a: float, b: float, c: float) -> float {
+    return a * b + c;
+}
+
+fn fdiv2(a: float, b: float) -> float {
+    return a / b;
+}
+
+fn fneg2(a: float) -> float {
+    return -a;
+}
+
+fn flt(a: float, b: float) -> int {
+    if (a < b) { return 1; }
+    return 0;
+}
+
+fn conv(v: int) -> float {
+    return v as float;
+}
+
+fn convu(v: u32) -> float {
+    return v as float;
+}
+
+fn unconv(f: float) -> int {
+    return f as int;
+}
+
+fn f32id(v: f32) -> f32 {
+    return v;
+}
+
+fn f3264(v: f32) -> float {
+    return v as float;
+}
+
+fn widen8(x: i8) -> int {
+    return x as int;
+}
+
+fn widen16(x: i16) -> int {
+    return x as int;
+}
+
+fn readsz(s: Signed) -> int {
+    return s.a as int + s.b as int;
+}
+
+fn main() -> int {
+    var n = Narrow(1 as u8, 100 as u16, 7 as u32);
+    n.b = 200 as u16;
+    var add7 = addk(7);
+    var r1 = apply(add7, 10);
+    var sg = Signed((r1 - 8) as u8, (r1 - 310) as i16, (r1 + 1) as u32);
+    var rsz = readsz(sg);
+    var f1 = fma2(1.5, 2.0, 0.5);
+    var f2 = conv(42);
+    var i2 = unconv(2.75);
+    var f3 = fdiv2(7.0, 2.0);
+    var f4 = fneg2(1.25);
+    var c1 = flt(1.0, 2.0);
+    var f5 = convu(3000000000 as u32);
+    var f6 = f3264(0.5 as f32);
+    var f7 = f32id(0.25 as f32);
+    var w1 = widen8(((r1 - 10) as i8));
+    var w2 = widen16(((r1 - 300) as i16));
+    print(r1);
+    print(f1);
+    print(f2);
+    print(i2);
+    print(n.b);
+    print(w1);
+    print(w2);
+    print(rsz);
+    print(f3);
+    print(f4);
+    print(c1);
+    print(f5);
+    print(f6);
+    print(f7);
+    return 0;
+}

@@ -1,0 +1,57 @@
+// a1_corrupt: flip one byte of a home data page, reopen, INTEGRITY must
+// fail loudly (never silent clean). Proves integrity_check is load-bearing.
+#include "sql.ore"
+fn db_flip(off: int) -> int {
+    var prior = -1;
+    var ro = vfs_open("build/t5/a1_corrupt.db", cap_root(2));
+    match (ro) {
+        Ok(hr) => {
+            var s = vfs_seek(&hr, off, 0);
+            var buf = bytebuf_zeroed(1);
+            var r = vfs_read(&hr, bytebuf_as_slice(&buf), 1);
+            match (r) {
+                Ok(n) => { prior = bytebuf_get(&buf, 0); }
+                Err(e) => {}
+            }
+            var c0 = vfs_close(hr);
+        }
+        Err(e2) => {}
+    }
+    if (prior < 0) { return -1; }
+    var wo = vfs_open_write("build/t5/a1_corrupt.db", cap_root(2));
+    match (wo) {
+        Ok(h) => {
+            var s2 = vfs_seek(&h, off, 0);
+            var buf2 = bytebuf_zeroed(1);
+            var q3 = bytebuf_set(&mut buf2, 0, (prior ^ 1));
+            var w = vfs_write(&h, bytebuf_as_slice(&buf2), 1);
+            var sy = vfs_sync(&h);
+            var c = vfs_close(h);
+        }
+        Err(e4) => { prior = -1; }
+    }
+    return prior;
+}
+fn main() -> int {
+    var db = sto_db_file("build/t5/a1_corrupt.db", "build/t5/a1_corrupt.wal");
+    var sess = sql_sess_new();
+    print(sql_open(&mut db, &mut sess));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (1, 10, 20)"));
+    print(sql_exec(&mut db, &mut sess, "INSERT INTO kv VALUES (2, 30, 40)"));
+    // Three data-page flips (multi-offset: a header/prefix-only integrity
+    // check misses all of them and reports clean — the falsifier for B6).
+    print(db_flip(4096 + 100));
+    print(db_flip(4096 + 2000));
+    print(db_flip(4096 + 3000));
+    var db2 = sto_db_file("build/t5/a1_corrupt.db", "build/t5/a1_corrupt.wal");
+    var sess2 = sql_sess_new();
+    print(sql_open(&mut db2, &mut sess2));
+    print(sql_exec(&mut db2, &mut sess2, "INTEGRITY"));
+    // Corrupt rows fail loudly on the point path (find-error mapping).
+    print(sql_exec(&mut db2, &mut sess2, "SELECT a b FROM kv WHERE id = 1"));
+    // Corrupt meta fails the open loudly, never silent-empty (A1 repair).
+    var db3 = sto_db_file("build/t5/a1_corrupt.db", "build/t5/a1_corrupt.wal");
+    var sess3 = sql_sess_new();
+    print(sql_open(&mut db3, &mut sess3));
+    return 0;
+}

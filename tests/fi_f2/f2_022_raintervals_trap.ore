@@ -1,0 +1,25 @@
+// FI-REQ-022 T2b negative (Slice-enforced regalloc ranges): indexing an
+// ra_intervals ends vector out of bounds must trap at runtime via the
+// Slice bound, not read adjacent memory. The first call fills in bounds
+// (all three vectors length 3); the second call traps on ends[1] with a
+// length-1 vector.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+#include "../../stdlib/backend_ir.ore"
+#include "../../stdlib/regalloc.ore"
+fn main() -> int {
+    var st = fresh_int_slice(3);
+    var en = fresh_int_slice(3);
+    var cr = fresh_int_slice(3);
+    st[0] = 0; en[0] = 5; cr[0] = 0;
+    st[1] = 2; en[1] = 7; cr[1] = 0;
+    st[2] = 6; en[2] = 9; cr[2] = 1;
+    var l1 = ra_intervals(st, en, cr, 3, 10);
+    print(1);
+    var en2 = fresh_int_slice(1);
+    var l2 = ra_intervals(st, en2, cr, 3, 10);
+    print(999);
+    return 0;
+}

@@ -1,0 +1,11 @@
+// FI-REQ-009 negative: implicit borrow-to-raw decay is rejected.
+// Passing `&x` (a borrow) where `ptr<int>` (a raw pointer) is expected
+// must FAIL at compile time in the front lattice (lane: call-arg
+// `pt == 4` no longer accepts borrow `at`). The explicit conversion
+// `&x as ptr<int>` stays accepted (see f3_009_take_raw_pos).
+fn take_raw(p: ptr<int>) -> int { return p[0]; }
+fn main() -> int {
+    var x = 5;
+    print(take_raw(&x));
+    return 0;
+}

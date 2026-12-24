@@ -1,0 +1,88 @@
+// s0_opt_gvn_lsr.ore — optimizer adversarial: GVN + LSR + IV.
+// Tickle: GVN must not reuse across kill (x=100); LSR must only replace
+// s*C when C is IConst outside loop with wrapping k*C; IV dead counter.
+// O0 vs Oopt must agree on CSE, reassignment, and strength-reduced loops.
+
+fn cse(x: int, y: int) -> int {
+    var x2 = x;
+    var y2 = y;
+    var a = (x2 + y2) * (x2 + y2);
+    var b = (x2 * y2) + (x2 * y2);
+    var c = (x2 - y2) * (x2 - y2);
+    var d = (x2 + y2) + (x2 + y2);
+    // reassignment must kill GVN entry for x+y (use mutable var, not param)
+    var z = x2 + y2;
+    x2 = 100;
+    var z2 = x2 + y2;
+    print(a);
+    print(b);
+    print(c);
+    print(d);
+    print(z);
+    print(z2);
+    var ok1 = x2 > y2;
+    var ok2 = x2 > y2;
+    print(ok1);
+    print(ok2);
+    return 0;
+}
+
+fn lsr_sum(n: int) -> int {
+    var i = 0;
+    var sum = 0;
+    while (i < n) {
+        sum = sum + i * 7;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn lsr_var_mult(n: int, mult: int) -> int {
+    // mult is NOT an IConst — LSR must NOT replace i*mult
+    var i = 0;
+    var sum = 0;
+    while (i < n) {
+        sum = sum + i * mult;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn iv_dead(m: int) -> int {
+    // i is a pure counter whose only use is its own increment; iv_pass may delete it
+    var i = 0;
+    var s = 0;
+    while (i < m) {
+        s = s + 1;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() -> int {
+    cse(7, 13);
+    cse(123456, -99);
+    // LSR constant multiplier vs variable multiplier must both be correct
+    print(lsr_sum(20));
+    print(lsr_sum(100));
+    print(lsr_var_mult(10, 3));
+    print(lsr_var_mult(10, 5));
+    // metamorphic: constant LSR must equal naive
+    var n = 20;
+    var s1 = 0;
+    var i = 0;
+    while (i < n) {
+        s1 = s1 + i * 7;
+        i = i + 1;
+    }
+    print(s1);
+    print(lsr_sum(n));
+    // common subexpr with identical constant
+    var u = 6 * 7;
+    var v = 6 * 7;
+    print(u - v);
+    // IV dead counter
+    print(iv_dead(10));
+    print(iv_dead(0));
+    return 0;
+}

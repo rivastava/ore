@@ -1,0 +1,98 @@
+// X3 N10: cancelled-while-blocked observes cancellation, runs cooperative
+// cleanup (counter + a Guard critical section on the cancel path), and
+// reports DoneCancelled. Skipped cleanup would print 0.
+#include "../../../../stdlib/task.ore"
+struct StR {
+    got: int,
+    cleaned: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_r(t: &mut Task<StR>, ch: &Chan) -> int {
+    if (task_should_cancel(t.id) == 1) {
+        t.state.cleaned = t.state.cleaned + 1;
+        var r = task_note_done(t.id, 2);
+        match (r) {
+            SyncOk(v) => { return 3; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    var rr = chan_recv(ch, t.id);
+    match (rr) {
+        SyncOk(v) => {
+            t.state.got = v;
+            var r = task_note_done(t.id, 0);
+            match (r) {
+                SyncOk(w) => { return 1; }
+                SyncErr(e) => { return 4; }
+            }
+        }
+        SyncErr(e) => {
+            match (e) {
+                ChanEmpty => {
+                    var r = task_note_yield(t.id, 3, ch.id);
+                    match (r) {
+                        SyncOk(w) => { return 0; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                _ => {
+                    var r = task_note_done(t.id, 1);
+                    match (r) {
+                        SyncOk(w) => { return 2; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+            }
+        }
+    }
+}
+fn drive(sid: int, id: int, t: &mut Task<StR>, ch: &Chan) -> int {
+    var v = sched_poll(sid, id);
+    match (v) {
+        SyncOk(w) => {
+            if (w == 1) { return step_r(t, ch); }
+            return 10 + w;
+        }
+        SyncErr(e) => { return 20 + task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var rc = chan_new(s.id, 2);
+            match (rc) {
+                SyncOk(ch) => {
+                    var r1 = task_spawn<StR>(s.id, StR(0, 0));
+                    match (r1) {
+                        SyncOk(t) => {
+                            var id = t.id;
+                            print(drive(s.id, id, &mut t, &ch));
+                            print(task_state(id));
+                            print(showi(task_cancel(id)));
+                            print(drive(s.id, id, &mut t, &ch));
+                            print(task_state(id));
+                            var rj = task_join<StR>(&t);
+                            match (rj) {
+                                SyncOk(v) => {
+                                    print(v);
+                                    print(t.state.cleaned);
+                                }
+                                SyncErr(e) => { print(900); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(901); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(902); return 1; }
+            }
+        }
+        SyncErr(e) => { print(903); return 1; }
+    }
+    return 0;
+}

@@ -1,0 +1,105 @@
+// i3_lanes.ore — I3 chunk-1 proof: image lanes, checksum, file round-trip.
+#include "../../stdlib/store.ore"
+
+fn main() -> int {
+    var np = 0;
+    // 1: lane round-trip incl. negatives and extremes
+    var imgb = bytebuf_zeroed(4096);
+    var img = bytebuf_as_slice(&imgb);
+    sto_set_lane(img, 0, 0);
+    sto_set_lane(img, 8, -1);
+    sto_set_lane(img, 16, 9223372036854775807);
+    sto_set_lane(img, 24, -9223372036854775807 - 1);
+    sto_set_lane(img, 4088, 123456789);
+    if (sto_get_lane(img, 0) == 0) { np = np + 1; } else { print("FAIL lane0"); }
+    if (sto_get_lane(img, 8) == -1) { np = np + 1; } else { print("FAIL laneN"); }
+    if (sto_get_lane(img, 16) == 9223372036854775807) { np = np + 1; } else { print("FAIL laneM"); }
+    if (sto_get_lane(img, 24) == -9223372036854775807 - 1) { np = np + 1; } else { print("FAIL lanem"); }
+    if (sto_get_lane(img, 4088) == 123456789) { np = np + 1; } else { print("FAIL laneE"); }
+    // 2: lane bounds rejected
+    if (sto_set_lane(img, -8, 1) == -1) { np = np + 1; } else { print("FAIL laneB1"); }
+    if (sto_set_lane(img, 4090, 1) == -1) { np = np + 1; } else { print("FAIL laneB2"); }
+    if (sto_set8(img, 4096, 7) == -1) { np = np + 1; } else { print("FAIL setB"); }
+    if (sto_get8(img, -1) == -1) { np = np + 1; } else { print("FAIL getB"); }
+    // 3: fnv deterministic; single-bit flip discriminated
+    var f1 = sto_fnv(img, 4096, 0, 0);
+    var f2 = sto_fnv(img, 4096, 0, 0);
+    if (f1 == f2) { np = np + 1; } else { print("FAIL fnvD"); }
+    var keep = sto_get8(img, 100);
+    if (keep == 0) { np = np + 1; } else { print("FAIL fnvZ"); }
+    sto_set8(img, 100, 1);
+    var f3 = sto_fnv(img, 4096, 0, 0);
+    if (f3 != f1) { np = np + 1; } else { print("FAIL fnvF"); }
+    sto_set8(img, 100, keep);
+    // skip window excluded: fnv over [0,64) skipping [56,8) ignores lane 56
+    sto_set_lane(img, 56, 777);
+    var g1 = sto_fnv(img, 64, 56, 8);
+    sto_set_lane(img, 56, 778);
+    var g2 = sto_fnv(img, 64, 56, 8);
+    if (g1 == g2) { np = np + 1; } else { print("FAIL fnvS"); }
+    // 4: binary page (with NULs) through real files and back, exact
+    var c = vfs_create("build/t2/i3_lanes.bin", cap_root(2));
+    match (c) {
+        Ok(h) => {
+            var i = 0;
+            while (i < 4096) {
+                sto_set8(img, i, ((i * 37 + 11) & 255));
+                i = i + 1;
+            }
+            var w = sto_write_page_at(&h, 0, img);
+            match (w) {
+                StOk(n) => {
+                    if (n == 4096) { np = np + 1; } else { print("FAIL wrN"); }
+                }
+                StErr(e) => { print("FAIL wrE"); }
+            }
+            var sy = vfs_sync(&h);
+            match (sy) {
+                Ok(x) => { np = np + 1; }
+                Err(e2) => { print("FAIL syncE"); }
+            }
+            var cc = vfs_close(h);
+            match (cc) {
+                Ok(x2) => { np = np + 1; }
+                Err(e3) => { print("FAIL closeE"); }
+            }
+        }
+        Err(e0) => { print("FAIL create"); }
+    }
+    var ro = vfs_open("build/t2/i3_lanes.bin", cap_root(2));
+    match (ro) {
+        Ok(h2) => {
+            var backb = bytebuf_zeroed(4096);
+    var back = bytebuf_as_slice(&backb);
+            var r = sto_read_page_at(&h2, 0, back);
+            match (r) {
+                StOk(n2) => {
+                    if (n2 == 4096) { np = np + 1; } else { print("FAIL rdN"); }
+                }
+                StErr(e4) => { print("FAIL rdE"); }
+            }
+            var bad = 0;
+            var j = 0;
+            while (j < 4096) {
+                if (sto_get8(back, j) != ((j * 37 + 11) & 255)) { bad = 1; }
+                j = j + 1;
+            }
+            if (bad == 0) { np = np + 1; } else { print("FAIL rdB"); }
+            // NUL byte survived: (145*37+11) mod 256 == 0
+            if (sto_get8(back, 145) == 0) { np = np + 1; } else { print("FAIL nulB"); }
+            var c2 = vfs_close(h2);
+            match (c2) {
+                Ok(x3) => { np = np + 1; }
+                Err(e5) => { print("FAIL close2"); }
+            }
+        }
+        Err(e6) => { print("FAIL open"); }
+    }
+    // 5: page-offset arithmetic checked
+    if (sto_page_off(0) == 0) { np = np + 1; } else { print("FAIL off0"); }
+    if (sto_page_off(3) == 12288) { np = np + 1; } else { print("FAIL off3"); }
+    if (sto_page_off(-1) == -1) { np = np + 1; } else { print("FAIL offN"); }
+    print("I3-LANES-OK");
+    print(np);
+    return 0;
+}

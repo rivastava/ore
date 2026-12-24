@@ -1,0 +1,28 @@
+fn main() -> int {
+  var nan = 0.0 / 0.0;
+  var inf = 1.0 / 0.0;
+  var ninf = -1.0 / 0.0;
+  var one = 1.0;
+  var zero = 0.0;
+  // NaN != NaN must be true
+  if (nan != nan) { print(1); } else { print(0); }
+  // NaN == NaN must be false
+  if (nan == nan) { print(1); } else { print(0); }
+  // NaN < 1 must be false
+  if (nan < one) { print(1); } else { print(0); }
+  // NaN > 1 must be false
+  if (nan > one) { print(1); } else { print(0); }
+  // inf == inf true
+  if (inf == inf) { print(1); } else { print(0); }
+  // inf > 1 true
+  if (inf > one) { print(1); } else { print(0); }
+  // ninf < 1 true
+  if (ninf < one) { print(1); } else { print(0); }
+  // 0 == -0 true (already tested but repeat)
+  var nzero = -0.0;
+  if (zero == nzero) { print(1); } else { print(0); }
+  print(nan);
+  print(inf);
+  print(ninf);
+  return 0;
+}

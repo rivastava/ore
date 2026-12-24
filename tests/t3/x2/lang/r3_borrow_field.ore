@@ -1,0 +1,9 @@
+// X2 R3: a borrow-typed nominal field smuggling a Guard reference rejects.
+#include "../../../../stdlib/sync.ore"
+struct Smug {
+    g: &Guard
+}
+fn main() -> int {
+    print(1);
+    return 0;
+}

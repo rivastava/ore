@@ -1,0 +1,16 @@
+// R5 G7: death path executes reclaim (alloc-heavy guest exits with live
+// kalloc blocks; the R1 owner reclaims them — same owner as the fault,
+// panic, and kill paths, verified single in kern.ore).
+extern fn arch_svc_alloc(size: int) -> int;
+extern fn arch_svc_exit(code: int);
+fn main() -> int {
+    var i = 0;
+    while (i < 100) {
+        arch_svc_alloc(16);
+        i = i + 1;
+    }
+    print(560);
+    arch_svc_exit(0);
+    print(561);
+    return 0;
+}

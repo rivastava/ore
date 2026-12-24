@@ -1,0 +1,36 @@
+fn main() -> int {
+    // integer arithmetic: all int ops wrap 64-bit; div0->0, mod0->identity
+    print(2 + 3 * 4);
+    print((2 + 3) * 4);
+    print(100 - 58);
+    print(7 / 2);
+    print(7 % 3);
+    // 5/0 and 5%0 follow native sdiv/msub semantics (0 and 5); the Rust
+    // interpreter oracle agrees since the repair. Dedicated
+    // constant + runtime divisor coverage lives in s0_lowering_divzero.ore.
+    print(1 << 10);
+    print(8 >> 1);
+    print(1 << 64);
+    print(1 << 65);
+    print(8 >> 64);
+    print(-8 >> 1);
+    print(12 & 10);
+    print(12 | 3);
+    print(12 ^ 10);
+    print(~5);
+    print(-5 + 2);
+    print(9223372036854775807 + 1);
+    print(9223372036854775807 * 2);
+    var a = 6;
+    var b = 7;
+    // metamorphic: commutative
+    print(a + b);
+    print(b + a);
+    print(a * b);
+    print(b * a);
+    // (a+b)-b == a  (wrap)
+    print((a + b) - b);
+    // ~(~a) == a
+    print(~(~a));
+    return 0;
+}

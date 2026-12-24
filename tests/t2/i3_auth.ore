@@ -1,0 +1,165 @@
+// i3_auth.ore — I3 authority preservation: every storage operation stays
+// subject to I1/T0 authority. New primitives (open_write/sync/truncate/
+// write_off) get stolen/stale/forged/mode/exhaustion negatives; the
+// engine maps exhaustion to NoSlot instead of inventing success.
+#include "../../stdlib/store.ore"
+
+fn tdb_fail(name: str) -> int {
+    print(name);
+    return 0;
+}
+
+fn main() -> int {
+    var np = 0;
+    // open_write on a missing file is NotFound (never magic-create)
+    var m = vfs_open_write("build/t2/i3_no_such_file.bin", cap_root(2));
+    match (m) {
+        Ok(h) => {
+            var c = vfs_close(h);
+            tdb_fail("FAIL owMissing");
+        }
+        Err(e) => {
+            match (e) {
+                NotFound => { np = np + 1; }
+                _ => { tdb_fail("FAIL owMissingE"); }
+            }
+        }
+    }
+    // make a real file, then exercise handle negatives on new primitives
+    var c = vfs_create("build/t2/i3_auth.bin", cap_root(2));
+    match (c) {
+        Ok(h) => {
+            var wb = bytebuf_from_str("hello");
+            var w = vfs_write(&h, bytebuf_as_slice(&wb), 5);
+            var cc = vfs_close(h);
+            match (cc) {
+                Ok(x) => { np = np + 1; }
+                Err(e2) => { tdb_fail("FAIL setupClose"); }
+            }
+        }
+        Err(e0) => { tdb_fail("FAIL setup"); }
+    }
+    var ro = vfs_open("build/t2/i3_auth.bin", cap_root(2));
+    match (ro) {
+        Ok(h2) => {
+            // truncate on a read handle is Denied
+            var t = vfs_truncate(&h2, 2);
+            match (t) {
+                Ok(x2) => { tdb_fail("FAIL truncMode"); }
+                Err(e3) => {
+                    match (e3) {
+                        Denied => { np = np + 1; }
+                        _ => { tdb_fail("FAIL truncModeE"); }
+                    }
+                }
+            }
+            // write_off on a read handle is Denied
+            var wb2 = bytebuf_from_str("XY");
+            var w2 = vfs_write_off(&h2, bytebuf_as_slice(&wb2), 0, 2);
+            match (w2) {
+                Ok(n) => { tdb_fail("FAIL woffMode"); }
+                Err(e4) => {
+                    match (e4) {
+                        Denied => { np = np + 1; }
+                        _ => { tdb_fail("FAIL woffModeE"); }
+                    }
+                }
+            }
+            // negative offset/length is BadRange
+            var wb3 = bytebuf_from_str("XY");
+            var w3 = vfs_write_off(&h2, bytebuf_as_slice(&wb3), -1, 2);
+            match (w3) {
+                Ok(n2) => { tdb_fail("FAIL woffNeg"); }
+                Err(e5) => {
+                    match (e5) {
+                        BadRange => { np = np + 1; }
+                        _ => { tdb_fail("FAIL woffNegE"); }
+                    }
+                }
+            }
+            // sync on a read handle is Ok (ordering, not mutation)
+            var sy = vfs_sync(&h2);
+            match (sy) {
+                Ok(x3) => { np = np + 1; }
+                Err(e6) => { tdb_fail("FAIL syncR"); }
+            }
+            var c2 = vfs_close(h2);
+            match (c2) {
+                Ok(x4) => { np = np + 1; }
+                Err(e7) => { tdb_fail("FAIL closeR"); }
+            }
+        }
+        Err(e8) => { tdb_fail("FAIL openR"); }
+    }
+    // open_write appends without truncate: size grows, prefix intact
+    var wo = vfs_open_write("build/t2/i3_auth.bin", cap_root(2));
+    match (wo) {
+        Ok(h3) => {
+            var e = vfs_seek(&h3, 0, 2);
+            var wb4 = bytebuf_from_str("!!");
+            var w4 = vfs_write(&h3, bytebuf_as_slice(&wb4), 2);
+            var sy2 = vfs_sync(&h3);
+            var tr = vfs_truncate(&h3, 7);
+            match (tr) {
+                Ok(x5) => { np = np + 1; }
+                Err(e9) => { tdb_fail("FAIL truncW"); }
+            }
+            var c3 = vfs_close(h3);
+            match (c3) {
+                Ok(x6) => { np = np + 1; }
+                Err(e10) => { tdb_fail("FAIL closeW"); }
+            }
+        }
+        Err(e11) => { tdb_fail("FAIL openW"); }
+    }
+    // grow via truncate: extend to 16 bytes, new region reads as zeros
+    var gw = vfs_open_write("build/t2/i3_auth.bin", cap_root(2));
+    match (gw) {
+        Ok(h5) => {
+            var g = vfs_truncate(&h5, 16);
+            var cg = vfs_close(h5);
+            match (g) {
+                Ok(x8) => { np = np + 1; }
+                Err(e15) => { tdb_fail("FAIL grow"); }
+            }
+        }
+        Err(e16) => { tdb_fail("FAIL growOpen"); }
+    }
+    var gr = vfs_open("build/t2/i3_auth.bin", cap_root(2));
+    match (gr) {
+        Ok(h6) => {
+            var gb = bytebuf_zeroed(8);
+            var gs = vfs_seek(&h6, 8, 0);
+            var gread = vfs_read(&h6, bytebuf_as_slice(&gb), 8);
+            var cg2 = vfs_close(h6);
+            match (gread) {
+                Ok(gn) => {
+                    if (gn == 8 && bytebuf_get(&gb, 0) == 0 && bytebuf_get(&gb, 7) == 0) { np = np + 1; } else { tdb_fail("FAIL growR"); }
+                }
+                Err(e17) => { tdb_fail("FAIL growRe"); }
+            }
+        }
+        Err(e18) => { tdb_fail("FAIL growOpen2"); }
+    }
+    var ro2 = vfs_open("build/t2/i3_auth.bin", cap_root(2));
+    match (ro2) {
+        Ok(h4) => {
+            var sz = vfs_seek(&h4, 0, 2);
+            match (sz) {
+                Ok(n3) => {
+                    if (n3 == 16) { np = np + 1; } else { tdb_fail("FAIL size16"); }
+                }
+                Err(e12) => { tdb_fail("FAIL sizeE"); }
+            }
+            var c4 = vfs_close(h4);
+            match (c4) {
+                Ok(x7) => { np = np + 1; }
+                Err(e13) => { tdb_fail("FAIL closeR2"); }
+            }
+        }
+        Err(e14) => { tdb_fail("FAIL openR2"); }
+    }
+    print("I3-AUTH-OK");
+    print(np);
+    return 0;
+}

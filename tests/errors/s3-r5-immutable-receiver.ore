@@ -1,0 +1,15 @@
+struct Thing {
+    value: int,
+}
+
+impl Thing {
+    fn bump(self: &mut Thing) -> int {
+        self.value = self.value + 1;
+        return self.value;
+    }
+}
+
+fn main() -> int {
+    let t = Thing(2);
+    return t.bump();
+}

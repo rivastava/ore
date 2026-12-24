@@ -1,0 +1,210 @@
+// X3 C2-cancel: scope cancelled after 2 rounds; producer closes on its cancel path; consumer drains on its cancel path; nothing strands. Producer sends
+// 1..6 then closes; consumer receives until Closed. Every item consumed
+// exactly once; close/drain/destroy explicit; scope finishes clean.
+#include "../../../stdlib/task.ore"
+struct Prod {
+    next: int,
+    closed: int
+}
+struct Cons {
+    sum: int,
+    count: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn step_prod(t: &mut Task<Prod>, ch: &Chan) -> int {
+    if (task_should_cancel(t.id) == 1) {
+        if (t.state.closed == 0) {
+            var cr = chan_close(ch, t.id);
+            match (cr) {
+                SyncOk(v) => { t.state.closed = 1; }
+                SyncErr(e) => {}
+            }
+        }
+        var r = task_note_done(t.id, 2);
+        match (r) {
+            SyncOk(v) => { return 3; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    if (t.state.next > 6) {
+        if (t.state.closed == 0) {
+            var cr = chan_close(ch, t.id);
+            match (cr) {
+                SyncOk(v) => { t.state.closed = 1; }
+                SyncErr(e) => { return 4; }
+            }
+        }
+        var r = task_note_done(t.id, 0);
+        match (r) {
+            SyncOk(v) => { return 1; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    var sr = chan_send(ch, t.id, t.state.next);
+    match (sr) {
+        SyncOk(v) => {
+            t.state.next = t.state.next + 1;
+            var yr = task_note_yield(t.id, 0, 0);
+            match (yr) {
+                SyncOk(w) => { return 0; }
+                SyncErr(q) => { return 4; }
+            }
+        }
+        SyncErr(e) => {
+            match (e) {
+                ChanFull => {
+                    var r = task_note_yield(t.id, 2, ch.id);
+                    match (r) {
+                        SyncOk(v) => { return 0; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                _ => {
+                    var r = task_note_done(t.id, 1);
+                    match (r) {
+                        SyncOk(v) => { return 2; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+            }
+        }
+    }
+}
+fn step_cons(t: &mut Task<Cons>, ch: &Chan) -> int {
+    if (task_should_cancel(t.id) == 1) {
+        var draining = 1;
+        while (draining == 1) {
+            var dr = chan_recv(ch, t.id);
+            match (dr) {
+                SyncOk(v) => {
+                    t.state.sum = t.state.sum + v;
+                    t.state.count = t.state.count + 1;
+                }
+                SyncErr(e) => { draining = 0; }
+            }
+        }
+        var r = task_note_done(t.id, 2);
+        match (r) {
+            SyncOk(v) => { return 3; }
+            SyncErr(e) => { return 4; }
+        }
+    }
+    var rr = chan_recv(ch, t.id);
+    match (rr) {
+        SyncOk(v) => {
+            t.state.sum = t.state.sum + v;
+            t.state.count = t.state.count + 1;
+            var yr = task_note_yield(t.id, 0, 0);
+            match (yr) {
+                SyncOk(w) => { return 0; }
+                SyncErr(q) => { return 4; }
+            }
+        }
+        SyncErr(e) => {
+            match (e) {
+                ChanEmpty => {
+                    var r = task_note_yield(t.id, 3, ch.id);
+                    match (r) {
+                        SyncOk(v) => { return 0; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                ChanClosed => {
+                    var r = task_note_done(t.id, 0);
+                    match (r) {
+                        SyncOk(v) => { return 1; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+                _ => {
+                    var r = task_note_done(t.id, 1);
+                    match (r) {
+                        SyncOk(v) => { return 2; }
+                        SyncErr(q) => { return 4; }
+                    }
+                }
+            }
+        }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rc = chan_new(sid, 2);
+            match (rc) {
+                SyncOk(ch) => {
+                    var rp = task_spawn<Prod>(sid, Prod(1, 0));
+                    match (rp) {
+                        SyncOk(tp) => {
+                            var v0 = 0;
+                            var rq = task_spawn<Cons>(sid, Cons(0, 0));
+                            match (rq) {
+                                SyncOk(tq) => {
+                                    var idp = tp.id;
+                                    var idq = tq.id;
+                                    var i = 0;
+                                    var polls = 0;
+                                    while (i < 40) {
+                                        if (scope_pump_done(sid) == 1) { break; }
+                                        if (polls == 4) {
+                                            var kc = scope_cancel(sid);
+                                            match (kc) {
+                                                SyncOk(v) => {}
+                                                SyncErr(e) => { print(910); return 1; }
+                                            }
+                                        }
+                                        var vp = sched_poll(sid, idp);
+                                        match (vp) {
+                                            SyncOk(w) => {
+                                                if (w == 1) { step_prod(&mut tp, &ch); }
+                                            }
+                                            SyncErr(e) => { print(900); print(task_err_code(e)); return 1; }
+                                        }
+                                        var vq = sched_poll(sid, idq);
+                                        match (vq) {
+                                            SyncOk(w) => {
+                                                if (w == 1) { step_cons(&mut tq, &ch); }
+                                            }
+                                            SyncErr(e) => { print(901); return 1; }
+                                        }
+                                        polls = polls + 1;
+                                        i = i + 1;
+                                    }
+                                    print(scope_pump_done(sid));
+                                    var jp = task_join<Prod>(&tp);
+                                    match (jp) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(902); return 1; }
+                                    }
+                                    var jq = task_join<Cons>(&tq);
+                                    match (jq) {
+                                        SyncOk(v) => {
+                                            print(v);
+                                            print(tq.state.sum);
+                                            print(tq.state.count);
+                                        }
+                                        SyncErr(e) => { print(903); return 1; }
+                                    }
+                                    print(showi(chan_destroy(&ch)));
+                                    print(showi(scope_finish(&s)));
+                                }
+                                SyncErr(e) => { print(904); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(905); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(906); return 1; }
+            }
+        }
+        SyncErr(e) => { print(907); return 1; }
+    }
+    return 0;
+}

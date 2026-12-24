@@ -1,0 +1,20 @@
+fn main() -> int {
+  print(sizeof("u8"));
+  print(alignof("u8"));
+  print(strideof("u8"));
+  print(sizeof("u32"));
+  print(alignof("u32"));
+  print(strideof("u32"));
+  print(sizeof("u64"));
+  print(sizeof("i8"));
+  print(sizeof("i16"));
+  print(sizeof("i32"));
+  print(sizeof("char"));
+  print(sizeof("f32"));
+  print(sizeof("f64"));
+  print(alignof("i16"));
+  print(alignof("i32"));
+  print(strideof("i16"));
+  print(strideof("i32"));
+  return 0;
+}

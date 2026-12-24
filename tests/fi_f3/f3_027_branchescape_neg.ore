@@ -1,0 +1,14 @@
+// FI-REQ-027 negative: returning a reference to an arm-local from inside
+// an if-arm must FAIL even when the join path is clean. The borrow lane
+// checks each arm as if followed by the join tail, so the escaping return
+// is caught by the existing no-escape rule.
+fn f(c: int, y: &int) -> &int {
+    if (c == 1) { var x = 0; return &x; }
+    return y;
+}
+fn main() -> int {
+    var v = 7;
+    let r = &v;
+    print(*f(0, r));
+    return 0;
+}

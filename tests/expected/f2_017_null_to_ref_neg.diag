@@ -1,0 +1,1 @@
+VERIFY-FAIL fn=main block=0 at tests/fi_f2/f2_017_null_to_ref_neg.ore:3:1: call arg type mismatch: foo arg 0

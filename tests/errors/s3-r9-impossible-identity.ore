@@ -1,0 +1,3 @@
+fn main() -> int {
+    return __ore_ref_m999999_d0__ghost();
+}

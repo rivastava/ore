@@ -1,0 +1,58 @@
+// X2 P11: defer-based explicit cleanup. The Guard moves into a callee
+// parameter and the defer statement moves it into the cleanup frame, so one
+// release covers every return path (early and normal). Note the language
+// boundary this respects: match-arm-bound move-only values cannot enter a
+// deferred frame directly (lower rejects them); the function-parameter
+// binding is the supported shape. No Drop exists by design (a Drop taking
+// &mut with an ignored result would make release failures decorative).
+#include "../../../../stdlib/sync.ore"
+fn work2(l: &Lock, g: Guard, me: RuntimeTaskId, fail: int) -> int {
+    defer {
+        match (lock_release(l, g, me)) {
+            SyncOk(v) => { print(80); }
+            SyncErr(e) => { print(81); }
+        }
+    }
+    if (fail == 1) { return 7; }
+    return 9;
+}
+fn main() -> int {
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            var s = lock_slot(&l);
+            var r1 = lock_try_acquire(&l, t1);
+            match (r1) {
+                SyncOk(g) => {
+                    print(work2(&l, g, t1, 1));
+                    print(sync_lock_state(s));
+                }
+                SyncErr(e) => { return 1; }
+            }
+            var r2 = lock_try_acquire(&l, t1);
+            match (r2) {
+                SyncOk(g) => {
+                    print(work2(&l, g, t1, 0));
+                    print(sync_lock_state(s));
+                }
+                SyncErr(e) => { return 1; }
+            }
+            match (lock_destroy(l)) {
+                SyncOk(v) => {}
+                SyncErr(e) => { return 1; }
+            }
+        }
+        SyncErr(e) => { return 1; }
+    }
+    return 0;
+}

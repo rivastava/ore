@@ -1,0 +1,13 @@
+struct Box<U> {
+    value: U,
+}
+
+fn identity<U>(value: U) -> U {
+    return value;
+}
+
+fn main() -> int {
+    var box = Box<int>(identity<int>(7));
+    print(box.value);
+    return 0;
+}

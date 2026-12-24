@@ -1,0 +1,50 @@
+// SLP fire case: two-scalar-pair kernel (c[i] = a[i] + b[i],
+// words 0-1) must vectorize to VLoad/VBin/VStore and agree lane-exactly.
+// Expected: T3-SLP-MATCH + RC=0; gate also asserts the asm contains the
+// vector sequence (ld1/st1/add) proving the production path fired.
+fn main() -> int {
+    var bad = 0;
+    var a = new Arr(4);
+    var b = new Arr(4);
+    var c = new Arr(4);
+    a[0] = 10;
+    a[1] = 20;
+    b[0] = 1;
+    b[1] = 2;
+    c[0] = a[0] + b[0];
+    c[1] = a[1] + b[1];
+    if (c[0] != 11) {
+        print("MISMATCH c0 ");
+        print(c[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (c[1] != 22) {
+        print("MISMATCH c1 ");
+        print(c[1]);
+        print("\n");
+        bad = 1;
+    }
+    // broadcast shape (shared scalar operand, splat): d[i] = a[i] - 1.
+    var d = new Arr(4);
+    d[0] = a[0] - 1;
+    d[1] = a[1] - 1;
+    if (d[0] != 9) {
+        print("MISMATCH d0 ");
+        print(d[0]);
+        print("\n");
+        bad = 1;
+    }
+    if (d[1] != 19) {
+        print("MISMATCH d1 ");
+        print(d[1]);
+        print("\n");
+        bad = 1;
+    }
+    if (bad == 0) {
+        print("T3-SLP-MATCH\n");
+    } else {
+        print("T3-SLP-MISMATCH\n");
+    }
+    return bad;
+}

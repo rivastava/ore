@@ -1,0 +1,21 @@
+// T3 X1 harness self-test: proves the loader, identity MMU, UART and PSCI
+// CPU_ON path before any litmus runs. CPU0 prints "B0", starts CPU1, CPU1
+// prints "B1", then CPU0 prints "BD".
+#include "x1_litmus_common.ore"
+
+static FROM1: Atomic<int>;
+
+fn main() -> int {
+    let keep_secondary = x1_secondary;
+    putc(66); putc(48); putc(10);
+    let r0 = start_cpu1();
+    if (r0 != 0) { putc(69); putc(10); return 1; }
+    while (atomic_load(FROM1, Acquire) != 1) { }
+    putc(66); putc(68); putc(10);
+    return 0;
+}
+
+fn x1_secondary() {
+    putc(66); putc(49); putc(10);
+    atomic_store(FROM1, 1, Release);
+}

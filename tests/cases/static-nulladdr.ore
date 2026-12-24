@@ -1,0 +1,29 @@
+// static-nulladdr.ore — M11.1.5 regression: a real static slot's address must
+// never equal null.
+//
+// In the IR interpreter, pointers are heap indexes and heap index 0 is null.
+// Prior to the fix the FIRST static slot was pre-allocated at index 0, so
+// `&first == null` could be true in the interpreter while false natively.
+// Heap index 0 is now reserved as null, so every real static receives a
+// nonzero interpreter address — matching the native backend where a static
+// slot has a real nonzero address.
+//
+// Proves across every execution path (reg backend, stack backend, AST
+// oracle, IR interpreter): &first addresses an int static holding 5, and
+// &first != null; also that the second static stays distinct (&tail != &first)
+// so the slots are not (incorrectly) aliased at one address.
+#include "../../stdlib/array.ore"
+static first : int = 5;
+static tail : int = 7;
+
+fn main() -> int {
+    var pf = &first;
+    if (pf == null) { print(0); } else { print(1); }
+    var pt = &tail;
+    if (pt == null) { print(0); } else { print(1); }
+    if (pt == pf) { print(0); } else { print(1); }
+    checked_write(pf, 1, 0, 9);
+    print(first);
+    print(tail);
+    return 0;
+}

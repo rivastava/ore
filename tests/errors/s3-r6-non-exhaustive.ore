@@ -1,0 +1,12 @@
+enum Shape {
+    Circle,
+    Square,
+}
+
+fn main() -> int {
+    var shape = Circle;
+    match (shape) {
+        Circle => { print(1); }
+    }
+    return 0;
+}

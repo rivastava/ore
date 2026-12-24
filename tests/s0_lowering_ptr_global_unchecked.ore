@@ -1,0 +1,11 @@
+// retained negative (Option A): the historical unchecked aliasing
+// form. Must LOWER-FAIL with FI-REQ-022-B (untracked base `p`). The
+// checked migration lives in s0_lowering_ptr_global.ore (Slice lane).
+fn main() -> int {
+    var a = new Arr(3);
+    a[0] = 10;
+    var p = a;
+    p[0] = 99;
+    print(a[0]);
+    return 0;
+}

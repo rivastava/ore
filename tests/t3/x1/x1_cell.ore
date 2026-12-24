@@ -1,0 +1,13 @@
+// T3 X1 consumer: the smallest future-facing primitive required by X2 — an
+// atomic ownership/state cell that can later underpin Lock acquisition.
+// Exercises load, CAS and Acquire/Release on the same production atomic path.
+// No Lock/Guard semantics, no owner identity, no X2 surface.
+
+static X1_CELL: Atomic<int>;
+
+fn x1_cell_claim() -> int {
+    if (atomic_compare_exchange(X1_CELL, 0, 1, AcqRel, Acquire)) { return 1; }
+    return 0;
+}
+fn x1_cell_release() { atomic_store(X1_CELL, 0, Release); }
+fn x1_cell_held() -> int { return atomic_load(X1_CELL, Acquire); }

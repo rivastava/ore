@@ -1,0 +1,13 @@
+--- float param + loop (want 2) ---
+2
+2
+0.5
+--- big(), 10 float copies (want 20) ---
+20
+20
+--- int params only (want 9) ---
+9
+9
+--- float made inside, never passed (want 2) ---
+2
+2

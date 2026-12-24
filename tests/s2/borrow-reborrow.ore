@@ -1,0 +1,9 @@
+// reborrow: &mut *r creates child borrow nested inside parent, parent frozen until child ends
+fn main() -> int {
+    var x = 0;
+    let r = &mut x;
+    let r2 = &mut *r;
+    let a = *r2;
+    let b = *r;
+    return 0;
+}

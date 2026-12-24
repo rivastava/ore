@@ -1,0 +1,7 @@
+// i1n_forge_cast — an integer cannot become a Handle in safe ORE.
+#include "stdlib/vfs.ore"
+fn main() -> int {
+    var h: Handle = 5 as Handle;
+    var c = vfs_close(h);
+    return 0;
+}

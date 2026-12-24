@@ -1,0 +1,14 @@
+struct Regs { a: u32, b: u32 }
+fn main() -> int {
+  var r = Regs(258 as u32, 70000 as u32);
+  print(r.a as int);
+  print(r.b as int);
+  r.a = 42 as u32;
+  print(r.a as int);
+  // u32 field at offset 0 should use ldr w0, not ldr x0 (ABI width)
+  // This is verified by inspecting --asm output for ldr w
+  var x: int = 258;
+  var w: u32 = x as u32;
+  print(w as int);
+  return 0;
+}

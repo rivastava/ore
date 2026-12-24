@@ -1,0 +1,23 @@
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+struct Own { c: Cap }
+fn mk() -> Own {
+    return Own(cap_create(1, 2, 3));
+}
+fn takes(o: Own) -> int {
+    return 1;
+}
+// R4d: both open arms move; each path discharges via takes;
+// join end blocks must stay empty (no double).
+fn scen(c: int) -> int {
+    var o = mk();
+    if (c == 1) { takes(o); } else { takes(o); }
+    return 7;
+}
+fn main() -> int {
+    print(scen(1));
+    print(scen(2));
+    print(heap_nalloc());
+    print(heap_nfree());
+    return 0;
+}

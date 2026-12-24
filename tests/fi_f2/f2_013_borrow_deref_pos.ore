@@ -1,0 +1,8 @@
+// FI-REQ-013 positive: borrow deref in safe code is allowed and runs.
+fn main() -> int {
+    var x = 42;
+    let r = &x;
+    let v = *r;
+    print(v);
+    return 0;
+}

@@ -1,0 +1,9 @@
+static A: Atomic<u8>;
+static B: Atomic<u16>;
+fn main() -> int {
+    atomic_store(A, 1 as u8, Release);
+    atomic_store(B, 2 as u16, Release);
+    let a: int = (atomic_load(A, Acquire)) as int;
+    let b: int = (atomic_load(B, Acquire)) as int;
+    return a + b;
+}

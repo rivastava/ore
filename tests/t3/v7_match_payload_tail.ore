@@ -1,0 +1,10 @@
+// Valid: payload bind + move + return as the match/function tail.
+#include "_common.inc"
+enum ETok { EA(t: Tok<Atomic<int>>), EN }
+fn main() -> int {
+    var e = EA(Tok<Atomic<int>>(atomic_new(1), 5));
+    match (e) {
+        EA(t) => { var k = eat(t); return k; }
+        EN => { return 1; }
+    }
+}

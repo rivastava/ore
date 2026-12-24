@@ -1,0 +1,4 @@
+// negative: V128 elements are the contract set only.
+// Expected: RC=1 with the V128 element diagnostic.
+fn f(v: V128<int>) -> V128<int> { return v; }
+fn main() -> int { return 0; }

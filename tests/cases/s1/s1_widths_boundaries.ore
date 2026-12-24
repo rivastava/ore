@@ -1,0 +1,105 @@
+fn main() -> int {
+  // i8 boundaries: min -128, min+1 -127, -1, 0, 1, max-1 126, max 127
+  var i8_min: i8 = -128 as i8;
+  var i8_min1: i8 = -127 as i8;
+  var i8_m1: i8 = -1 as i8;
+  var i8_0: i8 = 0 as i8;
+  var i8_1: i8 = 1 as i8;
+  var i8_max1: i8 = 126 as i8;
+  var i8_max: i8 = 127 as i8;
+  print(i8_min as int);
+  print(i8_min1 as int);
+  print(i8_m1 as int);
+  print(i8_0 as int);
+  print(i8_1 as int);
+  print(i8_max1 as int);
+  print(i8_max as int);
+  // u8 boundaries: 0,1,254,255 plus mid
+  var u8_min: u8 = 0 as u8;
+  var u8_1: u8 = 1 as u8;
+  var u8_max1: u8 = 254 as u8;
+  var u8_max: u8 = 255 as u8;
+  var u8_mid: u8 = 128 as u8;
+  print(u8_min as int);
+  print(u8_1 as int);
+  print(u8_mid as int);
+  print(u8_max1 as int);
+  print(u8_max as int);
+  // i16 boundaries: -32768, -32767, -1,0,1,32766,32767
+  var i16_min: i16 = -32768 as i16;
+  var i16_min1: i16 = -32767 as i16;
+  var i16_m1: i16 = -1 as i16;
+  var i16_0: i16 = 0 as i16;
+  var i16_1: i16 = 1 as i16;
+  var i16_max1: i16 = 32766 as i16;
+  var i16_max: i16 = 32767 as i16;
+  print(i16_min as int);
+  print(i16_min1 as int);
+  print(i16_m1 as int);
+  print(i16_0 as int);
+  print(i16_1 as int);
+  print(i16_max1 as int);
+  print(i16_max as int);
+  // u16 boundaries: 0,1,65534,65535
+  var u16_min: u16 = 0 as u16;
+  var u16_1: u16 = 1 as u16;
+  var u16_max1: u16 = 65534 as u16;
+  var u16_max: u16 = 65535 as u16;
+  var u16_mid: u16 = 32768 as u16;
+  print(u16_min as int);
+  print(u16_1 as int);
+  print(u16_mid as int);
+  print(u16_max1 as int);
+  print(u16_max as int);
+  // i32 boundaries: -2147483648, -2147483647, -1,0,1,2147483646,2147483647
+  var i32_min: i32 = -2147483648 as i32;
+  var i32_min1: i32 = -2147483647 as i32;
+  var i32_m1: i32 = -1 as i32;
+  var i32_0: i32 = 0 as i32;
+  var i32_1: i32 = 1 as i32;
+  var i32_max1: i32 = 2147483646 as i32;
+  var i32_max: i32 = 2147483647 as i32;
+  print(i32_min as int);
+  print(i32_min1 as int);
+  print(i32_m1 as int);
+  print(i32_0 as int);
+  print(i32_1 as int);
+  print(i32_max1 as int);
+  print(i32_max as int);
+  // u32 boundaries: 0,1,4294967294,4294967295
+  var u32_min: u32 = 0 as u32;
+  var u32_1: u32 = 1 as u32;
+  var u32_max1: u32 = 4294967294 as u32;
+  var u32_max: u32 = 4294967295 as u32;
+  var u32_mid: u32 = 2147483648 as u32;
+  print(u32_min as int);
+  print(u32_1 as int);
+  print(u32_mid as int);
+  print(u32_max1 as int);
+  print(u32_max as int);
+  // i64 boundaries: use int alias (same as i64)
+  var i64_min: i64 = (-9223372036854775807 - 1) as i64;
+  var i64_min1: i64 = -9223372036854775807 as i64;
+  var i64_m1: i64 = -1 as i64;
+  var i64_0: i64 = 0 as i64;
+  var i64_1: i64 = 1 as i64;
+  var i64_max1: i64 = 9223372036854775806 as i64;
+  var i64_max: i64 = 9223372036854775807 as i64;
+  print(i64_min);
+  print(i64_min1);
+  print(i64_m1);
+  print(i64_0);
+  print(i64_1);
+  print(i64_max1);
+  print(i64_max);
+  // u64 boundaries via hex (decimal 18446744073709551615 out of range, use hex)
+  var u64_min: u64 = 0 as u64;
+  var u64_1: u64 = 1 as u64;
+  var u64_max1: u64 = 0xFFFFFFFFFFFFFFFE as u64;
+  var u64_max: u64 = 0xFFFFFFFFFFFFFFFF as u64;
+  print(u64_min as int);
+  print(u64_1 as int);
+  print(u64_max1 as int);
+  print(u64_max as int);
+  return 0;
+}

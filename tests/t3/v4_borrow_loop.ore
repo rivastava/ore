@@ -1,0 +1,11 @@
+// Valid: loop borrows a field; post-loop move stays legal.
+#include "_common.inc"
+fn main() -> int {
+    var t = mk();
+    var n = 0;
+    while (n < 2) { var q = t.n; n = n + q; }
+    var u = eat(t);
+    if (u != 5) { print("FAIL v4"); return 1; }
+    print("T3-ENTRY-V4-OK");
+    return 0;
+}

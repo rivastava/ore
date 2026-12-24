@@ -1,0 +1,10 @@
+// r3n_vec_moved.ore — moved-from Vec use rejects.
+#include "../../stdlib/vec.ore"
+fn main() -> int {
+    var v = vec_new_int();
+    vec_push_int(&mut v, 1);
+    var w = v;
+    print(w.len);
+    print(v.len);
+    return 0;
+}

@@ -1,0 +1,17 @@
+fn cse(x: int, y: int) -> int {
+    var a = (x + y) * (x + y);
+    var b = (x * y) + (x * y);
+    var z = x + y;
+    x = 100;
+    var z2 = x + y;
+    print(a);
+    print(b);
+    print(z);
+    print(z2);
+    return 0;
+}
+fn main() -> int {
+    cse(12, 1);
+    cse(1, 12);
+    return 0;
+}

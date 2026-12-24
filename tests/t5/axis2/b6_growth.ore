@@ -1,0 +1,24 @@
+// b6_growth: output growth is observable and bounded-loud. 1000-byte
+// payload: decode prints final ByteBuf cap (doubling 4..1024, pinned)
+// then the same frame under a 100-byte bound fails -20 with nothing
+// silently truncated.
+#include "../../../stdlib/vec.ore"
+#include "codec.ore"
+fn main() -> int {
+    var src = bytebuf_new();
+    var i = 0;
+    while (i < 1000) {
+        bytebuf_push(&mut src, (i * 31 + 11) & 255);
+        i = i + 1;
+    }
+    var enc = bytebuf_new();
+    print(gz_encode(bytebuf_as_slice(&src), 1000, &mut enc));
+    var dec = bytebuf_new();
+    print(gz_decode_all(bytebuf_as_slice(&enc), bytebuf_len(&enc), 100000, &mut dec));
+    print(bytebuf_len(&dec));
+    print(bytebuf_cap(&dec));
+    var dec2 = bytebuf_new();
+    print(gz_decode_all(bytebuf_as_slice(&enc), bytebuf_len(&enc), 100, &mut dec2));
+    print(bytebuf_len(&dec2));
+    return 0;
+}

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "array.ore"
+#include "textio.ore"
+#include "link_policy.ore"
+extern fn ore_argc() -> int;
+extern fn ore_arg(i: int) -> str;
+
+fn main() -> int {
+    if (ore_argc() < 2) { return 1; }
+    if (strcmp(ore_arg(1), "--link-policy") != 0) { return 1; }
+    return link_policy(ore_argc());
+}

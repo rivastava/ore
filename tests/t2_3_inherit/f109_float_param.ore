@@ -1,0 +1,63 @@
+// F109_float_param_noinline.ore — a float parameter is silently corrupted
+// when the function is actually EMITTED (not inlined).
+//
+// Trigger: the function must be emitted with a real prologue. A body
+// containing a loop forces that; a one-line body gets inlined into main and
+// therefore appears to work, which is why F108_float_param.ore looked
+// correct.
+//
+// Evidence read from the generated assembly of _big below:
+//   caller:  ldr d0, [sp, #96]     ; float arg -> d0 (AAPCS64, correct)
+//            ldr x1, [sp, #104]
+//            bl _big
+//   callee:  str x0, [sp, #8]      ; spills x0  <-- BUG: the arg is in d0
+//            str x1, [sp, #16]
+// The float argument is never read from d0; the callee uses the undefined
+// contents of x0. Repeating an identical call yields DIFFERENT garbage.
+
+// loop forces emission
+fn keep(x: f64, n: int) -> f64 {
+    var i = 0;
+    while (i < n) { i = i + 1; }
+    return x;
+}
+// no loop, but too large to inline
+fn big(x: f64) -> f64 {
+    var a = x; var b = x; var c = x; var d = x; var e = x;
+    var f = x; var g = x; var h = x; var i = x; var j = x;
+    a = b; c = d; e = f; g = h; i = j;
+    return a + b + c + d + e + f + g + h + i + j;
+}
+// control: int params only
+fn keepint(n: int, x: int) -> int {
+    var i = 0;
+    while (i < n) { i = i + 1; }
+    return x;
+}
+// control: float created inside, never passed in
+fn keepmake(n: int) -> f64 {
+    var i = 0;
+    var s = 2.0;
+    while (i < n) { s = s * 1.0; i = i + 1; }
+    return s;
+}
+
+fn main() -> int {
+    print("--- float param + loop (want 2) ---");
+    print(keep(2.0, 3));
+    print(keep(2.0, 3));
+    print(keep(0.5, 3));
+
+    print("--- big(), 10 float copies (want 20) ---");
+    print(big(2.0));
+    print(big(2.0));
+
+    print("--- int params only (want 9) ---");
+    print(keepint(3, 9));
+    print(keepint(3, 9));
+
+    print("--- float made inside, never passed (want 2) ---");
+    print(keepmake(3));
+    print(keepmake(3));
+    return 0;
+}

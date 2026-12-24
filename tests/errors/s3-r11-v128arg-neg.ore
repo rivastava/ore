@@ -1,0 +1,8 @@
+// V128 across extern calls is rejected (T3 vector ABI freeze).
+// Expected: RC=1 with the V128-argument diagnostic.
+extern "C" fn ore_varg(v: V128<u32>) -> int;
+
+fn main() -> int {
+    print(ore_varg(v128_splat_u32(1)));
+    return 0;
+}

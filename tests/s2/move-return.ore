@@ -1,0 +1,6 @@
+struct Handle { id: int }
+fn make_handle() -> Handle { return Handle(0); }
+fn main() -> int {
+    var h = make_handle();
+    return 0;
+}

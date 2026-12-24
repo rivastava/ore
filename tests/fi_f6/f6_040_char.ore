@@ -1,0 +1,25 @@
+// char literals, storage, conversion, comparison.
+// print(char) shows the code, like other narrow ints.
+fn cval(c: char) -> int {
+    return int(c);
+}
+fn main() -> int {
+    var c = 'A';
+    print(c);
+    var z = 'z';
+    print(z);
+    print(c == 'A');
+    print(c < z);
+    print(int(c) == 65);
+    var c2 = char(66);
+    print(c2);
+    print(int(c2));
+    var nl = '\n';
+    print(nl);
+    var q = '\'';
+    print(q);
+    var bs = '\\';
+    print(bs);
+    print(cval('0'));
+    return 0;
+}

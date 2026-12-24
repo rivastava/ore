@@ -1,0 +1,43 @@
+#include "../stdlib/array.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/ir.ore"
+fn check_invalid(lv: int, ns: int) -> int {
+    var b0 = IBlock(0, null, null);
+    b0.insts = INode(IRet(-1), null);
+    var vty = fresh_int_slice(1);
+    var velem = fresh_int_slice(1);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(1);
+    vty[0]=0; velem[0]=0; locs[0]=lv; slty[0]=0;
+    var f = IFn("mal", 200, 0, 0, 1, 0, locs, ns, vty, velem, slty, b0, 1, null, 0);
+    var p = IProg(f, null, null, null, "");
+    var e = verify_prog(p, null);
+    if (e > 0) { return 1; }
+    return 0;
+}
+fn main() -> int {
+    var fails = 0;
+    if (check_invalid(-34, 0) == 0) { print("FAIL -34 not rejected\n"); fails = fails + 1; } else { print("VERIFY-FAIL -34 correctly rejected\n"); }
+    if (check_invalid(-101, 0) == 0) { print("FAIL -101 not rejected\n"); fails = fails + 1; } else { print("VERIFY-FAIL -101 correctly rejected\n"); }
+    if (check_invalid(2, 2) == 0) { print("FAIL nspills not rejected\n"); fails = fails + 1; } else { print("VERIFY-FAIL nspills OOB correctly rejected\n"); }
+    if (check_invalid(3, 2) == 0) { print("FAIL nspills+1 not rejected\n"); fails = fails + 1; } else { print("VERIFY-FAIL nspills+1 correctly rejected\n"); }
+    var bad = loc_slot(0, 1);
+    if (check_invalid(bad, 1) == 0) { print("FAIL wrong space not rejected\n"); fails = fails + 1; } else { print("VERIFY-FAIL wrong space correctly rejected\n"); }
+    // positives must PASS: -100, 0 with nspills 1, -1, -33, -17
+    if (check_invalid(loc_dead(), 0) == 1) { print("FAIL loc_dead valid rejected\n"); fails = fails + 1; } else { print("VERIFY-PASS loc_dead accepted\n"); }
+    if (check_invalid(loc_spill(0), 1) == 1) { print("FAIL spill0 valid rejected\n"); fails = fails + 1; } else { print("VERIFY-PASS spill0 accepted\n"); }
+    if (check_invalid(loc_gpreg(0), 0) == 1) { print("FAIL gpreg0 rejected\n"); fails = fails + 1; } else { print("VERIFY-PASS gpreg accepted\n"); }
+    if (check_invalid(loc_fpreg(17), 0) == 1) { print("FAIL fpreg17 rejected\n"); fails = fails + 1; } else { print("VERIFY-PASS fpreg accepted\n"); }
+    // loc_kind/index/valid helpers sanity
+    if (loc_kind(loc_dead()) != 0) { print("FAIL loc_kind dead\n"); fails = fails + 1; }
+    if (loc_kind(loc_spill(0)) != 1) { print("FAIL loc_kind spill\n"); fails = fails + 1; }
+    if (loc_kind(loc_gpreg(0)) != 2) { print("FAIL loc_kind gpreg\n"); fails = fails + 1; }
+    if (loc_kind(loc_fpreg(17)) != 3) { print("FAIL loc_kind fpreg\n"); fails = fails + 1; }
+    if (loc_index(loc_gpreg(5)) != 5) { print("FAIL loc_index\n"); fails = fails + 1; }
+    if (loc_valid(loc_gpreg(0), 0) == 0) { print("FAIL loc_valid gpreg\n"); fails = fails + 1; }
+    if (loc_valid(-34, 0) == 1) { print("FAIL loc_valid -34 should be invalid\n"); fails = fails + 1; }
+    if (fails == 0) { print("ALL-LOC-TESTS-PASS\n"); return 0; }
+    print("LOC-TESTS-FAIL\n");
+    return 1;
+}

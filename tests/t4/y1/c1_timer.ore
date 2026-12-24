@@ -1,0 +1,119 @@
+// Y1 CONSUMER: genuine timer-driven async computation (REAL lane).
+// A registers a 10ms real deadline and genuinely suspends: it runs exactly
+// two steps (register + resume) with zero interim execution while B burns
+// a long countdown across kind-0 yields. Wake is a real monotonic fact:
+// resume ticks minus register ticks >= the scaled tick budget. The driver
+// loop is silent and bounded (cap fails loudly, never hangs); output is
+// comparisons/codes only (raw ticks never printed).
+#include "../../../stdlib/async.ore"
+struct A {
+    steps: int
+}
+struct B {
+    left: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var ra = task_spawn<A>(sid, A(0));
+            var rb = task_spawn<B>(sid, B(3000000));
+            match (ra) {
+                SyncOk(ta) => {
+                    match (rb) {
+                        SyncOk(tb) => {
+                            var ida = ta.id;
+                            var idb = tb.id;
+                            var sta = ta.state;
+                            var stb = tb.state;
+                            var budget = 10000000;
+                            var num = clock_base_num();
+                            var den = clock_base_den();
+                            var tb2 = (budget / num) * den + ((budget % num) * den) / num;
+                            print(showi(sched_poll(sid, ida)));
+                            sta.steps = sta.steps + 1;
+                            var raw0 = clock_raw_ticks();
+                            print(showi(async_sleep_register(ida, budget, 0)));
+                            print(async_was_genuine(ida));
+                            var a_done = 0;
+                            var b_done = 0;
+                            var b_done_first = 0;
+                            var capped = 0;
+                            var i = 0;
+                            while (i < 200000000) {
+                                if (a_done == 0) {
+                                    var pa = sched_poll(sid, ida);
+                                    match (pa) {
+                                        SyncOk(v) => {
+                                            if (v == 1) {
+                                                sta.steps = sta.steps + 1;
+                                                var raw1 = clock_raw_ticks();
+                                                if (raw1 - raw0 >= tb2) { print(1); } else { print(0); }
+                                                print(showi(task_note_done(ida, 0)));
+                                                a_done = 1;
+                                                if (b_done == 1) { b_done_first = 0; } else { b_done_first = 1; }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                }
+                                if (b_done == 0) {
+                                    var pb = sched_poll(sid, idb);
+                                    match (pb) {
+                                        SyncOk(v) => {
+                                            if (v == 1) {
+                                                if (stb.left > 0) {
+                                                    stb.left = stb.left - 1;
+                                                    var ry = task_note_yield(idb, 0, 0);
+                                                    match (ry) {
+                                                        SyncOk(w) => {}
+                                                        SyncErr(e) => { print(901); return 1; }
+                                                    }
+                                                } else {
+                                                    print(showi(task_note_done(idb, 0)));
+                                                    b_done = 1;
+                                                }
+                                            }
+                                        }
+                                        SyncErr(e) => { print(902); return 1; }
+                                    }
+                                }
+                                if (a_done == 1 && b_done == 1) { i = 200000000; } else { i = i + 1; }
+                                if (i == 200000000) {
+                                    if (a_done == 0 || b_done == 0) { capped = 1; }
+                                }
+                            }
+                            print(capped);
+                            print(a_done);
+                            print(b_done);
+                            print(b_done_first);
+                            print(sta.steps);
+                            print(stb.left);
+                            var ja = task_join<A>(&ta);
+                            match (ja) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(903); return 1; }
+                            }
+                            var jb = task_join<B>(&tb);
+                            match (jb) {
+                                SyncOk(v) => { print(v); }
+                                SyncErr(e) => { print(904); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(905); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(906); return 1; }
+            }
+        }
+        SyncErr(e) => { print(907); return 1; }
+    }
+    return 0;
+}

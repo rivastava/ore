@@ -1,0 +1,43 @@
+// X3: exhaustion (9th task), bad outcome code, repoll-completed (N8).
+#include "../../../../stdlib/task.ore"
+struct StA {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var r1 = task_spawn<StA>(s.id, StA(1));
+            var r2 = task_spawn<StA>(s.id, StA(2));
+            var r3 = task_spawn<StA>(s.id, StA(3));
+            var r4 = task_spawn<StA>(s.id, StA(4));
+            var r5 = task_spawn<StA>(s.id, StA(5));
+            var r6 = task_spawn<StA>(s.id, StA(6));
+            var r7 = task_spawn<StA>(s.id, StA(7));
+            var r8 = task_spawn<StA>(s.id, StA(8));
+            var okc = 0;
+            match (r1) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r2) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r3) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r4) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r5) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r6) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r7) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            match (r8) { SyncOk(t) => { okc = okc + 1; } SyncErr(e) => {} }
+            print(okc);
+            var r9 = task_spawn<StA>(s.id, StA(9));
+            match (r9) {
+                SyncOk(t) => { print(900); }
+                SyncErr(e) => { print(task_err_code(e)); }
+            }
+        }
+        SyncErr(e) => { print(901); return 1; }
+    }
+    return 0;
+}

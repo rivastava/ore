@@ -1,0 +1,17 @@
+fn add_i32(a: i32, b: i32) -> i32 { return a + b; }
+fn add_u32(a: u32, b: u32) -> u32 { return a + b; }
+fn main() -> int {
+  var a: i32 = 100 as i32;
+  var b: i32 = 200 as i32;
+  print(add_i32(a, b) as int);
+  var c: u32 = 4000000000 as u32;
+  var d: u32 = 294967295 as u32;
+  print(add_u32(c, d) as int);
+  var e: i16 = 1000 as i16;
+  var f: i16 = 2000 as i16;
+  print((e + f) as int);
+  var g: u8 = 200 as u8;
+  var h: u8 = 55 as u8;
+  print((g + h) as int);
+  return 0;
+}

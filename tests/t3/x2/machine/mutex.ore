@@ -1,0 +1,175 @@
+// T3 X2 machine consumer L5 — contended Lock under real parallelism.
+//
+// One image, two vCPUs over shared memory (same E-platform as the X1
+// litmus: ore_boot_loader + litmus_boot + ORE program + ore_rt, QEMU virt
+// cortex-a72 -smp 2, single-threaded TCG per the recorded emulator
+// limitation).
+//
+// Phase A (exclusion, 64 aligned rounds): both CPUs attempt exactly one
+// try_acquire per round from a shared GO. The alignment is what makes the
+// race real: single-threaded TCG switches vCPUs during poll spins, so both
+// attempts land in the same window (the X1 L3 precedent). Exactly one
+// winner per round is required; zero or two is a forbidden outcome. The
+// winner holds across the done-barrier (releasing early would let the loser
+// win unopposed and vacuate the proof) and releases before the next round
+// via the RELEASED handshake. Census "L5a: ok/bad" must read "L5a: 64/0".
+// The per-round winner total IS the mutual-exclusion witness: at most one
+// holder, violation directly observed (never inferred from a final count).
+//
+// Phase B (progress, 2 x 200 free-run episodes): both CPUs loop
+// blocking-acquire / release. No per-episode handshake; waiter/waker timing
+// is real (spins interleave; holders always release promptly). Census
+// "L5b: <PROT>/<VIOL>" must read "L5b: 400/0": every section ran and the
+// atomic overlap witness never fired.
+//
+// Slot sharing: the Lock VALUE lives in main's frame; CPU1 rebuilds its own
+// value over the published slot (documented slot-sharing; Guards never
+// cross). Identity: CPU0 presents t1, CPU1 presents t2 (explicit
+// presenters, no shared current cell). CPU1's entry name honors the
+// litmus_boot.s contract (_x1_secondary trampoline); no new boot files.
+#include "../../../../stdlib/sync.ore"
+#include "../../x1/litmus/x1_litmus_common.ore"
+
+static LKSLOT: int = -1;
+static T2ID: int = 0;
+static RDY: Atomic<int> = 0;
+static FIN: Atomic<int> = 0;
+static C1WIN: int = 0;
+static RELEASED: Atomic<int> = 0;
+static PROT: Atomic<int> = 0;
+static INCRIT: Atomic<int> = 0;
+static VIOL: Atomic<int> = 0;
+
+fn crit() {
+    let n = atomic_fetch_add(INCRIT, 1, AcqRel);
+    if (n != 0) { atomic_store(VIOL, 1, Relaxed); }
+    atomic_fetch_add(PROT, 1, Relaxed);
+    atomic_fetch_add(INCRIT, -1, AcqRel);
+}
+
+fn win_release(l: &Lock, g: Guard, me: RuntimeTaskId, r: int) -> int {
+    match (lock_release(l, g, me)) {
+        SyncOk(v) => {
+            atomic_store(RELEASED, r, Release);
+            return 1;
+        }
+        SyncErr(e) => { return 0; }
+    }
+}
+
+fn run_episodes(l: &Lock, me: RuntimeTaskId, n: int) -> int {
+    var i = 0;
+    while (i < n) {
+        var rg = lock_acquire(l, me);
+        match (rg) {
+            SyncOk(g) => {
+                crit();
+                match (lock_release(l, g, me)) {
+                    SyncOk(v) => {}
+                    SyncErr(e) => { return 0; }
+                }
+            }
+            SyncErr(e) => { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn main() -> int {
+    // keep CPU1's entry alive: the compiler drops unreferenced functions
+    let keep_secondary = x1_secondary;
+    var ra = task_alloc();
+    var t1 = RuntimeTaskId(0);
+    match (ra) {
+        SyncOk(t) => { t1 = t; }
+        SyncErr(e) => { putc(69); putc(10); return 1; }
+    }
+    var rb = task_alloc();
+    var t2 = RuntimeTaskId(0);
+    match (rb) {
+        SyncOk(t) => { t2 = t; }
+        SyncErr(e) => { putc(69); putc(10); return 1; }
+    }
+    match (task_enter(t1)) {
+        SyncOk(v) => {}
+        SyncErr(e) => { putc(69); putc(10); return 1; }
+    }
+    var rl = lock_new();
+    match (rl) {
+        SyncOk(l) => {
+            LKSLOT = lock_slot(&l);
+            T2ID = t2.id;
+            atomic_store(RDY, 1, Release);
+            let r0 = start_cpu1();
+            if (r0 != 0) { putc(69); putc(10); return 1; }
+            var ok = 0;
+            var bad = 0;
+            var i = 0;
+            while (i < 64) {
+                hs_go(i + 1);
+                var c0 = 0;
+                var r1 = lock_try_acquire(&l, t1);
+                // The winner holds across the done-barrier: the loser
+                // attempts while the winner holds, so an unopposed late
+                // attempt can never count as a second winner.
+                match (r1) {
+                    SyncOk(g) => {
+                        c0 = 1;
+                        hs_wait_done(i + 1);
+                        match (lock_release(&l, g, t1)) {
+                            SyncOk(v) => {
+                                atomic_store(RELEASED, i + 1, Release);
+                            }
+                            SyncErr(e) => { putc(69); putc(10); return 1; }
+                        }
+                    }
+                    SyncErr(e) => {
+                        hs_wait_done(i + 1);
+                    }
+                }
+                let total = c0 + C1WIN;
+                if (total == 1) { ok = ok + 1; } else { bad = bad + 1; }
+                while (atomic_load(RELEASED, Acquire) != i + 1) { }
+                i = i + 1;
+            }
+            putc(76); putc(53); putc(97); putc(58); putc(32);
+            print_census(ok, bad);
+            if (run_episodes(&l, t1, 200) == 0) { putc(69); putc(10); return 1; }
+            while (atomic_load(FIN, Acquire) != 1) { }
+            let p = atomic_load(PROT, Acquire);
+            let v = atomic_load(VIOL, Acquire);
+            putc(76); putc(53); putc(98); putc(58); putc(32);
+            print_census(p, v);
+        }
+        SyncErr(e) => { putc(69); putc(10); return 1; }
+    }
+    return 0;
+}
+
+fn x1_secondary() {
+    while (atomic_load(RDY, Acquire) != 1) { }
+    var t2 = RuntimeTaskId(T2ID);
+    var l2 = Lock(LKSLOT, SyncSeal(atomic_new(0)));
+    var i = 0;
+    while (i < 64) {
+        hs_wait_go(i + 1);
+        var c1 = 0;
+        var r1 = lock_try_acquire(&l2, t2);
+        match (r1) {
+            SyncOk(g) => {
+                c1 = 1;
+                C1WIN = 1;
+                hs_done(i + 1);
+                if (win_release(&l2, g, t2, i + 1) == 0) { return; }
+            }
+            SyncErr(e) => {
+                C1WIN = 0;
+                hs_done(i + 1);
+            }
+        }
+        i = i + 1;
+    }
+    if (run_episodes(&l2, t2, 200) == 0) { return; }
+    atomic_store(FIN, 1, Release);
+}

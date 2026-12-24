@@ -1,0 +1,53 @@
+// Y2 select tie: both ready -> exactly one winner (A, deterministic).
+// B's item is NOT consumed by A's win: it remains for a normal receive.
+// No double completion.
+#include "../../../stdlib/async.ore"
+struct St {
+    n: int
+}
+fn showi(r: SyncResult<int, TaskError>) -> int {
+    match (r) {
+        SyncOk(v) => { return 100 + v; }
+        SyncErr(e) => { return task_err_code(e); }
+    }
+}
+fn main() -> int {
+    var rs = scope_try_new();
+    match (rs) {
+        SyncOk(s) => {
+            var sid = s.id;
+            var rca = chan_new(sid, 1);
+            match (rca) {
+                SyncOk(cha) => {
+                    var rcb = chan_new(sid, 1);
+                    match (rcb) {
+                        SyncOk(chb) => {
+                            var rr = task_spawn<St>(sid, St(1));
+                            match (rr) {
+                                SyncOk(t) => {
+                                    var idr = t.id;
+                                    print(showi(sched_poll(sid, idr)));
+                                    print(showi(async_chan_send(idr, &cha, 3)));
+                                    print(showi(async_chan_send(idr, &chb, 4)));
+                                    print(showi(async_select_try(&cha, &chb, idr)));
+                                    print(showi(async_chan_recv(idr, &chb)));
+                                    print(showi(task_note_done(idr, 0)));
+                                    var rj = task_join<St>(&t);
+                                    match (rj) {
+                                        SyncOk(v) => { print(v); }
+                                        SyncErr(e) => { print(900); return 1; }
+                                    }
+                                }
+                                SyncErr(e) => { print(901); return 1; }
+                            }
+                        }
+                        SyncErr(e) => { print(902); return 1; }
+                    }
+                }
+                SyncErr(e) => { print(903); return 1; }
+            }
+        }
+        SyncErr(e) => { print(904); return 1; }
+    }
+    return 0;
+}

@@ -1,0 +1,8 @@
+fn broken() -> int {
+    var q = nosuchvar + 1;
+    return q;
+}
+fn main() -> int {
+    print(broken());
+    return 0;
+}

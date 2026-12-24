@@ -6,11 +6,16 @@
 // still work. Prints ISOL-OK only if every check passed (no A/B letters).
 _ore_task:
     // 0: open the real file (positive control: file I/O still works)
+    // handle is monotonic (1..), not 0; check -1
+    // T0 R6: canonical open_auth (SVC 16) with auto backing (x1 = 0);
+    // legacy SVC 5 is retired and would fail closed here.
     adr  x0, realpath
-    mov  x8, #5
+    mov  x1, xzr
+    mov  x8, #16
     svc  #0
-    cbz  x0, open_ok
-    b    fail
+    cmp  x0, #-1
+    b.eq fail
+    mov  x20, x0
 open_ok:
     // 1: bad syscall number -> -1
     mov  x8, #99
@@ -32,50 +37,50 @@ open_ok:
     movz x1, #0x1000
     movk x1, #0x4020, lsl #16
     mov  x2, #16
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
     b.ne fail
-    // 4: overflowing range: buf+len crosses the top of the task's writable
-    //    universe (0xC0000000) -> rejected before any copy
-    mov  x0, #0                 // fd 0 (open above)
+    // 4: overflowing range: buf+len lies beyond the top of the task's
+    //    writable universe -> rejected before any copy
+    mov  x0, x20
     movz x1, #0xfff8
     movk x1, #0xbfff, lsl #16   // 0xBFFFFFF8
     mov  x2, #0x10              // crosses into 0xC0000000
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
     b.ne fail
     // 5: device-range buffer (UART) -> -1
-    mov  x0, #0
+    mov  x0, x20
     movz x1, #0x0000
     movk x1, #0x0900, lsl #16   // 0x09000000
     mov  x2, #16
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
     b.ne fail
-    // 6: unmapped-in-window buffer: 0x60000000 is inside the old broad
-    //    numeric window but has no backing RAM (-m 256M) -> -1
-    mov  x0, #0
+    // 6: unmapped buffer: 0x60000000 is outside the declared identity
+    //    window (and has no backing RAM under -m 256M) -> -1
+    mov  x0, x20
     movz x1, #0x0000
     movk x1, #0x6000, lsl #16   // 0x60000000
     mov  x2, #16
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
     b.ne fail
     // 7: buffer crossing from a valid user block into kernel block 0
     //    (0x401ff000 + 0x2000 spans 0x40200000's boundary) -> -1
-    mov  x0, #0
+    mov  x0, x20
     movz x1, #0xfff0
     movk x1, #0x401f, lsl #16   // 0x401ff000
     mov  x2, #0x2000
-    mov  x8, #7
+    mov  x8, #20
     svc  #0
     mov  x9, #-1
     cmp  x0, x9
@@ -100,9 +105,9 @@ open_ok:
     svc  #0
     cmp  x0, #0
     b.ne fail
-    // 6: close the file -> 0
-    mov  x0, #0
-    mov  x8, #8
+    // 6: close the file -> 0 (canonical close_auth, SVC 21)
+    mov  x0, x20
+    mov  x8, #21
     svc  #0
     cbnz x0, fail
     // positive control: the task's OWN memory still works
@@ -111,12 +116,14 @@ open_ok:
     movk x0, #0x4080, lsl #16   // 0x40800000 (own code)
     ldr  x1, [x0]
     cbz  x1, fail               // must be a real instruction word
-    //   write its own stack region (0x40a00000)
+    //   write its own stack region: the stack spans [0x40a00000,0x40c00000)
+    //   per machine-demo.conf — 0x40a00000 is the floor, the first legal word
+    //   (the page just below it is the unmapped guard page)
     movz x0, #0x0000
     movk x0, #0x40a0, lsl #16
-    mov  x1, #0xbeef
+    movz x1, #0xbeef
     movk x1, #0xdead, lsl #16
-    str  x1, [x0, #-8]!
+    str  x1, [x0]
     ldr  x2, [x0]
     cmp  x2, x1
     b.ne fail

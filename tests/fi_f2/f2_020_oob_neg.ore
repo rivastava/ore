@@ -1,0 +1,11 @@
+// FI-REQ-020 negative: Slice OOB (index == len) must FAIL.
+fn main() -> int {
+    let p: ptr<int> = new Arr(3);
+    p[0] = 1;
+    p[1] = 2;
+    p[2] = 3;
+    let s: Slice<int> = slice_from_ptr(p, 3);
+    let v = s[3];
+    print(v);
+    return 0;
+}

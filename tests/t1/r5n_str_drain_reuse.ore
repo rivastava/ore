@@ -1,0 +1,11 @@
+// r5n_str_drain_reuse.ore -- using a drained StrMap rejects.
+#include "../../stdlib/iter.ore"
+
+fn main() -> int {
+    var sm = strmap_new();
+    var s = string_new();
+    strmap_put(&mut sm, 1, s);
+    var sd = strmap_drain(sm);
+    var l = strmap_len(&sm);
+    return 0;
+}

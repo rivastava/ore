@@ -1,9 +1,10 @@
 #!/bin/bash
 # boot_ore_rt.sh — assemble the ORE freestanding runtime + test program with
-# the ORE assembler (tools/ore_asm.py) and boot the raw image under QEMU virt.
+# the ORE assembler (stdlib/assembler.ore via tools/asm_ore.sh) and boot the
+# raw image under QEMU virt.
 #
 #   .s (ORE backend output / hand-written freestanding source)
-#     -> tools/ore_asm.py (ORE assembler, ORE-validated encodings)
+#     -> stdlib/assembler.ore via tools/asm_ore.sh (production encoder)
 #     -> raw image at 0x40000000
 #     -> QEMU virt -bios boots it (no kernel, no libc, no host)
 #     -> ORE runtime writes to the PL011 UART
@@ -20,7 +21,7 @@ STUB=tests/ore_rt_boot.s
 TEST=tests/ore_rt_test.s
 RT=tests/ore_rt.s
 cat "$STUB" "$TEST" "$RT" > "$SCRATCH/full.s"
-if ! python3 tools/ore_asm.py "$SCRATCH/full.s" "$SCRATCH/full.bin" 0x40000000; then
+if ! ./tools/asm_ore.sh "$SCRATCH/full.s" "$SCRATCH/full.bin" 0x40000000; then
     echo "boot_ore_rt: assembly failed" >&2
     exit 1
 fi

@@ -1,0 +1,24 @@
+#include "../stdlib/front.ore"
+#include "../stdlib/array.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+fn main() -> int {
+    var b0 = IBlock(0, null, null);
+    var b1 = IBlock(1, null, null);
+    var foreign = IBlock(99, null, null);
+    b0.next = b1;
+    var n0 = INode(IBr(-1, foreign, foreign), null);
+    b0.insts = n0;
+    b1.insts = INode(IRet(-1), null);
+    var vty = fresh_int_slice(1);
+    var velem = fresh_int_slice(1);
+    var slty = fresh_int_slice(1);
+    var locs = fresh_int_slice(1);
+    vty[0]=0; velem[0]=0; locs[0]=-100; slty[0]=0;
+    var f = IFn("bad_br", 200, 0, 0, 1, 0, locs, 0, vty, velem, slty, b0, 2, null, 0);
+    var p = IProg(f, null, null, null, "");
+    var e = verify_prog(p, null);
+    if (e > 0) { print("VERIFY-FAIL br outside correctly rejected\n"); return 0; }
+    print("FAIL: corrupt branch not rejected\n");
+    return 1;
+}

@@ -1,0 +1,29 @@
+// FI-REQ-039/042 + S1.7 negatives (all check-stage; one violation per
+// function so every diagnostic is reported): return inside defer;
+// multi-arg print; extern arity mismatch; address-of a local (only
+// statics have addresses).
+extern "C" fn myprint(fmt: str) -> int;
+fn d(x: int) -> int {
+    defer { return 99; }
+    return x;
+}
+fn p2() -> int {
+    print(1, 2);
+    return 0;
+}
+fn e2() -> int {
+    myprint("hi", 42);
+    return 0;
+}
+fn a2() -> int {
+    var local = 7;
+    var p = &local;
+    return 0;
+}
+fn main() -> int {
+    print(d(5));
+    print(p2());
+    print(e2());
+    print(a2());
+    return 0;
+}

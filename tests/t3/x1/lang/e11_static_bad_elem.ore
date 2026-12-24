@@ -1,0 +1,3 @@
+struct S { a: int }
+static X: Atomic<S>;
+fn main() -> int { return 0; }

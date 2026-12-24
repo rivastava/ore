@@ -1,0 +1,52 @@
+#include "stdlib/front.ore"
+#include "stdlib/array.ore"
+#include "stdlib/module.ore"
+#include "stdlib/ir.ore"
+// T2.3 AU-2 regression (FZ-class: verifier name bypass).
+// verify_fn must examine EVERY function including print_expr/print_stmt.
+// Both malformation shapes below must be rejected under all three names.
+// Pre-fix status: accepted under print_expr/print_stmt (0 errors).
+fn mk_noblocks(name: str) -> ptr<IFn> {
+  var vty = fresh_int_slice(1);
+  var velem = fresh_int_slice(1);
+  var slty = fresh_int_slice(1);
+  var locs = fresh_int_slice(1);
+  vty[0]=0; velem[0]=0; locs[0]=-100; slty[0]=0;
+  var f = IFn(name, 200, 0, 0, 1, 0, locs, 0, vty, velem, slty, null, 1, null, 0);
+  return f;
+}
+fn mk_badwidth(name: str) -> ptr<IFn> {
+  var b0 = IBlock(0, null, null);
+  var n3 = INode(IRet(-1), null);
+  var n2 = INode(IBin(0, 0, 1, 2), n3);
+  var n1 = INode(IConst(2, 0, 100), n2);
+  var n0 = INode(IConst(1, 0, 100), n1);
+  b0.insts = n0;
+  var vty = fresh_int_slice(3);
+  var velem = fresh_int_slice(3);
+  var slty = fresh_int_slice(1);
+  var locs = fresh_int_slice(3);
+  vty[0]=214; vty[1]=0; vty[2]=0; velem[0]=0; velem[1]=0; velem[2]=0;
+  locs[0]=-100; locs[1]=-100; locs[2]=-100; slty[0]=0;
+  var f = IFn(name, 200, 0, 0, 3, 0, locs, 0, vty, velem, slty, b0, 1, null, 0);
+  return f;
+}
+fn probe(name: str, shape: int) -> int {
+  var f = mk_noblocks(name);
+  if (shape == 1) { f = mk_badwidth(name); }
+  var p = IProg(f, null, null, null, "");
+  var e = verify_prog(p, null);
+  return e;
+}
+fn main() -> int {
+  var bad = 0;
+  if (probe("ctrl_noblocks", 0) == 0) { bad = bad + 1; }
+  if (probe("print_expr", 0) == 0) { bad = bad + 1; }
+  if (probe("print_stmt", 0) == 0) { bad = bad + 1; }
+  if (probe("ctrl_width", 1) == 0) { bad = bad + 1; }
+  if (probe("print_expr", 1) == 0) { bad = bad + 1; }
+  if (probe("print_stmt", 1) == 0) { bad = bad + 1; }
+  if (bad > 0) { print("AU2-FAIL bypass accepts malformed IR\n"); return 1; }
+  print("AU2-OK no verifier name bypass\n");
+  return 0;
+}

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tools/lint_rules.ore"
+fn main() -> int {
+    var good = "fn main() -> int { return 0; }\n";
+    var row = "\tvar q = a[0] && x;  \r\n";
+    var text = "var s = \"[ &&\"; // a[0] && b\n";
+    var err=dev_validate(good); if (err.reason != 0) { return 1; }
+    if (lint_hygiene("a",good)!=0 || lint_statements("a",good)!=0) { return 2; }
+    if (lint_hygiene("b",row)!=2 || lint_statements("b",row)!=1) { return 3; }
+    if (lint_statements("c",text)!=0) { return 4; }
+    var z=dev_validate("fn f(){\n/*no*/}"); if(z.reason!=1 || z.line!=2){return 5;}
+    var quote=dev_validate("var x = \"abc"); if(quote.reason!=2){return 6;}
+    var bad=dev_validate("var x = 'aa';"); if(bad.reason!=3){return 7;}
+    var hex=dev_validate("var x = '\\x42';\n"); if(hex.reason!=0){return 8;}
+    if(lint_hygiene("d","abc")!=1){return 9;}
+    var many="//"; var i=0; while(i<198){many=cat(many,"x");i=i+1;}
+    if(lint_hygiene("e",cat(many,"\n"))!=0){return 10;}
+    if(lint_hygiene("f",cat(many,"x\n"))!=1){return 11;}
+    if(lint_statements("g","a || b[0]")!=1){return 12;}
+    print("lint rules OK"); return 0;
+}

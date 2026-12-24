@@ -1,0 +1,6 @@
+module main;
+import "modules/does-not-exist.ore" as missing;
+
+fn main() -> int {
+    return 0;
+}

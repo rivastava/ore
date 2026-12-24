@@ -1,0 +1,12 @@
+// fi_f1_callable_confusion_neg.ore — FI-REQ-008 negative: callable
+// identities are per-signature. FnPtr<int,int> and FnPtr<float,float>
+// intern apart; assigning one to the other must be rejected.
+// Must fail to compile.
+fn add_one(value: int) -> int {
+    return value + 1;
+}
+fn main() -> int {
+    var callback: fn(int) -> int = add_one;
+    var bad: fn(float) -> float = callback;
+    return 0;
+}

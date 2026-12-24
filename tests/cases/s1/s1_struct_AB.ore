@@ -1,0 +1,25 @@
+struct A { a: u8, b: u64, c: u16 }
+struct B { x: u8, y: u8, z: u32 }
+fn main() -> int {
+  print(sizeof("A"));
+  print(alignof("A"));
+  print(strideof("A"));
+  print(field_offset("A", "a"));
+  print(field_offset("A", "b"));
+  print(field_offset("A", "c"));
+  print(sizeof("B"));
+  print(field_offset("B", "x"));
+  print(field_offset("B", "y"));
+  print(field_offset("B", "z"));
+  var a = A(1 as u8, 2 as u64, 3 as u16);
+  print(a.a as int);
+  print(a.b as int);
+  print(a.c as int);
+  a.b = 99 as u64;
+  print(a.b as int);
+  var b = B(10 as u8, 20 as u8, 30 as u32);
+  print(b.x as int);
+  print(b.y as int);
+  print(b.z as int);
+  return 0;
+}

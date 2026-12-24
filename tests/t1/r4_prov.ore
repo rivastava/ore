@@ -1,0 +1,184 @@
+// r4_prov.ore -- T1 R4 String/builder/puts census proof (QEMU-only).
+// Whole-heap census is freestanding truth (hosted malloc_size on foreign
+// pointers is UB); mirrors the R3 split. Auto-drop, nested Wrap,
+// return transfer, reassignment, puts, growth balance/shape, and Err-path
+// cleanup are all pinned here. Parse/reads are values-only (copyable
+// shells are task-lifetime, never censused). Each block ends with
+// pass = pass + 1; exact count pinned by t1_r4_gate.
+#include "../../stdlib/string.ore"
+extern fn heap_live_bytes() -> int;
+extern fn heap_nalloc() -> int;
+extern fn heap_nfree() -> int;
+
+// Nested owned String members destroy once through scope exit.
+// Wrap never crosses by value (construction + scope drop stay inside
+// one function): in-function nested composition is the proven envelope
+// here. Nested crossing by value is sound in general (pinned by the
+// r4_nested family: the R4-session leak evidence was census confounds,
+// exonerated in the R4 repair); this file simply keeps the narrow
+// in-function envelope it was written for.
+struct Wrap {
+    s: String
+}
+
+fn wrap_len(w: &Wrap) -> int {
+    return w.s.buf.len;
+}
+
+// Callee scope: value dies here with no explicit destroy.
+fn p2use() -> int {
+    var s = string_new();
+    if (string_push_str(&mut s, "abcdef") != 0) { return 1; }
+    if (string_len(&s) != 6) { return 1; }
+    var r = string_from_str("nested");
+    match (r) {
+        SOk(n) => {
+            var w = Wrap(n);
+            if (wrap_len(&w) != 6) { return 1; }
+        }
+        SErr(e) => { return 1; }
+    }
+    return 0;
+}
+
+// Return transfer: nothing freed before the caller owns it.
+fn p3mk() -> String {
+    var s = string_new();
+    string_push_str(&mut s, "tran");
+    string_push_str(&mut s, "sfer");
+    return s;
+}
+
+// Reassignment: the replaced value is destroyed exactly once before
+// replacement. Self-calibrating (same-context only): the bytes freed by
+// the reassignment must equal exactly what the old value owned. A
+// cross-context fresh-shell comparison is unsound here: allocator block
+// sizes depend on freelist history (an identical empty shell measured
+// 208 in one context, 224 in another), so only within-flow deltas prove
+// exactly-once.
+fn p4use(base: int) -> int {
+    var s = p3mk();
+    var before = heap_live_bytes();
+    var t = string_new();
+    var after_t = heap_live_bytes();
+    s = t;
+    var after = heap_live_bytes();
+    if (after_t - after != before - base) { print("FAIL p4"); return 1; }
+    return 0;
+}
+
+// Invalid-bytes rejection: the from_bytebuf+match lives here so its
+// enum shell drops before the caller balance-checks (a caller-scoped
+// enum local would still be live at the check). Returns 0/1/2.
+fn p7bad(hb: &ByteBuf) -> int {
+    var hr = string_from_bytebuf(hb);
+    match (hr) {
+        SOk(s) => { return 1; }
+        SErr(e) => { if (e != 1) { return 2; } }
+    }
+    return 0;
+}
+
+fn main() -> int {
+    var pass = 0;
+    // C1: create/push/destroy balances live exactly.
+    var l0 = heap_live_bytes();
+    var a = string_new();
+    if (string_push_str(&mut a, "hello world") != 0) { print("FAIL c1p"); return 1; }
+    string_destroy(a);
+    if (heap_live_bytes() != l0) { print("FAIL c1live"); return 1; }
+    pass = pass + 1;
+    // C2: scope-exit auto-drop with no explicit destroy.
+    if (p2use() != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c2live"); return 1; }
+    pass = pass + 1;
+    // C3: return transfer intact + balanced after use.
+    var m = p3mk();
+    if (string_len(&m) != 8) { print("FAIL c3len"); return 1; }
+    if (string_get(&m, 0) != 116) { print("FAIL c3val"); return 1; }
+    string_destroy(m);
+    if (heap_live_bytes() != l0) { print("FAIL c3live"); return 1; }
+    pass = pass + 1;
+    // C4: reassignment destroys the old destination exactly once.
+    if (p4use(l0) != 0) { return 1; }
+    if (heap_live_bytes() != l0) { print("FAIL c4live"); return 1; }
+    pass = pass + 1;
+    // C5: binary-path puts census (two frame records built, byte-verified,
+    // destroyed, balanced). Parse/reads are values-proven in r4_string
+    // b13-b15/b17, deliberately NOT censused here: every cursor_read
+    // constructs a copyable Result shell and every cursor is a copyable
+    // shell, and copyable nominals are task-lifetime (never per-scope
+    // dropped, T0-closed model; reclaimed at task death). Censusing them
+    // would pin language-level shell costs, not R4 ownership. The binary
+    // path OWNERSHIP (puts/growth/reclaim) is what is pinned here.
+    var fr = bytebuf_new();
+    if (frame_put_count(&mut fr, 2) != 0) { print("FAIL c5c"); return 1; }
+    var nn = string_new();
+    if (string_push_str(&mut nn, "k") != 0) { print("FAIL c5n"); return 1; }
+    var dd = bytebuf_new();
+    bytebuf_push(&mut dd, 5);
+    bytebuf_push(&mut dd, 0);
+    bytebuf_push(&mut dd, 255);
+    if (frame_put(&mut fr, &nn, &dd) != 0) { print("FAIL c5p"); return 1; }
+    string_destroy(nn);
+    bytebuf_destroy(dd);
+    var nn2 = string_new();
+    if (string_push_str(&mut nn2, "j") != 0) { print("FAIL c5n2"); return 1; }
+    var dd2 = bytebuf_new();
+    bytebuf_push(&mut dd2, 9);
+    if (frame_put(&mut fr, &nn2, &dd2) != 0) { print("FAIL c5p2"); return 1; }
+    string_destroy(nn2);
+    bytebuf_destroy(dd2);
+    // Layout: [count:8][namelen:8][k][datalen:8][5,0,255][namelen:8][j][datalen:8][9].
+    if (bytebuf_len(&fr) != 8 + 8 + 1 + 8 + 3 + 8 + 1 + 8 + 1) { print("FAIL c5len"); return 1; }
+    if (bytebuf_get(&fr, 0) != 2) { print("FAIL c5cv"); return 1; }
+    if (bytebuf_get(&fr, 8) != 1) { print("FAIL c5nl"); return 1; }
+    if (bytebuf_get(&fr, 16) != 107) { print("FAIL c5nm"); return 1; }
+    if (bytebuf_get(&fr, 17) != 3) { print("FAIL c5dl"); return 1; }
+    if (bytebuf_get(&fr, 25) != 5) { print("FAIL c5d0"); return 1; }
+    if (bytebuf_get(&fr, 27) != 255) { print("FAIL c5d2"); return 1; }
+    if (bytebuf_get(&fr, 36) != 106) { print("FAIL c5nm2"); return 1; }
+    if (bytebuf_get(&fr, 45) != 9) { print("FAIL c5d3"); return 1; }
+    bytebuf_destroy(fr);
+    if (heap_live_bytes() != l0) { print("FAIL c5live"); return 1; }
+    pass = pass + 1;
+    // C6: growth balance + shape (100 appends: doubling, few allocs).
+    var a0 = heap_nalloc();
+    var f0 = heap_nfree();
+    var g = string_new();
+    var gi = 0;
+    while (gi < 100) {
+        if (string_push_char(&mut g, 97) != 0) { print("FAIL c6p"); return 1; }
+        gi = gi + 1;
+    }
+    var grows = heap_nalloc() - a0;
+    if (grows > 12) { print("FAIL c6shape"); return 1; }
+    if (string_len(&g) != 100) { print("FAIL c6len"); return 1; }
+    if (g.buf.cap != 128) { print("FAIL c6cap"); return 1; }
+    string_destroy(g);
+    if (heap_live_bytes() != l0) { print("FAIL c6live"); return 1; }
+    if (heap_nalloc() - a0 != heap_nfree() - f0) { print("FAIL c6bal"); return 1; }
+    pass = pass + 1;
+    // C7: Err-path cleanup (invalid temp freed; target intact).
+    var h = string_new();
+    if (string_push_str(&mut h, "ok") != 0) { print("FAIL c7p"); return 1; }
+    // NOTE: push_str over an invalid span (-1) shares the single
+    // validator authority pinned through from_bytebuf below. An invalid
+    // str literal is inexpressible: str sources (literals/slice/cat) are
+    // always valid, and raw non-UTF-8 bytes in a literal fail loud at
+    // task build (ORE assembler .asciz boundary), so no executable
+    // invalid-str test exists by construction.
+    var hb = bytebuf_new();
+    bytebuf_push(&mut hb, 195);
+    bytebuf_push(&mut hb, 40);
+    if (p7bad(&hb) != 0) { print("FAIL c7bad"); return 1; }
+    bytebuf_destroy(hb);
+    if (string_len(&h) != 2) { print("FAIL c7len"); return 1; }
+    string_destroy(h);
+    if (heap_live_bytes() != l0) { print("FAIL c7live"); return 1; }
+    pass = pass + 1;
+    if (pass != 7) { print("FAIL count"); return 1; }
+    print("R4-PROV-OK passes=");
+    print(pass);
+    return 0;
+}

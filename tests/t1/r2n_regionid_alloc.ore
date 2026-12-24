@@ -1,0 +1,7 @@
+fn take(r: RegionId) -> int {
+    let q = r.alloc<int>(1);
+    return q;
+}
+fn main() -> int {
+    return 0;
+}

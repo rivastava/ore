@@ -1,0 +1,13 @@
+// fi_f1_array_slice_neg.ore — FI-REQ-010 negative: array and slice
+// identities are distinct. [N]int is a sized array; Slice<int> is a
+// separate identity; passing a slice where a sized array is expected
+// must be rejected. Must fail to compile.
+fn sum3(a: [3]int) -> int {
+    return a[0] + a[1] + a[2];
+}
+fn main() -> int {
+    var raw = new Arr(3);
+    var s: Slice<int> = slice_from_ptr(raw, 3);
+    print(sum3(s));
+    return 0;
+}

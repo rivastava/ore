@@ -1,0 +1,12 @@
+const LIM : int = 3;
+static_assert(LIM == 3);
+static cc : int = 7;
+fn add2(a: int, b: int) -> int {
+    return a + b;
+}
+fn main() -> int {
+    var p : ptr<int,Heap> = &cc;
+    print(add2(20, 22));
+    print(LIM);
+    return 0;
+}

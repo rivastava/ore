@@ -1,9 +1,11 @@
 struct Item { name: str, price: float, qty: int, in_stock: bool }
 
-fn total(items: ptr<Item>, n: int) -> float {
+// Checked-lane helper: Slice<Item> carries its element count, so both the
+// struct view and the stored handle are covered by runtime bounds checks.
+fn total(items: Slice<Item>) -> float {
     var sum = 0.0;
     var i = 0;
-    while (i < n) {
+    while (i < slice_len(items)) {
         var it = items[i];
         if (it.in_stock) {
             sum = sum + it.price * float(it.qty);
@@ -19,9 +21,9 @@ fn main() -> int {
         Item("banana", 0.25, 20, false),
         Item("cherry", 2.0, 5, true)
     ];
-    print(total(items, 3));
+    print(total(slice_from_ptr(items, 3)));
     items[2].qty = 3;
-    print(total(items, 3));
+    print(total(slice_from_ptr(items, 3)));
     print(items[1].name);
     print(items[0].in_stock);
     return 0;

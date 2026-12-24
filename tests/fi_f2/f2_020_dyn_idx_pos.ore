@@ -1,0 +1,16 @@
+// FI-REQ-020 positive: dynamic in-bounds Slice indexing in safe code must
+// PASS and run. The length is enforced at runtime; valid indices proceed.
+fn main() -> int {
+    let p: ptr<int> = new Arr(4);
+    p[0] = 10;
+    p[1] = 20;
+    p[2] = 30;
+    p[3] = 40;
+    let s: Slice<int> = slice_from_ptr(p, 4);
+    var i = 2;
+    let v = s[i];
+    print(v);
+    s[i] = 99;
+    print(s[i]);
+    return 0;
+}

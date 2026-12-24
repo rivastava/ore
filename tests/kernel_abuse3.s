@@ -2,18 +2,22 @@
 .globl _ore_task
 // FZ-FS-001 positive control: with a WELL-FORMED ramdisk the walker
 // must still open the real file and read back its bytes ("GOOD5").
+// T0 R6: canonical open_auth/read_auth (legacy SVC 5/7 retired); the claim
+// (valid blob opens+reads) is unchanged, the path is the single mediated one.
 _ore_task:
     adr  x0, realpath
-    mov  x8, #5              // open
+    mov  x1, xzr             // auto backing (caller's storage authority)
+    mov  x8, #16             // open_auth (T0 R6: legacy SVC 5 retired)
     svc  #0
-    cmp  x0, #0              // must be fd 0
-    b.ne fail
+    cmp  x0, #-1
+    b.eq fail
+    mov  x20, x0
     // read 5 bytes into 0x40202000
-    mov  x0, #0
+    mov  x0, x20
     movz x1, #0x2000
     movk x1, #0x4020, lsl #16
     mov  x2, #5
-    mov  x8, #7              // read
+    mov  x8, #20             // read_auth (T0 R6: legacy SVC 7 retired)
     svc  #0
     cmp  x0, #5
     b.ne fail

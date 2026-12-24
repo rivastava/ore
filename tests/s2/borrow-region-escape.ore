@@ -1,0 +1,7 @@
+// region-escape: returning &s.f where s is local struct should be rejected (field escape)
+struct S { f: int, g: int }
+fn bad2() -> &int {
+    var s = S(0, 0);
+    return &s.f;
+}
+fn main() -> int { return 0; }

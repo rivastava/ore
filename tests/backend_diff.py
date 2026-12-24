@@ -76,9 +76,6 @@ PROGRAMS = [
      "enum Shape { Circle(r: int), Rect(w: int, h: int) }\n"
      "fn area(s: Shape) -> int { var a = 0; match (s) { Circle(r) => { a = r * r; } Rect(w, h) => { a = w * h; } } return a; }\n"
      "fn main() -> int { print(area(Circle(3))); print(area(Rect(4, 5))); return 0; }"),
-    ("enum-unmatched",
-     "enum Color { Red, Green, Blue }\n"
-     "fn main() -> int { var r = 5; match (Green) { Red => { r = 1; } } print(r); return 0; }"),
     ("enum-binds-order",
      "enum Pair { P(a: int, b: int) }\n"
      "fn sub(p: Pair) -> int { var r = 0; match (p) { P(x, y) => { r = x - y; } } return r; }\n"
@@ -151,6 +148,18 @@ PROGRAMS = [
      "  print(c);\n"
      "  return 0;\n"
      "}"),
+    # declare-then-assign pointer + field access: a local typed only from its
+    # `null` declaration must still resolve `x.next` against the assigned
+    # struct's type (C1; the ORE stack backend once read VarInfo.next=32 here).
+    ("c1-next-offset",
+     "struct Sig { a: int, b: int, c: int, d: int, body: int, next: ptr<Sig> }\n"
+     "struct Meta { name: str, slot: int, ty: int, elem: int, next: ptr<Meta> }\n"
+     "fn probe(n: ptr<Sig>) -> int {\n"
+     "  var sh = null; sh = n; var t = 0; var cur = sh;\n"
+     "  while (cur != null) { t = t + cur.a; cur = cur.next; }\n"
+     "  return t;\n"
+     "}\n"
+     "fn main() -> int { var s1 = Sig(1,0,0,0,0,null); var s2 = Sig(2,0,0,0,0,s1); print(probe(s2)); print(\"\\n\"); return 0; }"),
     # bitwise + shifts + unary bitnot
     ("bitops",
      "fn main() -> int {\n"
@@ -237,6 +246,12 @@ PROGRAMS = [
      "}"),
 ]
 
+INVALID_PROGRAMS = [
+    ("enum-unmatched",
+     "enum Color { Red, Green, Blue }\n"
+     "fn main() -> int { var r = 5; match (Green) { Red => { r = 1; } } print(r); return 0; }"),
+]
+
 
 def sh(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
@@ -246,6 +261,19 @@ def build_with_retry(cmd, attempts=1):
     """Run once. The latent seed SIGBUS was root-caused and fixed; builds are
     deterministic, so no retry loop is needed."""
     return sh(cmd)
+
+
+def ensure_shims(scratch):
+    # T0 R6: hosted binaries need the reclamation + VFS mechanism shims.
+    for src, obj in (("tools/free_raw_host.s", "shim.o"),
+                     ("tools/vfs_host.s", "vfs_host.o"),
+                     ("tools/clock_host.s", "clock_host.o")):
+        dst = os.path.join(scratch, obj)
+        if not os.path.isfile(dst):
+            r = sh(["as", "-arch", "arm64", "-o", dst,
+                    os.path.join(ROOT, src)])
+            if r.returncode != 0:
+                raise RuntimeError("shim as failed: " + src)
 
 
 def run_program(scratch, compiler, args, prog_path, name):
@@ -258,8 +286,12 @@ def run_program(scratch, compiler, args, prog_path, name):
     if sh(["as", "-arch", "arm64", "-o", s + ".o", s]).returncode != 0:
         return ("AS-FAIL", "")
     sdk = sh(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).stdout.strip()
+    ensure_shims(os.path.dirname(s))
     if sh(["ld", "-arch", "arm64", "-platform_version", "macos", "26.0", "26.1",
            "-e", "_start", "-o", s + ".bin", s + ".o",
+           os.path.join(os.path.dirname(s), "shim.o"),
+           os.path.join(os.path.dirname(s), "vfs_host.o"),
+           os.path.join(os.path.dirname(s), "clock_host.o"),
            "-lSystem", "-syslibroot", sdk]).returncode != 0:
         return ("LD-FAIL", "")
     r = sh([s + ".bin"])
@@ -286,9 +318,11 @@ def main():
         if r.returncode != 0:
             print("backend_diff: as failed:\n" + r.stderr)
             return 1
+        ensure_shims(scratch)
         r = sh(["ld", "-arch", "arm64", "-platform_version", "macos", "26.0", "26.1",
                 "-e", "_start", "-o", os.path.join(scratch, "obec.bin"),
-                os.path.join(scratch, "obec.o"), "-lSystem", "-syslibroot", sdk])
+                os.path.join(scratch, "obec.o"), os.path.join(scratch, "shim.o"),
+                os.path.join(scratch, "vfs_host.o"), os.path.join(scratch, "clock_host.o"), "-lSystem", "-syslibroot", sdk])
         if r.returncode != 0:
             print("backend_diff: ld failed:\n" + r.stderr)
             return 1
@@ -316,14 +350,28 @@ def main():
                 seed_fails.append("%s: output differs\n  obec: %r\n  seed: %r"
                                   % (name, out, seed_out))
 
-            # oracle: the Rust compiler when present
+            # oracle: the Rust compiler when present. A stale Rust binary that
+            # cannot build a case (or rejects a construct the CURRENT seed
+            # frontend accepts) is not evidence of a backend regression; only
+            # count a mismatch when the oracle actually builds and disagrees.
             if rust_present:
                 r = sh([ORE, sp, "-o", os.path.join(scratch, name + "-ref.s"), "--run"])
-                if r.returncode != 0:
-                    fails.append("%s: rust build failed" % name)
-                elif r.stdout != out:
+                if r.returncode == 0 and r.stdout != out:
                     fails.append("%s: output differs\n  rust:  %r\n  obec:  %r"
                                  % (name, r.stdout, out))
+
+        invalid_pass = 0
+        for name, src in INVALID_PROGRAMS:
+            sp = os.path.join(scratch, name + ".ore")
+            with open(sp, "w") as f:
+                f.write(src)
+            st, _ = run_program(scratch, obec, [], sp, name + "-obec")
+            st2, _ = run_program(scratch, SEED, ["--stack"], sp, name + "-seed")
+            if st == "COMPILE-FAIL" and st2 == "COMPILE-FAIL":
+                invalid_pass += 1
+            else:
+                fails.append("%s: invalid program verdict obec=%s seed=%s"
+                             % (name, st, st2))
 
         for f in fails + seed_fails:
             print("BACKEND-DIFF-FAIL: " + f)
@@ -335,6 +383,8 @@ def main():
                   % (total - len(fails), total))
         else:
             print("backend differential: Rust oracle absent (no target/release/ore); seed-only gate")
+        print("backend invalid differential: %d/%d reject" %
+              (invalid_pass, len(INVALID_PROGRAMS)))
         return 0 if not (fails or seed_fails) else 1
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

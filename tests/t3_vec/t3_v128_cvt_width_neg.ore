@@ -1,0 +1,9 @@
+// negative: 8-bit lanes have no same-width float counterpart
+// (widen first); scvtf_f32 on i8 fails closed.
+// Expected: RC!=0.
+fn main() -> int {
+    var e = new Arr(4);
+    v128_store_f32(e, v128_scvtf_f32(v128_splat_i8(7)));
+    print(e[0]);
+    return 0;
+}

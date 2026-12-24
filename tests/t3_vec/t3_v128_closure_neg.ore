@@ -1,0 +1,10 @@
+// negative: closures cannot BORROW V128 (no address stability for
+// 16-byte env values; move by value instead). Value captures are legal.
+// Expected: RC=1 with the borrow diagnostic.
+fn main() -> int {
+    var a = new Arr(4);
+    var v = v128_load_i32(a);
+    var f = fn() -> int captures[&v] { return 0; };
+    print(f());
+    return 0;
+}

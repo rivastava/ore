@@ -21,7 +21,7 @@ fn list_sum(l: List) -> int {
     return total;
 }
 
-fn list_fold(l: List, f: fn(int, int) -> int, init: int) -> int {
+fn list_fold(l: List, f: closure(int, int) -> int, init: int) -> int {
     var acc = init;
     var cur = l.head;
     while (cur != null) {

@@ -1,0 +1,24 @@
+// F109b regression: f32 params must arrive in s-regs (AAPCS64), not d.
+// The prologue used to emit invalid `fmov s0, d0` (assemble failure);
+// before that it silently read the wrong register. Mixed f32/f64 share
+// one s/d sequence (s0, d1...).
+fn keepf(x: f32, n: int) -> f32 {
+    var i = 0;
+    var y = x;
+    while (i < n) { i = i + 1; }
+    return y + 1.0f32;
+}
+fn mix(a: f32, b: f64, c: f32, d: f64) -> f64 {
+    var i = 0;
+    var t: f32 = 0.0f32;
+    while (i < 1) { t = a + c; i = i + 1; }
+    var u = b + d;
+    if (t == 4.0f32) { return u; }
+    return 0.0 - 1.0;
+}
+fn main() -> int {
+    print(keepf(2.0f32, 3));
+    print(keepf(2.0f32, 3));
+    print(mix(1.0f32, 2.0, 3.0f32, 4.0));
+    return 0;
+}

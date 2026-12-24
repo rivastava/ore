@@ -1,0 +1,404 @@
+// T2 unroll validator (OPT-05 bounded unrolling, OPT-04 cost consumer).
+//
+// White-box: hand-built loop functions through ur_try_loop (full
+// cert -> stage -> apply -> independent validate -> verify path).
+// Positives prove acceptance + structure + exact trip constants;
+// hostiles prove denial + zero residue (verify clean after reject);
+// the restore case proves save/restore rollback directly.
+
+#include "../stdlib/array.ore"
+#include "../stdlib/front.ore"
+#include "../stdlib/module.ore"
+#include "../stdlib/ir.ore"
+extern fn free_raw(p: int);
+#include "../stdlib/opt.ore"
+
+fn u_mkfn(nm: str, b0: ptr<IBlock>, nblocks: int) -> ptr<IFn> {
+    var vty = fresh_int_slice(40);
+    var velem = fresh_int_slice(40);
+    var locs = fresh_int_slice(40);
+    var i = 0;
+    while (i < 40) {
+        vty[i] = 0; velem[i] = 0; locs[i] = -100;
+        i = i + 1;
+    }
+    // Branch conditions are bool-typed (verifier: cond must be bool).
+    vty[4] = 2;
+    vty[20] = 2;
+    var slty = fresh_int_slice(2);
+    slty[0] = 0; slty[1] = 0;
+    var f = IFn(nm, 0, 0, 0, 40, 2, locs, 0, vty, velem, slty, b0, nblocks, null, 0);
+    return f;
+}
+
+// Builder: 2-block (or 1-block) counted loop.
+// lo/hi/op: trip; bextra 0 clean, 1 print, 2 atomic, 3 extra-exit,
+//   4 fat(fatn bins); bmode 0 const-hi, 1 unknown-hi; oneblk 0/1;
+//   stepk 1 (2 = hostile non-unit); fatn extra bins; mextra 0/1.
+fn u_build(lo: int, hi: int, op: int, bextra: int, bmode: int, oneblk: int, stepk: int, fatn: int, mextra: int) -> ptr<IFn> {
+    var cv = 0;
+    var kv = 1;
+    var hv = 2;
+    var lh = 3;
+    var cm = 4;
+    var ld = 5;
+    var bn = 6;
+    var rv = 7;
+    var nb = 4;
+    if (oneblk == 1) { nb = 3; }
+    if (mextra == 1) { nb = 5; }
+    if (bextra == 3) { nb = 5; }
+    var xn = INode(IRet(rv), null);
+    var xc = INode(IConst(rv, 0, 0), xn);
+    var X = IBlock(3, xc, null);
+    var H = X;
+    var B = X;
+    if (oneblk == 0) {
+        var hbr = INode(IBr(cm, B, X), null);
+        var hcm = INode(ICmp(op, cm, lh, hv), hbr);
+        var hld = INode(ILoad(lh, -1, 1), hcm);
+        H = IBlock(1, hld, X);
+        var lbr = INode(IBr(-1, H, H), null);
+        var lst = INode(IStore(-1, 1, bn), lbr);
+        var lbn = INode(IBin(0, bn, ld, kv), lst);
+        var lld = INode(ILoad(ld, -1, 1), lbn);
+        if (bextra == 4) {
+            var q = 0;
+            var pv = ld;
+            var at = lbn;
+            while (q < fatn) {
+                var fv = 8 + q;
+                var fn2 = INode(IBin(0, fv, pv, kv), null);
+                fn2.next = at.next;
+                at.next = fn2;
+                at = fn2;
+                pv = fv;
+                q = q + 1;
+            }
+        }
+        if (bextra == 1) {
+            var pn2 = INode(IPrint(ld, 0), null);
+            pn2.next = lld.next;
+            lld.next = pn2;
+        }
+        if (bextra == 2) {
+            var an2 = INode(IFence(2), null);
+            an2.next = lld.next;
+            lld.next = an2;
+        }
+
+        B = IBlock(2, lld, X);
+        H.next = B;
+        hbr.i = IBr(cm, B, X);
+        B.next = X;
+        if (bextra == 3) {
+            var mm = INode(IMov(31, hv), null);
+            var mj = INode(IBr(-1, B, B), null);
+            mm.next = mj;
+            var M = IBlock(4, mm, null);
+            H.next = M;
+            M.next = B;
+            B.next = X;
+            hbr.i = IBr(cm, M, X);
+        }
+    } else {
+        var hbr = INode(IBr(cm, H, X), null);
+        var hst = INode(IStore(-1, 1, bn), hbr);
+        var hbn = INode(IBin(0, bn, ld, kv), hst);
+        var hcm = INode(ICmp(op, cm, ld, hv), hbn);
+        var hld = INode(ILoad(ld, -1, 1), hcm);
+        H = IBlock(1, hld, X);
+        hbr.i = IBr(cm, H, X);
+        B = H;
+    }
+    var pbr = INode(IBr(-1, H, H), null);
+    var phi = null;
+    if (bmode == 0) {
+        phi = INode(IConst(hv, 0, hi), pbr);
+    } else {
+        phi = INode(IMov(hv, 30), pbr);
+    }
+    var pv30 = INode(IConst(30, 0, 999), phi);
+    var pkv = INode(IConst(kv, 0, stepk), pv30);
+    var pst = INode(IStore(-1, 1, cv), pkv);
+    var pcl = INode(IConst(cv, 0, lo), pst);
+    var Pre = IBlock(0, pcl, H);
+    if (mextra == 1) {
+        var E5 = IBlock(4, INode(IBr(-1, B, B), null), null);
+        Pre.next = E5;
+        E5.next = H;
+        H.next = B;
+        B.next = X;
+        return u_mkfn("urloop", Pre, 5);
+    }
+    return u_mkfn("urloop", Pre, nb);
+}
+
+fn u_loop_of(f: ptr<IFn>, nblks: int, mextra: int) -> ptr<Loop> {
+    var h = f.blocks.next;
+    if (mextra == 1) { h = h.next; }
+    var b = h;
+    if (nblks == 2) { b = h.next; }
+    var ids = IntNode(h.id, null);
+    if (nblks == 2) { ids = IntNode(b.id, ids); }
+    var lp = Loop(h, ids, f.blocks, null);
+    return lp;
+}
+
+// Count IConst(0, v) in blk.
+fn u_count_const(blk: ptr<IBlock>, v: int) -> int {
+    var c = 0;
+    var n = blk.insts;
+    while (n != null) {
+        match (n.i) {
+            IConst(_, t, vv) => {
+                if (t == 0) {
+                    if (vv == v) { c = c + 1; }
+                }
+            }
+            _ => {}
+        }
+        n = n.next;
+    }
+    return c;
+}
+
+fn main() -> int {
+    var bad = 0;
+    // P1:
+    var f1 = u_build(0, 4, 10, 0, 0, 0, 1, 0, 0);
+    if (verify_fn(f1) != 0) { bad = bad + 1; }
+    var lp1 = u_loop_of(f1, 2, 0);
+    if (ur_try_loop(f1, lp1) != 1) { bad = bad + 1; }
+    if (verify_fn(f1) != 0) { bad = bad + 1; }
+    var pre1 = f1.blocks;
+    var tok = 0;
+    match (blk_last(pre1)) {
+        IBr(c, tt, ee) => {
+            if (c == -1) {
+                if (tt.id == 3) {
+                    if (ee.id == 3) { tok = 1; }
+                }
+            }
+        }
+        _ => {}
+    }
+    if (tok == 0) { bad = bad + 1; }
+    var j = 0;
+    while (j < 4) {
+        if (u_count_const(pre1, j) < 1) { bad = bad + 1; }
+        j = j + 1;
+    }
+    // P2:
+    var f2 = u_build(0, 2, 10, 0, 0, 1, 1, 0, 0);
+    if (verify_fn(f2) != 0) { bad = bad + 1; }
+    var lp2 = u_loop_of(f2, 1, 0);
+    if (ur_try_loop(f2, lp2) != 1) { bad = bad + 1; }
+    if (verify_fn(f2) != 0) { bad = bad + 1; }
+    // P3:
+    var f3 = u_build(0, 8, 10, 0, 0, 1, 1, 0, 0);
+    if (verify_fn(f3) != 0) { bad = bad + 1; }
+    var lp3 = u_loop_of(f3, 1, 0);
+    if (ur_try_loop(f3, lp3) != 1) { bad = bad + 1; }
+    if (verify_fn(f3) != 0) { bad = bad + 1; }
+    // H1:
+    var h1 = u_build(0, 4, 10, 0, 1, 0, 1, 0, 0);
+    if (ur_try_loop(h1, u_loop_of(h1, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h1) != 0) { bad = bad + 1; }
+    // H2:
+    var h2 = u_build(0, 4, 10, 1, 0, 0, 1, 0, 0);
+    if (ur_try_loop(h2, u_loop_of(h2, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h2) != 0) { bad = bad + 1; }
+    // H3:
+    var h3 = u_build(0, 9, 10, 0, 0, 0, 1, 0, 0);
+    if (ur_try_loop(h3, u_loop_of(h3, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h3) != 0) { bad = bad + 1; }
+    // H4:
+    var h4 = u_build(0, 4, 10, 4, 0, 0, 1, 12, 0);
+
+    if (ur_try_loop(h4, u_loop_of(h4, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h4) != 0) { bad = bad + 1; }
+    // H4b:
+    var h4b = u_build(0, 8, 10, 0, 0, 0, 1, 0, 0);
+    if (ur_try_loop(h4b, u_loop_of(h4b, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h4b) != 0) { bad = bad + 1; }
+    // H5:
+    var h5 = u_build(0, 4, 10, 2, 0, 0, 1, 0, 0);
+    if (ur_try_loop(h5, u_loop_of(h5, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h5) != 0) { bad = bad + 1; }
+    // H6:
+    var h6 = u_build(0, 4, 10, 3, 0, 0, 1, 0, 0);
+    if (ur_try_loop(h6, u_loop_of(h6, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h6) != 0) { bad = bad + 1; }
+    // H7:
+    var h7 = u_build(0, 4, 10, 0, 0, 0, 1, 0, 1);
+    if (ur_try_loop(h7, u_loop_of(h7, 2, 1)) != 0) { bad = bad + 1; }
+    if (verify_fn(h7) != 0) { bad = bad + 1; }
+    // H8:
+    var h8 = u_build(0, 4, 10, 0, 0, 0, 2, 0, 0);
+    if (ur_try_loop(h8, u_loop_of(h8, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(h8) != 0) { bad = bad + 1; }
+    // F1: factor-2 variable-bound 2-block (no trip proof needed).
+    var g1 = u_build(0, 4, 10, 0, 1, 0, 1, 0, 0);
+    if (verify_fn(g1) != 0) { bad = bad + 1; }
+    var lg1 = u_loop_of(g1, 2, 0);
+    if (ur2_try_loop(g1, lg1) != 1) { bad = bad + 1; }
+    if (verify_fn(g1) != 0) { bad = bad + 1; }
+    // F1 new topology: pre keeps jmp-head; header-true enters fresh C1;
+    // C1 ends in the middle branch (fresh B2 -> head, exit id 3). The
+    // header entry test now guards copy1 (zero-trip fix).
+    var gpre = g1.blocks;
+    var gpok = 0;
+    match (blk_last(gpre)) {
+        IBr(c, tt, _) => {
+            if (c == -1) {
+                if (tt.id == 1) { gpok = 1; }
+            }
+        }
+        _ => {}
+    }
+    if (gpok == 0) { bad = bad + 1; }
+    var ghead = blk_by_id(g1, 1);
+    var gc1 = null;
+    var gtok = 0;
+    if (ghead != null) {
+        match (blk_last(ghead)) {
+            IBr(c, tt, ee) => {
+                if (c >= 0) {
+                    if (ee.id == 3) { gc1 = tt; gtok = 1; }
+                }
+            }
+            _ => {}
+        }
+    }
+    if (gtok == 0) { bad = bad + 1; }
+    if (gc1 == null) { bad = bad + 1; }
+    var gb2 = null;
+    var gctok = 0;
+    if (gc1 != null) {
+        if (gc1.id == 0) { bad = bad + 1; }
+        if (gc1.id == 1) { bad = bad + 1; }
+        if (gc1.id == 2) { bad = bad + 1; }
+        if (gc1.id == 3) { bad = bad + 1; }
+        match (blk_last(gc1)) {
+            IBr(c, tt, ee) => {
+                if (c >= 0) {
+                    if (ee.id == 3) { gb2 = tt; gctok = 1; }
+                }
+            }
+            _ => {}
+        }
+    }
+    if (gctok == 0) { bad = bad + 1; }
+    if (gb2 == null) { bad = bad + 1; }
+    var gbtok = 0;
+    if (gb2 != null) {
+        match (blk_last(gb2)) {
+            IBr(c, tt, _) => {
+                if (c == -1) {
+                    if (tt.id == 1) { gbtok = 1; }
+                }
+            }
+            _ => {}
+        }
+    }
+    if (gbtok == 0) { bad = bad + 1; }
+    // F2: factor-2 variable-bound 1-block.
+    var g2 = u_build(0, 4, 10, 0, 1, 1, 1, 0, 0);
+    if (verify_fn(g2) != 0) { bad = bad + 1; }
+    var lg2 = u_loop_of(g2, 1, 0);
+    if (ur2_try_loop(g2, lg2) != 1) { bad = bad + 1; }
+    if (verify_fn(g2) != 0) { bad = bad + 1; }
+    // FH1: print in body denies.
+    var j1 = u_build(0, 4, 10, 1, 1, 0, 1, 0, 0);
+    if (ur2_try_loop(j1, u_loop_of(j1, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(j1) != 0) { bad = bad + 1; }
+    // FH2: fat body denies on cost.
+    var j2 = u_build(0, 4, 10, 4, 1, 0, 1, 12, 0);
+    if (ur2_try_loop(j2, u_loop_of(j2, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(j2) != 0) { bad = bad + 1; }
+    // FH3: three-block loop denies.
+    var j3 = u_build(0, 4, 10, 3, 1, 0, 1, 0, 0);
+    if (ur2_try_loop(j3, u_loop_of(j3, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(j3) != 0) { bad = bad + 1; }
+    // FH4: fence denies.
+    var j4 = u_build(0, 4, 10, 2, 1, 0, 1, 0, 0);
+    if (ur2_try_loop(j4, u_loop_of(j4, 2, 0)) != 0) { bad = bad + 1; }
+    if (verify_fn(j4) != 0) { bad = bad + 1; }
+    // FH5: multi-entry denies.
+    var j5 = u_build(0, 4, 10, 0, 1, 0, 1, 0, 1);
+    if (ur2_try_loop(j5, u_loop_of(j5, 2, 1)) != 0) { bad = bad + 1; }
+    if (verify_fn(j5) != 0) { bad = bad + 1; }
+    // FH6: corrupted header continue edge (C1 bypassed back to body)
+    // fails rewrite validation, restores clean.
+    var k6 = u_build(0, 4, 10, 0, 1, 0, 1, 0, 0);
+    if (ur2_cert(k6, u_loop_of(k6, 2, 0)) != 1) { bad = bad + 1; }
+    var s6 = t2_stage_fn(k6);
+    if (s6 == null) { bad = bad + 1; }
+    if (ur2_apply(k6) != 1) { bad = bad + 1; }
+    if (ur2_vtrip(s6, 0, 1, 2, 2) != 1) { bad = bad + 1; }
+    var k6head = blk_by_id(k6, 1);
+    var k6body = blk_by_id(k6, 2);
+    var k6exit = blk_by_id(k6, 3);
+    if (k6head != null) {
+        var k6n = k6head.insts;
+        while (k6n != null) {
+            if (k6n.next == null) {
+                match (k6n.i) {
+                    IBr(c, _, _) => { k6n.i = IBr(c, k6body, k6exit); }
+                    _ => {}
+                }
+            }
+            k6n = k6n.next;
+        }
+    }
+    if (ur2_vrewrite(k6, s6) != 0) { bad = bad + 1; }
+    if (t2_restore_fn(k6, s6) != 1) { bad = bad + 1; }
+    if (verify_fn(k6) != 0) { bad = bad + 1; }
+    // FH7: swapped C1 middle arms fail rewrite validation, restores clean.
+    var k7 = u_build(0, 4, 10, 0, 1, 0, 1, 0, 0);
+    if (ur2_cert(k7, u_loop_of(k7, 2, 0)) != 1) { bad = bad + 1; }
+    var s7 = t2_stage_fn(k7);
+    if (s7 == null) { bad = bad + 1; }
+    if (ur2_apply(k7) != 1) { bad = bad + 1; }
+    if (ur2_vtrip(s7, 0, 1, 2, 2) != 1) { bad = bad + 1; }
+    var k7head = blk_by_id(k7, 1);
+    var k7c1 = null;
+    if (k7head != null) {
+        match (blk_last(k7head)) {
+            IBr(_, tt, _) => { k7c1 = tt; }
+            _ => {}
+        }
+    }
+    if (k7c1 != null) {
+        var k7n = k7c1.insts;
+        while (k7n != null) {
+            if (k7n.next == null) {
+                match (k7n.i) {
+                    IBr(c, tt, ee) => { k7n.i = IBr(c, ee, tt); }
+                    _ => {}
+                }
+            }
+            k7n = k7n.next;
+        }
+    }
+    if (ur2_vrewrite(k7, s7) != 0) { bad = bad + 1; }
+    if (t2_restore_fn(k7, s7) != 1) { bad = bad + 1; }
+    if (verify_fn(k7) != 0) { bad = bad + 1; }
+    // R1:
+    var r1 = u_build(0, 4, 10, 0, 0, 0, 1, 0, 0);
+    var snap = t2_stage_fn(r1);
+    if (snap == null) { bad = bad + 1; }
+    licm_prepend(r1.blocks, IConst(31, 0, 777));
+    if (t2_restore_fn(r1, snap) != 1) { bad = bad + 1; }
+    if (r1.blocks != snap.blocks) { bad = bad + 1; }
+    if (verify_fn(r1) != 0) { bad = bad + 1; }
+    if (bad != 0) {
+        print("T2-UNROLL-VALIDATE FAIL bad=");
+        print(itoa(bad));
+        print("\n");
+        return 1;
+    }
+    print("T2-UNROLL-VALIDATE PASS\n");
+    return 0;
+}

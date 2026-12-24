@@ -1,0 +1,21 @@
+// FI-REQ-022 T1b negative (Slice-enforced lowering info arg vector):
+// indexing an LGenericNominalInfo arg vector out of bounds must trap at
+// runtime via the Slice bound, not read adjacent memory. In-bounds
+// access (44) must keep working. The invalid index is dynamic so only
+// the runtime check can catch it.
+#include "../../stdlib/front.ore"
+#include "../../stdlib/array.ore"
+#include "../../stdlib/module.ore"
+#include "../../stdlib/ir.ore"
+#include "../../stdlib/backend_ir.ore"
+#include "../../stdlib/lower.ore"
+fn main() -> int {
+    var a = fresh_int_slice(2);
+    a[0] = 33;
+    a[1] = 44;
+    var g = LGenericNominalInfo(999, 7, a, 2, null);
+    print(g.args[1]);
+    var i = 5;
+    print(g.args[i]);
+    return 0;
+}

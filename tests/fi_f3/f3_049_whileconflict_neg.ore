@@ -1,0 +1,11 @@
+// FI-REQ-049 negative: a mutable borrow created inside a while body while
+// a shared loan on the same root is live past the loop must FAIL. The
+// borrow lane checks the loop body as if followed by the join tail.
+fn main() -> int {
+    var x = 0;
+    let r = &x;
+    var i = 0;
+    while (i < 3) { let s = &mut x; print(*s); i = i + 1; }
+    print(*r);
+    return 0;
+}
